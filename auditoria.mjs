@@ -3250,6 +3250,20 @@ titulo('DEMONSTRATIVO DO CLIENTE: FORMATO QUICKBOOKS, BALANCO QUE FECHA, A FIRMA
     confere('Saldo de cartao digitado negativo e avisado na conciliacao',
       /\{sinal < 0 && \(Number\(beginning\) < 0 \|\| Number\(ending\) < 0\) && \([\s\S]{0,400}?é <b>crédito<\/b> a favor do cliente[\s\S]{0,300}?faz o Balanço ler o cartão como dinheiro/.test(rec),
       'quem digitasse a divida do cartao negativa, como antes, gravaria o cartao como dinheiro no Balanco sem aviso')
+    // Lista vazia sem explicacao e afirmacao falsa: a Activated Youth tinha 80
+    // lancamentos e a tela dizia "Nenhum lancamento aprovado nesta conta" — a
+    // equipe concluiu que nao houve movimento. Tres causas dao a mesma lista vazia.
+    const rotConc = semComentarios('app/api/bookkeeping/reconciliation/route.ts') || ''
+    confere('A lista vazia da conciliacao diz por que',
+      /export function explicacaoDaListaVazia\(/.test(conc)
+      && /if \(!elegiveis\.length\) \{\s*const vazia = await porQueVazia\(/.test(rotConc)
+      && /\.not\('reconciliation_id', 'is', null\)/.test(rotConc) && /\.eq\('status', 'excluded'\)/.test(rotConc)
+      && /if \(vazia\.error\) return NextResponse\.json/.test(rotConc)
+      && /pendentesNaoAprovados,\s*composicao,/.test(rotConc)
+      && /setComposicao\(d\.composicao \?/.test(rec)
+      && /explicacaoDaListaVazia\(composicao\.c, composicao\.data\)/.test(rec)
+      && !/Nenhum lançamento aprovado nesta conta até a data informada/.test(rec),
+      'a conciliacao diria "nenhum lancamento" numa conta com movimento, e a equipe concluiria que nao houve movimento')
   }
 }
 

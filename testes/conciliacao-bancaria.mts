@@ -8,7 +8,7 @@
 import {
   apurarConciliacao, emLotes, LOTE_DA_MARCACAO, dataISO, normalizarConciliacao, juntarElegiveis,
   linhaParaATela, DESCRICAO_NA_TELA, mensagemDeExcesso, gravarSemColunasAusentes, avisoDeColunas,
-  CAMPOS_ESSENCIAIS, TETO_DA_RESPOSTA, TETO_DE_LANCAMENTOS, sinalDoExtrato
+  CAMPOS_ESSENCIAIS, TETO_DA_RESPOSTA, TETO_DE_LANCAMENTOS, sinalDoExtrato, explicacaoDaListaVazia,
 } from '../lib/conciliacao-bancaria.ts'
 import { colunaAusente } from '../lib/caixa-firma.ts'
 
@@ -212,6 +212,54 @@ eq('vazio e nulo viram nulo', [dataISO(''), dataISO(null), dataISO(undefined)], 
   const vazio = apurarConciliacao({ saldoInicial: s * 7847.01, saldoFinal: s * 7847.01, elegiveis: [], marcados: [] })
   sim('cartão sem lançamento no mês: fecha', vazio.fecha)
   eq('e o que se grava é a dívida no sinal do livro (negativa)', s * 7847.01, -7847.01)
+}
+
+// ── A lista vazia diz POR QUÊ ────────────────────────────────────────────
+// Activated Youth: 80 lançamentos até 12/31/2025 e a tela dizia "Nenhum
+// lançamento aprovado nesta conta até a data informada" — a equipe concluiu
+// que não houve movimento. Três causas dão a mesma lista vazia.
+{
+  const base = { elegiveis: 0, naoAprovados: 0, jaConciliados: 0, conciliadosEm: null as string | null, excluidos: 0 }
+  const D = '2025-12-31'
+  eq('com o que listar: nada a explicar', explicacaoDaListaVazia({ ...base, elegiveis: 3, naoAprovados: 80 }, D), null)
+
+  const nada = explicacaoDaListaVazia(base, D)!
+  eq('sem lançamento nenhum: diz que não há, com a data da tela', nada.titulo, 'Nenhum lançamento desta conta até 12/31/2025.')
+  eq('sem lançamento nenhum: aponta o que falta (conexão ou extrato)', /ainda não chegou ao sistema/.test(nada.itens[0]), true)
+  eq('sem lançamento nenhum não é "com movimento"', nada.comMovimento, false)
+
+  const pend = explicacaoDaListaVazia({ ...base, naoAprovados: 80 }, D)!
+  eq('não aprovados: o título diz que a conta TEM lançamentos', pend.titulo, 'Nada para conciliar até 12/31/2025 — mas a conta tem lançamentos:')
+  eq('não aprovados: é "com movimento" (a tela destaca)', pend.comMovimento, true)
+  eq('não aprovados: quantos, onde estão e o que fazer', pend.itens, [
+    '80 lançamentos ainda não foram aprovados — estão no Banking, em 🔵 Reconhecidas ou 🟠 Não reconhecidas. '
+    + 'A conciliação só usa o que já está no 📖 Registro: aprove e carregue de novo.',
+  ])
+  eq('um não aprovado: singular', /^1 lançamento ainda não foi aprovado — está no Banking/.test(explicacaoDaListaVazia({ ...base, naoAprovados: 1 }, D)!.itens[0]), true)
+
+  const depois = explicacaoDaListaVazia({ ...base, jaConciliados: 80, conciliadosEm: '2026-10-31' }, D)!
+  eq('já numa conciliação POSTERIOR: diz qual e como registrar o saldo desta data', depois.itens, [
+    '80 lançamentos já estão na conciliação de 10/31/2026 (em 📚 Conciliações desta conta). '
+    + 'Para registrar o saldo de 12/31/2025 sem desfazer aquela, digite o saldo do extrato desta data nos dois campos '
+    + 'e conclua; para conciliar em ordem, reabra a de 10/31/2026.',
+  ])
+  const mesma = explicacaoDaListaVazia({ ...base, jaConciliados: 5, conciliadosEm: D }, D)!
+  eq('já na conciliação da MESMA data: só aponta, sem mandar digitar saldo', mesma.itens, [
+    '5 lançamentos já estão na conciliação de 12/31/2025 (em 📚 Conciliações desta conta).',
+  ])
+  eq('já numa conciliação ANTERIOR: só aponta', /reabra/.test(explicacaoDaListaVazia({ ...base, jaConciliados: 5, conciliadosEm: '2025-11-30' }, D)!.itens[0]), false)
+  eq('conciliação não identificada: diz "numa conciliação concluída"', /^1 lançamento já está numa conciliação concluída/.test(explicacaoDaListaVazia({ ...base, jaConciliados: 1 }, D)!.itens[0]), true)
+
+  eq('excluídos: diz onde estão e que não entram', explicacaoDaListaVazia({ ...base, excluidos: 3 }, D)!.itens, [
+    '3 lançamentos foram excluídos (🚫 Excluídas) — não entram na conciliação nem no Balanço.',
+  ])
+  eq('um excluído: singular', /^1 lançamento foi excluído/.test(explicacaoDaListaVazia({ ...base, excluidos: 1 }, D)!.itens[0]), true)
+
+  const tudo = explicacaoDaListaVazia({ ...base, naoAprovados: 2, jaConciliados: 4, conciliadosEm: '2026-01-31', excluidos: 1 }, D)!
+  eq('as três causas juntas: uma linha cada, nesta ordem', tudo.itens.map(i => i.split(' ').slice(0, 3).join(' ')), [
+    '2 lançamentos ainda', '4 lançamentos já', '1 lançamento foi',
+  ])
+  eq('data torta não quebra: sai como veio', explicacaoDaListaVazia(base, '31/12/2025')!.titulo, 'Nenhum lançamento desta conta até 31/12/2025.')
 }
 
 console.log(`conciliacao-bancaria: ${passou} passaram, ${falhou} falharam`)

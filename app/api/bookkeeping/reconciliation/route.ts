@@ -4,8 +4,10 @@
 // (`canAccessClient`).
 //
 //  GET  ?clientId=&accountId=&statementDate=   → saldo inicial sugerido,
-//       lançamentos elegíveis (do registro, até a data), conciliação em aberto
-//       e histórico das conciliações fechadas
+//       lançamentos elegíveis (do registro, até a data), conciliação em aberto,
+//       histórico das conciliações fechadas e `composicao`: o que existe na
+//       conta até a data FORA da lista (não aprovados, já conciliados e em
+//       qual data, excluídos) — a lista vazia diz por quê
 //
 //  POST { action:'save'|'finish', clientId, accountId, statementDate,
 //         beginningBalance, endingBalance, clearedIds[] }
@@ -37,7 +39,7 @@ import { todasAsLinhas } from '@/lib/paginar'
 import { colunaAusente } from '@/lib/caixa-firma'
 import {
   apurarConciliacao, emLotes, normalizarConciliacao, juntarElegiveis, mensagemDeExcesso, linhaParaATela,
-  gravarSemColunasAusentes, avisoDeColunas, TETO_DA_RESPOSTA, TETO_DE_LANCAMENTOS,
+  gravarSemColunasAusentes, avisoDeColunas, TETO_DA_RESPOSTA, TETO_DE_LANCAMENTOS, type ComposicaoDaLista,
 } from '@/lib/conciliacao-bancaria'
 
 export const dynamic = 'force-dynamic'
@@ -80,6 +82,54 @@ async function contarLivres(db: any, clientId: string, accountId: string, statem
     .lte('tx_date', statementDate)
     .is('reconciliation_id', null)
   return { total: count ?? 0, error }
+}
+
+/**
+ * Por que a lista ficou vazia — o que existe na conta até a data fora dos
+ * elegíveis: aprovados que já estão noutra conciliação (e a data dela) e
+ * excluídos. "Nenhum lançamento aprovado nesta conta até a data informada" fez
+ * a equipe concluir que não houve movimento numa conta com 80 lançamentos.
+ * Só se pergunta com a lista vazia (no caso comum, nenhuma consulta a mais), e
+ * contagem que falha é ERRO: "0 já conciliados" vindo de uma consulta que
+ * falhou seria a lista vazia sem explicação de volta.
+ */
+async function porQueVazia(db: any, clientId: string, accountId: string, statementDate: string,
+  emAbertoId: string | null, historico: readonly { id: string; statement_date: string | null }[]) {
+  const nada = { jaConciliados: 0, conciliadosEm: null as string | null, excluidos: 0 }
+  const conciliados = (colunas: string, opcoes?: any) => {
+    let q = db.from('bank_transactions').select(colunas, opcoes)
+      .eq('client_id', clientId).eq('account_id', accountId)
+      .in('status', ['approved', 'reviewed'])
+      .lte('tx_date', statementDate)
+      .not('reconciliation_id', 'is', null)
+    if (emAbertoId) q = q.neq('reconciliation_id', emAbertoId)
+    return q
+  }
+  const [qtd, maisRecente, excluidos] = await Promise.all([
+    conciliados('id', { count: 'exact', head: true }),
+    conciliados('reconciliation_id').order('tx_date', { ascending: false }).order('id', { ascending: true }).limit(1),
+    db.from('bank_transactions').select('id', { count: 'exact', head: true })
+      .eq('client_id', clientId).eq('account_id', accountId)
+      .eq('status', 'excluded').lte('tx_date', statementDate),
+  ])
+  if (qtd.error) return { ...nada, error: qtd.error }
+  if (maisRecente.error) return { ...nada, error: maisRecente.error }
+  if (excluidos.error) return { ...nada, error: excluidos.error }
+
+  // A data da conciliação que guarda o mais recente deles: é o que diz se ela
+  // é POSTERIOR (conciliar 12/2025 depois de 10/2026) — o caso traiçoeiro.
+  const recId = maisRecente.data?.[0]?.reconciliation_id ?? null
+  let conciliadosEm: string | null = null
+  if (recId) {
+    const doHistorico = historico.find(h => h.id === recId)
+    if (doHistorico) conciliadosEm = doHistorico.statement_date
+    else {
+      const { data: rec, error: errRec } = await db.from('bank_reconciliations').select('*').eq('id', recId).maybeSingle()
+      if (errRec) return { ...nada, error: errRec }
+      conciliadosEm = rec ? normalizarConciliacao(rec).statement_date : null
+    }
+  }
+  return { jaConciliados: qtd.count ?? 0, conciliadosEm, excluidos: excluidos.count ?? 0, error: null }
 }
 
 /**
@@ -133,6 +183,7 @@ export async function GET(req: NextRequest) {
 
   let elegiveis: any[] = []
   let pendentesNaoAprovados = 0
+  let composicao: ComposicaoDaLista | null = null
 
   if (statementDate) {
     // Volume: recusar com a contagem ANTES de ler é dizer o que fazer em vez
@@ -156,6 +207,13 @@ export async function GET(req: NextRequest) {
     // Contagem que falha não é "nenhum pendente": é o aviso que deixaria de aparecer.
     if (errPendentes) return NextResponse.json({ error: `Falhou ao contar os lançamentos ainda não aprovados: ${errPendentes.message}` }, { status: 500 })
     pendentesNaoAprovados = count ?? 0
+
+    composicao = { elegiveis: elegiveis.length, naoAprovados: pendentesNaoAprovados, jaConciliados: 0, conciliadosEm: null, excluidos: 0 }
+    if (!elegiveis.length) {
+      const vazia = await porQueVazia(db, clientId, accountId, statementDate, emAberto?.id ?? null, historico)
+      if (vazia.error) return NextResponse.json({ error: `Falhou ao conferir por que a lista está vazia: ${vazia.error.message}` }, { status: 500 })
+      composicao = { ...composicao, jaConciliados: vazia.jaConciliados, conciliadosEm: vazia.conciliadosEm, excluidos: vazia.excluidos }
+    }
   }
 
   const corpo = JSON.stringify({
@@ -167,6 +225,7 @@ export async function GET(req: NextRequest) {
     elegiveis: elegiveis.map(linhaParaATela),
     jaMarcados: emAberto ? elegiveis.filter((t: any) => t.reconciliation_id === emAberto.id).map((t: any) => t.id) : [],
     pendentesNaoAprovados,
+    composicao,
   })
   // O teto de verdade é o tamanho: descrição comprida pesa mais que a contagem
   // prevê, e acima de 4,5 MB a Vercel troca a resposta por uma página de erro.

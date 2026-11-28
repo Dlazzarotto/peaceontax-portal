@@ -274,3 +274,72 @@ export function avisoDeColunas(semColuna: string[]): string | null {
 export function sinalDoExtrato(tipoDaConta: unknown): 1 | -1 {
   return ehCartao(tipoDaConta) ? -1 : 1
 }
+
+/**
+ * O que existe na conta até a data do extrato — para a tela dizer POR QUE a
+ * lista ficou vazia. Lista vazia sem explicação é uma afirmação falsa: "Nenhum
+ * lançamento aprovado nesta conta até a data informada" fez a equipe concluir
+ * que não houve movimento numa conta (Activated Youth) com 80 lançamentos. Três
+ * causas dão a MESMA lista vazia e pedem coisas diferentes:
+ *  · não aprovados (🔵 Reconhecidas / 🟠 Não reconhecidas): a conciliação só
+ *    usa o 📖 Registro — aprovar e carregar de novo;
+ *  · já numa conciliação concluída — a de uma data POSTERIOR é o caso traiçoeiro:
+ *    conciliar 12/2025 depois de já ter conciliado 10/2026 não acha nada, e o
+ *    saldo inicial sugerido vem da de 10/2026;
+ *  · excluídos (🚫 Excluídas).
+ */
+export interface ComposicaoDaLista {
+  /** o que a tela lista: aprovados livres e os da conciliação em andamento */
+  elegiveis: number
+  /** pending/auto até a data: ainda fora do Registro */
+  naoAprovados: number
+  /** aprovados até a data que já estão noutra conciliação */
+  jaConciliados: number
+  /** data (YYYY-MM-DD) da conciliação que guarda o mais recente deles */
+  conciliadosEm: string | null
+  /** excluídos até a data */
+  excluidos: number
+}
+
+const mmddyyyyDe = (d: string | null | undefined): string => {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(d ?? ''))
+  return m ? `${m[2]}/${m[3]}/${m[1]}` : String(d ?? '')
+}
+
+/**
+ * Null quando há o que listar; senão, o título, o que fazer em cada caso e se
+ * a conta TEM lançamentos até a data (a tela destaca esse caso: é o que parecia
+ * "não houve movimento").
+ */
+export function explicacaoDaListaVazia(c: ComposicaoDaLista, data: string): { titulo: string; itens: string[]; comMovimento: boolean } | null {
+  if (c.elegiveis > 0) return null
+  const ate = mmddyyyyDe(data)
+  const itens: string[] = []
+  if (c.naoAprovados > 0) {
+    const um = c.naoAprovados === 1
+    itens.push(`${c.naoAprovados} ${um ? 'lançamento ainda não foi aprovado — está' : 'lançamentos ainda não foram aprovados — estão'} no Banking, `
+      + 'em 🔵 Reconhecidas ou 🟠 Não reconhecidas. A conciliação só usa o que já está no 📖 Registro: aprove e carregue de novo.')
+  }
+  if (c.jaConciliados > 0) {
+    const um = c.jaConciliados === 1
+    const onde = c.conciliadosEm ? `na conciliação de ${mmddyyyyDe(c.conciliadosEm)}` : 'numa conciliação concluída'
+    let frase = `${c.jaConciliados} ${um ? 'lançamento já está' : 'lançamentos já estão'} ${onde} (em 📚 Conciliações desta conta).`
+    if (c.conciliadosEm && c.conciliadosEm > data) {
+      frase += ` Para registrar o saldo de ${ate} sem desfazer aquela, digite o saldo do extrato desta data nos dois campos `
+        + `e conclua; para conciliar em ordem, reabra a de ${mmddyyyyDe(c.conciliadosEm)}.`
+    }
+    itens.push(frase)
+  }
+  if (c.excluidos > 0) {
+    itens.push(`${c.excluidos} ${c.excluidos === 1 ? 'lançamento foi excluído' : 'lançamentos foram excluídos'} (🚫 Excluídas) — `
+      + 'não entram na conciliação nem no Balanço.')
+  }
+  if (!itens.length) {
+    return {
+      titulo: `Nenhum lançamento desta conta até ${ate}.`,
+      itens: ['Se o extrato mostra movimento, ele ainda não chegou ao sistema — confira a conexão do banco ou importe o extrato.'],
+      comMovimento: false,
+    }
+  }
+  return { titulo: `Nada para conciliar até ${ate} — mas a conta tem lançamentos:`, itens, comMovimento: true }
+}
