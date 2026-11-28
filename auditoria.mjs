@@ -3260,6 +3260,10 @@ titulo('DEMONSTRATIVO DO CLIENTE: FORMATO QUICKBOOKS, BALANCO QUE FECHA, A FIRMA
       && /\.not\('reconciliation_id', 'is', null\)/.test(rotConc) && /\.eq\('status', 'excluded'\)/.test(rotConc)
       && /if \(vazia\.error\) return NextResponse\.json/.test(rotConc)
       && /pendentesNaoAprovados,\s*composicao,/.test(rotConc)
+      // O caso REAL da Activated Youth: a data era anterior ao primeiro lancamento da conta.
+      && /\.gt\('tx_date', statementDate\)/.test(rotConc) && /if \(depois\.error\) return/.test(rotConc)
+      && /primeiroDepois: vazia\.primeiroDepois/.test(rotConc)
+      && /if \(!itens\.length && c\.primeiroDepois\)/.test(conc)
       && /setComposicao\(d\.composicao \?/.test(rec)
       && /explicacaoDaListaVazia\(composicao\.c, composicao\.data\)/.test(rec)
       && !/Nenhum lançamento aprovado nesta conta até a data informada/.test(rec),

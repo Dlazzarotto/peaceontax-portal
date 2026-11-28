@@ -1814,25 +1814,32 @@ Vêm da seção 2 da especificação. Toda mudança de código precisa respeitá
   original (nenhuma no fim da lista, onde cai a acrescentada). A primeira
   causa estava descartada; a do volume não foi confirmada. O conserto cobre
   as duas, e a migração (testada no PG 16, com a tabela inexistente e com a
-  do painel faltando colunas) deixa o schema escrito. 84 casos em
-  `testes/conciliacao-bancaria.mts`; 14 conferências novas, todas sabotadas.
+  do painel faltando colunas) deixa o schema escrito. 59 casos em
+  `testes/conciliacao-bancaria.mts` naquela entrega; 14 conferências novas, todas sabotadas.
   **E a lista vazia diz POR QUÊ** (`explicacaoDaListaVazia`, `composicao` no
-  GET). Na Activated Youth (80 lançamentos até 12/31/2025) a tela dizia
-  "Nenhum lançamento aprovado nesta conta até a data informada" e a equipe
-  concluiu que NÃO HOUVE MOVIMENTO. Três causas dão a mesma lista vazia e
-  pedem coisas diferentes: **não aprovados** (🔵 Reconhecidas / 🟠 Não
-  reconhecidas — a conciliação só usa o 📖 Registro; havia uma faixa amarela,
-  pequena, acima da tabela que dizia o contrário dela); **já numa conciliação
-  concluída** — o caso traiçoeiro é a POSTERIOR: conciliar 12/2025 depois de
-  já ter conciliado 10/2026 não acha nada e o saldo inicial sugerido vem da
-  de 10/2026, sem aviso nenhum; e **excluídos**. A rota conta cada um (e a
-  data da conciliação que guarda o mais recente) SÓ com a lista vazia — no
-  caso comum, nenhuma consulta a mais — e contagem que falha é 500, não "0".
-  A tela troca a frase pelo quadro com o caso e o que fazer; a faixa amarela
-  fica só para a lista com itens. No caso da posterior, o caminho para dar ao
-  Balanço o saldo daquela data é o mesmo saldo nos dois campos e concluir —
-  conferido no build: fecha com 0 lançamentos e o Balanço passa a ter o saldo.
-  Uma conferência na auditoria, sabotada de 8 jeitos.
+  GET). Na Activated Youth (80 lançamentos em 2025) a tela dizia "Nenhum
+  lançamento aprovado nesta conta até a data informada" e a equipe concluiu
+  que NÃO HOUVE MOVIMENTO. **O primeiro diagnóstico errou**: apontou "não
+  aprovados" ou "já noutra conciliação", e a consulta em produção mostrou os
+  80 aprovados e LIVRES. A causa era o PERÍODO: o histórico da conta no
+  sistema começa em 05/27/2025 (o BofA entrega 18 meses ao Plaid) e a data
+  final pedida era anterior — o extrato daquele mês tinha movimento que nunca
+  chegou. Quatro causas dão a mesma lista vazia e pedem coisas diferentes:
+  **data antes do histórico** (`primeiroDepois`: a tela diz onde ele começa e
+  o recorte "até" a véspera para importar os extratos anteriores); **não
+  aprovados** (🔵 Reconhecidas / 🟠 Não reconhecidas — a conciliação só usa o
+  📖 Registro; a faixa amarela pequena acima da tabela dizia o contrário
+  dela); **já numa conciliação concluída** — a POSTERIOR é traiçoeira:
+  conciliar 12/2025 depois de 10/2026 não acha nada e o saldo inicial
+  sugerido vem da de 10/2026, sem aviso; e **excluídos**. A rota conta cada
+  um SÓ com a lista vazia — no caso comum, nenhuma consulta a mais — e
+  contagem que falha é 500, não "0". A tela troca a frase pelo quadro com o
+  caso e o que fazer; a faixa amarela fica só para a lista com itens. Na
+  posterior, o caminho para dar ao Balanço o saldo daquela data é o mesmo
+  saldo nos dois campos e concluir — conferido no build: fecha com 0
+  lançamentos e o Balanço passa a ter o saldo. 92 casos em
+  `testes/conciliacao-bancaria.mts`; uma conferência na auditoria, sabotada
+  de 12 jeitos; 23 conferências no navegador, no build de produção.
 - **UTF-8 sem BOM, sempre.** O projeto já sofreu com acentos corrompidos
   (o "ã" virando "A" com til mais "£") por arquivos copiados de ZIP e
   editados no Windows. A

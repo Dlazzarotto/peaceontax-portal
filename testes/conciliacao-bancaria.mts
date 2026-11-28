@@ -219,7 +219,7 @@ eq('vazio e nulo viram nulo', [dataISO(''), dataISO(null), dataISO(undefined)], 
 // lançamento aprovado nesta conta até a data informada" — a equipe concluiu
 // que não houve movimento. Três causas dão a mesma lista vazia.
 {
-  const base = { elegiveis: 0, naoAprovados: 0, jaConciliados: 0, conciliadosEm: null as string | null, excluidos: 0 }
+  const base = { elegiveis: 0, naoAprovados: 0, jaConciliados: 0, conciliadosEm: null as string | null, excluidos: 0, primeiroDepois: null as string | null }
   const D = '2025-12-31'
   eq('com o que listar: nada a explicar', explicacaoDaListaVazia({ ...base, elegiveis: 3, naoAprovados: 80 }, D), null)
 
@@ -260,6 +260,25 @@ eq('vazio e nulo viram nulo', [dataISO(''), dataISO(null), dataISO(undefined)], 
     '2 lançamentos ainda', '4 lançamentos já', '1 lançamento foi',
   ])
   eq('data torta não quebra: sai como veio', explicacaoDaListaVazia(base, '31/12/2025')!.titulo, 'Nenhum lançamento desta conta até 31/12/2025.')
+
+  // O caso REAL da Activated Youth (conferido em produção): os 80 estavam
+  // aprovados e livres, todos depois da data pedida — o histórico da conta no
+  // sistema começa em 05/27/2025 e o extrato do mês anterior tinha movimento.
+  const antes = explicacaoDaListaVazia({ ...base, primeiroDepois: '2025-05-27' }, '2025-03-31')!
+  eq('antes do histórico: diz onde ele começa', antes.titulo, 'Nenhum lançamento desta conta até 03/31/2025 — o primeiro no sistema é de 05/27/2025.')
+  eq('antes do histórico: é destacado (parecia "sem movimento")', antes.comMovimento, true)
+  eq('antes do histórico: o que fazer, com o recorte da importação', antes.itens, [
+    'O que o extrato mostra antes de 05/27/2025 não chegou ao sistema: a conexão com o banco traz só parte do histórico, '
+    + 'conforme o banco, ou os extratos anteriores não foram importados. Importe os extratos desses meses nesta mesma conta '
+    + '— no CSV, com o recorte "até 05/26/2025" — e carregue de novo.',
+  ])
+  const ate = (p: string) => (explicacaoDaListaVazia({ ...base, primeiroDepois: p }, '2020-01-01')!.itens[0].match(/"até ([^"]+)"/) || [])[1]
+  eq('véspera na virada do mês', ate('2025-03-01'), '02/28/2025')
+  eq('véspera em ano bissexto', ate('2024-03-01'), '02/29/2024')
+  eq('véspera na virada do ano', ate('2025-01-01'), '12/31/2024')
+  eq('com outra causa, o primeiro depois não muda o quadro', explicacaoDaListaVazia({ ...base, naoAprovados: 2, primeiroDepois: '2025-05-27' }, D)!.titulo,
+    'Nada para conciliar até 12/31/2025 — mas a conta tem lançamentos:')
+  eq('sem nada antes nem depois: a conta não tem lançamento nenhum', explicacaoDaListaVazia(base, D)!.comMovimento, false)
 }
 
 console.log(`conciliacao-bancaria: ${passou} passaram, ${falhou} falharam`)

@@ -39,7 +39,7 @@ import { todasAsLinhas } from '@/lib/paginar'
 import { colunaAusente } from '@/lib/caixa-firma'
 import {
   apurarConciliacao, emLotes, normalizarConciliacao, juntarElegiveis, mensagemDeExcesso, linhaParaATela,
-  gravarSemColunasAusentes, avisoDeColunas, TETO_DA_RESPOSTA, TETO_DE_LANCAMENTOS, type ComposicaoDaLista,
+  gravarSemColunasAusentes, avisoDeColunas, TETO_DA_RESPOSTA, TETO_DE_LANCAMENTOS, dataISO, type ComposicaoDaLista,
 } from '@/lib/conciliacao-bancaria'
 
 export const dynamic = 'force-dynamic'
@@ -86,16 +86,18 @@ async function contarLivres(db: any, clientId: string, accountId: string, statem
 
 /**
  * Por que a lista ficou vazia — o que existe na conta até a data fora dos
- * elegíveis: aprovados que já estão noutra conciliação (e a data dela) e
- * excluídos. "Nenhum lançamento aprovado nesta conta até a data informada" fez
- * a equipe concluir que não houve movimento numa conta com 80 lançamentos.
+ * elegíveis: aprovados que já estão noutra conciliação (e a data dela),
+ * excluídos e o primeiro lançamento DEPOIS da data. "Nenhum lançamento aprovado
+ * nesta conta até a data informada" fez a equipe concluir que não houve
+ * movimento numa conta com 80 lançamentos — aprovados e livres, mas todos
+ * depois da data pedida: o histórico dela no sistema começa em 05/27/2025.
  * Só se pergunta com a lista vazia (no caso comum, nenhuma consulta a mais), e
  * contagem que falha é ERRO: "0 já conciliados" vindo de uma consulta que
  * falhou seria a lista vazia sem explicação de volta.
  */
 async function porQueVazia(db: any, clientId: string, accountId: string, statementDate: string,
   emAbertoId: string | null, historico: readonly { id: string; statement_date: string | null }[]) {
-  const nada = { jaConciliados: 0, conciliadosEm: null as string | null, excluidos: 0 }
+  const nada = { jaConciliados: 0, conciliadosEm: null as string | null, excluidos: 0, primeiroDepois: null as string | null }
   const conciliados = (colunas: string, opcoes?: any) => {
     let q = db.from('bank_transactions').select(colunas, opcoes)
       .eq('client_id', clientId).eq('account_id', accountId)
@@ -105,16 +107,24 @@ async function porQueVazia(db: any, clientId: string, accountId: string, stateme
     if (emAbertoId) q = q.neq('reconciliation_id', emAbertoId)
     return q
   }
-  const [qtd, maisRecente, excluidos] = await Promise.all([
+  const [qtd, maisRecente, excluidos, depois] = await Promise.all([
     conciliados('id', { count: 'exact', head: true }),
     conciliados('reconciliation_id').order('tx_date', { ascending: false }).order('id', { ascending: true }).limit(1),
     db.from('bank_transactions').select('id', { count: 'exact', head: true })
       .eq('client_id', clientId).eq('account_id', accountId)
       .eq('status', 'excluded').lte('tx_date', statementDate),
+    // Onde o histórico da conta no sistema começa, se for DEPOIS da data: é o
+    // que diz "o extrato teve movimento, mas ele não chegou aqui".
+    db.from('bank_transactions').select('tx_date')
+      .eq('client_id', clientId).eq('account_id', accountId)
+      .neq('status', 'excluded').gt('tx_date', statementDate)
+      .order('tx_date', { ascending: true }).limit(1),
   ])
   if (qtd.error) return { ...nada, error: qtd.error }
   if (maisRecente.error) return { ...nada, error: maisRecente.error }
   if (excluidos.error) return { ...nada, error: excluidos.error }
+  if (depois.error) return { ...nada, error: depois.error }
+  const primeiroDepois = dataISO(depois.data?.[0]?.tx_date)
 
   // A data da conciliação que guarda o mais recente deles: é o que diz se ela
   // é POSTERIOR (conciliar 12/2025 depois de 10/2026) — o caso traiçoeiro.
@@ -129,7 +139,7 @@ async function porQueVazia(db: any, clientId: string, accountId: string, stateme
       conciliadosEm = rec ? normalizarConciliacao(rec).statement_date : null
     }
   }
-  return { jaConciliados: qtd.count ?? 0, conciliadosEm, excluidos: excluidos.count ?? 0, error: null }
+  return { jaConciliados: qtd.count ?? 0, conciliadosEm, excluidos: excluidos.count ?? 0, primeiroDepois, error: null }
 }
 
 /**
@@ -208,11 +218,11 @@ export async function GET(req: NextRequest) {
     if (errPendentes) return NextResponse.json({ error: `Falhou ao contar os lançamentos ainda não aprovados: ${errPendentes.message}` }, { status: 500 })
     pendentesNaoAprovados = count ?? 0
 
-    composicao = { elegiveis: elegiveis.length, naoAprovados: pendentesNaoAprovados, jaConciliados: 0, conciliadosEm: null, excluidos: 0 }
+    composicao = { elegiveis: elegiveis.length, naoAprovados: pendentesNaoAprovados, jaConciliados: 0, conciliadosEm: null, excluidos: 0, primeiroDepois: null }
     if (!elegiveis.length) {
       const vazia = await porQueVazia(db, clientId, accountId, statementDate, emAberto?.id ?? null, historico)
       if (vazia.error) return NextResponse.json({ error: `Falhou ao conferir por que a lista está vazia: ${vazia.error.message}` }, { status: 500 })
-      composicao = { ...composicao, jaConciliados: vazia.jaConciliados, conciliadosEm: vazia.conciliadosEm, excluidos: vazia.excluidos }
+      composicao = { ...composicao, jaConciliados: vazia.jaConciliados, conciliadosEm: vazia.conciliadosEm, excluidos: vazia.excluidos, primeiroDepois: vazia.primeiroDepois }
     }
   }
 

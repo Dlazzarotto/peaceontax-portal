@@ -279,14 +279,19 @@ export function sinalDoExtrato(tipoDaConta: unknown): 1 | -1 {
  * O que existe na conta até a data do extrato — para a tela dizer POR QUE a
  * lista ficou vazia. Lista vazia sem explicação é uma afirmação falsa: "Nenhum
  * lançamento aprovado nesta conta até a data informada" fez a equipe concluir
- * que não houve movimento numa conta (Activated Youth) com 80 lançamentos. Três
- * causas dão a MESMA lista vazia e pedem coisas diferentes:
+ * que não houve movimento numa conta (Activated Youth) com 80 lançamentos.
+ * Conferido em produção: os 80 estavam aprovados e livres — a data final era
+ * ANTERIOR ao primeiro lançamento da conta no sistema (05/27/2025: o histórico
+ * pela conexão começa ali), e o extrato daquele mês tinha movimento que nunca
+ * chegou. Quatro causas dão a MESMA lista vazia e pedem coisas diferentes:
  *  · não aprovados (🔵 Reconhecidas / 🟠 Não reconhecidas): a conciliação só
  *    usa o 📖 Registro — aprovar e carregar de novo;
  *  · já numa conciliação concluída — a de uma data POSTERIOR é o caso traiçoeiro:
  *    conciliar 12/2025 depois de já ter conciliado 10/2026 não acha nada, e o
  *    saldo inicial sugerido vem da de 10/2026;
- *  · excluídos (🚫 Excluídas).
+ *  · excluídos (🚫 Excluídas);
+ *  · nada até a data, mas a conta tem lançamentos DEPOIS dela: o histórico no
+ *    sistema começa depois — o que veio antes se importa pelos extratos.
  */
 export interface ComposicaoDaLista {
   /** o que a tela lista: aprovados livres e os da conciliação em andamento */
@@ -299,6 +304,8 @@ export interface ComposicaoDaLista {
   conciliadosEm: string | null
   /** excluídos até a data */
   excluidos: number
+  /** o primeiro lançamento da conta DEPOIS da data (YYYY-MM-DD): onde o histórico no sistema começa */
+  primeiroDepois: string | null
 }
 
 const mmddyyyyDe = (d: string | null | undefined): string => {
@@ -306,9 +313,15 @@ const mmddyyyyDe = (d: string | null | undefined): string => {
   return m ? `${m[2]}/${m[3]}/${m[1]}` : String(d ?? '')
 }
 
+/** O dia anterior (YYYY-MM-DD), para o recorte "até" da importação. Dia torto sai como veio. */
+const vesperaDe = (d: string): string => {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(d)
+  return m ? new Date(Date.UTC(+m[1], +m[2] - 1, +m[3] - 1)).toISOString().slice(0, 10) : d
+}
+
 /**
  * Null quando há o que listar; senão, o título, o que fazer em cada caso e se
- * a conta TEM lançamentos até a data (a tela destaca esse caso: é o que parecia
+ * a conta TEM lançamentos no sistema (a tela destaca: é o caso que parecia
  * "não houve movimento").
  */
 export function explicacaoDaListaVazia(c: ComposicaoDaLista, data: string): { titulo: string; itens: string[]; comMovimento: boolean } | null {
@@ -333,6 +346,16 @@ export function explicacaoDaListaVazia(c: ComposicaoDaLista, data: string): { ti
   if (c.excluidos > 0) {
     itens.push(`${c.excluidos} ${c.excluidos === 1 ? 'lançamento foi excluído' : 'lançamentos foram excluídos'} (🚫 Excluídas) — `
       + 'não entram na conciliação nem no Balanço.')
+  }
+  if (!itens.length && c.primeiroDepois) {
+    const primeiro = mmddyyyyDe(c.primeiroDepois)
+    return {
+      titulo: `Nenhum lançamento desta conta até ${ate} — o primeiro no sistema é de ${primeiro}.`,
+      itens: [`O que o extrato mostra antes de ${primeiro} não chegou ao sistema: a conexão com o banco traz só parte do histórico, `
+        + 'conforme o banco, ou os extratos anteriores não foram importados. Importe os extratos desses meses nesta mesma conta '
+        + `— no CSV, com o recorte "até ${mmddyyyyDe(vesperaDe(c.primeiroDepois))}" — e carregue de novo.`],
+      comMovimento: true,
+    }
   }
   if (!itens.length) {
     return {
