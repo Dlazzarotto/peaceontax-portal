@@ -7,10 +7,21 @@
 //   preview: false → grava em bank_transactions com o mesmo dedupe do PDF
 //
 // Aceita os formatos comuns: Debit/Credit separados ou coluna única Amount.
+//
+// Conta de CARTÃO: o sinal vai para o do livro (compra sai, pagamento entra)
+// por `sinaisDoCartao` — a coluna única "Amount" entrava como estava, e nos
+// emissores que imprimem compra positiva (Discover, Amex) a fatura INTEIRA
+// virava entrada de dinheiro. A conta nova diz o TIPO (antes nascia sempre
+// "checking"), e o nome de uma conta que já existe é recusado: o upsert por
+// nome regravava o tipo dela — o cartão virava conta corrente.
 
 import { NextRequest, NextResponse } from 'next/server'
 import { getAuth, canAccessClient, serviceDb } from '@/lib/api-auth'
 import { applyRulesToClient } from '@/lib/apply-rules'
+import { ehCartao } from '@/lib/tipo-de-conta'
+import { sinaisDoCartao } from '@/lib/sinal-de-cartao'
+
+const TIPOS_DE_CONTA = ['checking', 'savings', 'credit_card']
 
 export const dynamic = 'force-dynamic'
 export const maxDuration = 300
@@ -103,12 +114,34 @@ export async function POST(req: NextRequest) {
     const clientId = String(form.get('clientId') || '')
     const accountId = String(form.get('accountId') || '') || null
     const accountName = String(form.get('accountName') || '').trim()
+    const accountType = String(form.get('accountType') || 'checking')
     const preview = String(form.get('preview') || '') === 'true'
     const from = String(form.get('from') || '')   // recorte opcional: só a partir desta data
     const to   = String(form.get('to') || '')     // e/ou até esta data
 
     if (!file || !clientId) return NextResponse.json({ error: 'file e clientId obrigatórios' }, { status: 400 })
     if (!(await canAccessClient(auth, clientId))) return NextResponse.json({ error: 'Sem acesso' }, { status: 403 })
+    if (!accountId && accountName && !TIPOS_DE_CONTA.includes(accountType)) {
+      return NextResponse.json({ error: 'Conta nova: o tipo é conta corrente, poupança ou cartão de crédito.' }, { status: 400 })
+    }
+
+    // A conta decide o sinal: tem de ser DESTE cliente, e conta nova não pode
+    // repetir o nome de uma existente (o upsert por nome regravava o tipo dela).
+    let tipoDaConta = accountType
+    const dbc = serviceDb()
+    if (accountId) {
+      const { data: acc, error: errConta } = await dbc.from('bank_accounts')
+        .select('client_id, type').eq('id', accountId).maybeSingle()
+      if (errConta) return NextResponse.json({ error: `Falhou ao ler a conta escolhida: ${errConta.message}` }, { status: 500 })
+      if (!acc || acc.client_id !== clientId) return NextResponse.json({ error: 'A conta escolhida não é deste cliente.' }, { status: 400 })
+      tipoDaConta = acc.type
+    } else if (accountName) {
+      const { data: mesmoNome, error: errNome } = await dbc.from('bank_accounts')
+        .select('id').eq('client_id', clientId).eq('name', accountName).maybeSingle()
+      if (errNome) return NextResponse.json({ error: `Falhou ao conferir o nome da conta: ${errNome.message}` }, { status: 500 })
+      if (mesmoNome) return NextResponse.json({ error: `Já existe a conta "${accountName}" neste cliente — escolha-a na lista em vez de criar outra.` }, { status: 409 })
+    }
+    const cartao = ehCartao(tipoDaConta)
 
     const rows = parseCsv(await file.text())
     if (rows.length < 2) return NextResponse.json({ error: 'CSV vazio ou ilegível' }, { status: 422 })
@@ -156,6 +189,12 @@ export async function POST(req: NextRequest) {
     if (parsed.length === 0) {
       return NextResponse.json({ error: 'Nenhuma linha válida encontrada no CSV' }, { status: 422 })
     }
+
+    // Cartão: o sinal do livro sobre o arquivo INTEIRO (a convenção é do
+    // emissor, não do período), antes da prévia e do recorte.
+    const acerto = cartao ? sinaisDoCartao(parsed) : null
+    if (acerto) parsed.splice(0, parsed.length, ...acerto.linhas)
+    const sinais = acerto ? { invertidas: acerto.invertidas, conferir: acerto.conferir, resumo: acerto.resumo } : null
 
     // Recorte de período (evita reimportar meses que já vieram por PDF/Plaid)
     const emJanela = parsed.filter(p =>
@@ -214,7 +253,7 @@ export async function POST(req: NextRequest) {
       }
 
       return NextResponse.json({
-        ok: true, preview: true, resumo, amostra: parsed.slice(0, 6),
+        ok: true, preview: true, resumo, sinais, amostra: parsed.slice(0, 6),
         existentes: {
           total: (jaExiste || []).length,
           contas: Object.entries(porConta).map(([id, v]) => ({ accountId: id, ...v })),
@@ -232,11 +271,11 @@ export async function POST(req: NextRequest) {
     const db = serviceDb()
     let contaId = accountId
     if (!contaId && accountName) {
-      const { data: acc } = await db.from('bank_accounts').upsert(
-        { client_id: clientId, name: accountName, account_hint: accountName, type: 'checking' },
-        { onConflict: 'client_id,name' }
-      ).select('id').single()
-      contaId = acc?.id ?? null
+      const { data: acc, error: errCriar } = await db.from('bank_accounts')
+        .insert({ client_id: clientId, name: accountName, account_hint: accountName, type: accountType })
+        .select('id').single()
+      if (errCriar || !acc) return NextResponse.json({ error: `Falhou ao criar a conta: ${errCriar?.message || 'sem resposta'}` }, { status: 500 })
+      contaId = acc.id
     }
 
     const registros = emJanela.map(p => ({
@@ -273,6 +312,7 @@ export async function POST(req: NextRequest) {
       inseridas,
       duplicadas: emJanela.length - inseridas,
       foraDoPeriodo: parsed.length - emJanela.length,
+      sinais,
       ruled,
     })
   } catch (e) {

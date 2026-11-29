@@ -81,7 +81,11 @@ Vêm da seção 2 da especificação. Toda mudança de código precisa respeitá
   `app/api/bookkeeping/rules/route.ts` (`casaTexto`, `limparRuido`,
   `sentidoTransferencia`, `contasDeFora`, `cartaoCitado`, `ehPagamentoNoCartao`,
   isolamento `nonprofit`). Alterou um, altera os três. Unificar num módulo
-  único é dívida aceita, não decisão tomada.
+  único é dívida aceita, não decisão tomada. (Conferido em 11/2026:
+  `ehPagamentoNoCartao` só existe em `apply-rules` e `categorize` — a rota de
+  regras não reconhece pagamento de cartão. O texto dele é também o de
+  `PAGAMENTO_NO_CARTAO`, em `lib/sinal-de-cartao.ts`, e a auditoria confere
+  que os três são o MESMO.)
 - **Sessão não é identidade.** O `middleware.ts` só garante que existe login
   — a sessão de um cliente bate em qualquer rota. Conferir QUEM está
   chamando é obrigatório DENTRO da rota (`getAuth`, `getUser` + filtro por
@@ -1815,7 +1819,76 @@ Vêm da seção 2 da especificação. Toda mudança de código precisa respeitá
   causa estava descartada; a do volume não foi confirmada. O conserto cobre
   as duas, e a migração (testada no PG 16, com a tabela inexistente e com a
   do painel faltando colunas) deixa o schema escrito. 59 casos em
-  `testes/conciliacao-bancaria.mts`; 14 conferências novas, todas sabotadas.
+  `testes/conciliacao-bancaria.mts` naquela entrega; 14 conferências novas, todas sabotadas.
+  **E a lista vazia diz POR QUÊ** (`explicacaoDaListaVazia`, `composicao` no
+  GET). Na Activated Youth (80 lançamentos em 2025) a tela dizia "Nenhum
+  lançamento aprovado nesta conta até a data informada" e a equipe concluiu
+  que NÃO HOUVE MOVIMENTO. **O primeiro diagnóstico errou**: apontou "não
+  aprovados" ou "já noutra conciliação", e a consulta em produção mostrou os
+  80 aprovados e LIVRES. A causa era o PERÍODO: o histórico da conta no
+  sistema começa em 05/27/2025 (o BofA entrega 18 meses ao Plaid) e a data
+  final pedida era anterior — o extrato daquele mês tinha movimento que nunca
+  chegou. Quatro causas dão a mesma lista vazia e pedem coisas diferentes:
+  **data antes do histórico** (`primeiroDepois`: a tela diz onde ele começa e
+  o recorte "até" a véspera para importar os extratos anteriores); **não
+  aprovados** (🔵 Reconhecidas / 🟠 Não reconhecidas — a conciliação só usa o
+  📖 Registro; a faixa amarela pequena acima da tabela dizia o contrário
+  dela); **já numa conciliação concluída** — a POSTERIOR é traiçoeira:
+  conciliar 12/2025 depois de 10/2026 não acha nada e o saldo inicial
+  sugerido vem da de 10/2026, sem aviso; e **excluídos**. A rota conta cada
+  um SÓ com a lista vazia — no caso comum, nenhuma consulta a mais — e
+  contagem que falha é 500, não "0". A tela troca a frase pelo quadro com o
+  caso e o que fazer; a faixa amarela fica só para a lista com itens. Na
+  posterior, o caminho para dar ao Balanço o saldo daquela data é o mesmo
+  saldo nos dois campos e concluir — conferido no build: fecha com 0
+  lançamentos e o Balanço passa a ter o saldo. 92 casos em
+  `testes/conciliacao-bancaria.mts`; uma conferência na auditoria, sabotada
+  de 12 jeitos; 23 conferências no navegador, no build de produção.
+- **Fatura de cartão importada entra com o sinal do LIVRO, decidido em
+  código — e a conta é escolhida na TELA, nunca pelo nome que a IA leu**
+  (`lib/sinal-de-cartao.ts`, `/api/bookkeeping/extract`,
+  `/api/bookkeeping/import-csv`, painel "⬇️ Importar transações" do
+  `BookkeepingTab`). As faturas da Discover da Activation Church (jan–mai/2025)
+  entraram com os PAGAMENTOS como SAÍDA. No PDF o sinal era da IA, sob uma
+  regra escrita para CONTA BANCÁRIA ("payments: NEGATIVE"), e a fatura também
+  imprime o pagamento negativo: a dívida do cartão crescia a cada pagamento, o
+  motor não o reconhecia (`ehPagamentoNoCartao` exige valor positivo) e ele não
+  casava com a saída da conta corrente (mesmo sinal dos dois lados). E a conta
+  saía do `account_hint` lido no PDF: nome diferente do cadastrado criava OUTRA
+  conta (a origem provável da 8301 em dobro) e o tipo vinha de `/credit|card/`
+  no nome — "Discover ...2493" virava conta corrente. No CSV, a coluna única
+  "Amount" entrava como estava: emissor que imprime compra positiva (Discover,
+  Amex) invertia a fatura INTEIRA; a conta nova nascia sempre `checking`; e o
+  `upsert` por nome REGRAVAVA o tipo de uma conta existente.
+  **A regra** (`sinaisDoCartao`, princípio 7): as linhas se dividem em
+  PAGAMENTOS (o texto do motor) e o RESTO; o grupo cujo total vem ao contrário
+  do livro — pagamento soma positivo, o resto negativo — é virado INTEIRO, o
+  que preserva o sinal relativo dentro dele (o estorno continua oposto à
+  compra; o pagamento devolvido, oposto ao pagamento). Serve para qualquer
+  entrada: a impressa (os dois viram), a do livro (nada muda) e a mistura da
+  regra de banco (só os pagamentos viram). Grupo vazio ou de soma zero fica
+  como veio; só o resto virando com pagamento já positivo marca `conferir`
+  (arquivo sem sinal: o estorno saiu como compra). No PDF de cartão a IA só
+  COPIA o valor como impresso; quem põe no sinal do livro é o código.
+  **A conta**: a tela pede (ou cria, dizendo o tipo), a rota confere que é do
+  cliente do documento, recusa sem conta e recusa conta nova com nome de uma
+  existente; a conta nova só nasce depois de a leitura dar certo. O PDF ganhou
+  o recorte de período (de/até), como o CSV e o QuickBooks — a descrição do
+  PDF e a do Plaid diferem e a trava de duplicidade não pega. A prévia do CSV
+  se refaz quando a conta ou o tipo da conta nova muda (senão "entradas/saídas"
+  da prévia discordariam do que entra). A rota de PDF lê o endereço da IA de
+  `ANTHROPIC_BASE_URL` (padrão: o oficial) só para o teste apontar uma IA de
+  mentira. 33 casos em `testes/sinal-de-cartao.mts`, com as linhas REAIS das
+  faturas; sete conferências na auditoria, sabotadas de 11 jeitos; 36
+  conferências no build de produção (PDF e CSV, IA e storage de mentira); a
+  correção em SQL dos PDFs já importados testada no PG 16 (as duas convenções,
+  a segunda rodada que não desfaz, a trava de conciliação, a transação única).
+  **Não testado daqui**: a IA de verdade lendo o PDF de verdade (sem chave no
+  container) — por isso o sinal não depende dela. **Dívida aberta**: o
+  `DELETE /api/bookkeeping/transactions?documentId=` existe e a tela não o
+  oferece ("Exclua-as antes de reprocessar" aponta para nada), e ele apaga
+  lançamento APROVADO sem senha, motivo nem trilha (princípios 2 e 3) —
+  desfazer importação é decisão do sócio.
 - **UTF-8 sem BOM, sempre.** O projeto já sofreu com acentos corrompidos
   (o "ã" virando "A" com til mais "£") por arquivos copiados de ZIP e
   editados no Windows. A

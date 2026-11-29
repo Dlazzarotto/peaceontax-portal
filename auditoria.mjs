@@ -3250,7 +3250,67 @@ titulo('DEMONSTRATIVO DO CLIENTE: FORMATO QUICKBOOKS, BALANCO QUE FECHA, A FIRMA
     confere('Saldo de cartao digitado negativo e avisado na conciliacao',
       /\{sinal < 0 && \(Number\(beginning\) < 0 \|\| Number\(ending\) < 0\) && \([\s\S]{0,400}?é <b>crédito<\/b> a favor do cliente[\s\S]{0,300}?faz o Balanço ler o cartão como dinheiro/.test(rec),
       'quem digitasse a divida do cartao negativa, como antes, gravaria o cartao como dinheiro no Balanco sem aviso')
+    // Lista vazia sem explicacao e afirmacao falsa: a Activated Youth tinha 80
+    // lancamentos e a tela dizia "Nenhum lancamento aprovado nesta conta" — a
+    // equipe concluiu que nao houve movimento. Tres causas dao a mesma lista vazia.
+    const rotConc = semComentarios('app/api/bookkeeping/reconciliation/route.ts') || ''
+    confere('A lista vazia da conciliacao diz por que',
+      /export function explicacaoDaListaVazia\(/.test(conc)
+      && /if \(!elegiveis\.length\) \{\s*const vazia = await porQueVazia\(/.test(rotConc)
+      && /\.not\('reconciliation_id', 'is', null\)/.test(rotConc) && /\.eq\('status', 'excluded'\)/.test(rotConc)
+      && /if \(vazia\.error\) return NextResponse\.json/.test(rotConc)
+      && /pendentesNaoAprovados,\s*composicao,/.test(rotConc)
+      // O caso REAL da Activated Youth: a data era anterior ao primeiro lancamento da conta.
+      && /\.gt\('tx_date', statementDate\)/.test(rotConc) && /if \(depois\.error\) return/.test(rotConc)
+      && /primeiroDepois: vazia\.primeiroDepois/.test(rotConc)
+      && /if \(!itens\.length && c\.primeiroDepois\)/.test(conc)
+      && /setComposicao\(d\.composicao \?/.test(rec)
+      && /explicacaoDaListaVazia\(composicao\.c, composicao\.data\)/.test(rec)
+      && !/Nenhum lançamento aprovado nesta conta até a data informada/.test(rec),
+      'a conciliacao diria "nenhum lancamento" numa conta com movimento, e a equipe concluiria que nao houve movimento')
   }
+}
+
+titulo('FATURA DE CARTAO IMPORTADA: O SINAL DO LIVRO, DECIDIDO EM CODIGO')
+// O pagamento da fatura da Discover entrava como SAIDA: a importacao de PDF
+// deixava o sinal com a IA, sob a regra de conta bancaria ("payments:
+// NEGATIVE"), e a conta saia do nome que a IA lia no PDF (criava outra conta,
+// e o tipo vinha de um regex no nome). O CSV de coluna unica "Amount" entrava
+// como estava: emissor que imprime compra positiva invertia a fatura inteira.
+{
+  const semComent = t => t.split('\n').filter(l => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n')
+  const ler = a => existsSync(join(raiz, a)) ? semComent(readFileSync(join(raiz, a), 'utf8')) : ''
+  const confere = (nome, cond, porque) => cond ? ok(nome) : falta(nome, porque)
+  const sinal = ler('lib/sinal-de-cartao.ts'), pdf = ler('app/api/bookkeeping/extract/route.ts')
+  const csv = ler('app/api/bookkeeping/import-csv/route.ts'), tela = ler('components/BookkeepingTab.tsx')
+  // "Pagamento no cartao" e UMA definicao: o texto do motor e o da regra do sinal.
+  const literal = (sinal.match(/export const PAGAMENTO_NO_CARTAO = (\/[^\n]+\/i)\s*$/m) || [])[1]
+  const motor = ['lib/apply-rules.ts', 'app/api/bookkeeping/categorize/route.ts']
+  confere('Pagamento no cartao: o mesmo texto no motor e na regra do sinal',
+    !!literal && motor.every(a => ler(a).includes(literal + '.test(desc)')),
+    'a importacao e o motor discordariam do que e pagamento da fatura')
+  confere('A regra do sinal vira o GRUPO que soma ao contrario do livro',
+    /const inverteuPagamentos = somaPag < 0/.test(sinal) && /const inverteuResto = somaResto > 0/.test(sinal),
+    'pagamento entraria como saida, ou a compra como entrada')
+  confere('PDF: a conta vem da tela e e do cliente do documento -- nao do nome lido pela IA',
+    /acc\.client_id !== doc\.client_id/.test(pdf) && /Escolha em qual conta importar este extrato/.test(pdf)
+    && !/account_hint\?\.trim\(\)/.test(pdf) && !/onConflict: 'client_id,name'/.test(pdf),
+    'nome diferente do cadastrado criaria outra conta, e o tipo sairia de um regex no nome')
+  confere('PDF: no cartao a IA copia o valor como impresso, e o sinal do livro e posto em codigo',
+    /text: instrucoesDoExtrato\(cartao\)/.test(pdf) && /copy each value with its sign EXACTLY as the statement prints it/.test(pdf)
+    && /const acerto = cartao \? sinaisDoCartao\(naJanela/.test(pdf) && /const lancamentos = acerto \? acerto\.linhas : naJanela/.test(pdf),
+    'o pagamento da fatura entraria como saida (regra de banco: payments NEGATIVE)')
+  confere('PDF: recorte de periodo antes de gravar',
+    /const naJanela = txs\.filter\(t => \(!from \|\| t\.date >= from\) && \(!to \|\| t\.date <= to\)\)/.test(pdf),
+    'o mes que o banco conectado ja trouxe entraria de novo, com outra descricao')
+  confere('CSV: conta de cartao tem o sinal do livro, e conta nova diz o tipo',
+    /const acerto = cartao \? sinaisDoCartao\(parsed\) : null/.test(csv) && /acc\.client_id !== clientId/.test(csv)
+    && /type: accountType/.test(csv) && !/type: 'checking' \}/.test(csv) && !/onConflict: 'client_id,name'/.test(csv),
+    'Discover/Amex em CSV entrariam com a fatura inteira invertida; o upsert por nome regravaria o tipo de uma conta')
+  confere('A tela manda a conta escolhida, o tipo da conta nova e refaz a previa do CSV pela conta',
+    /corpo\.accountId = pdfConta/.test(tela) && /corpo\.novaConta = \{ name: pdfNovaNome\.trim\(\), type: pdfNovaTipo \}/.test(tela)
+    && /fd\.append\('accountType', csvNewTipo\)/.test(tela) && /\}, \[csvFile, csvAcc, csvNewTipo, clientId\]\)/.test(tela),
+    'a rota recusaria sem conta, ou a previa mostraria um sinal diferente do que entra')
 }
 
 titulo('DUPLICACOES A DECIDIR (nao sao erros, sao escolhas)')

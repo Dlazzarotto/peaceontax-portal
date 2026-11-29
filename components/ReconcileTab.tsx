@@ -4,7 +4,7 @@
 // diferença zero → fechar. Só considera o que está no REGISTRO (aprovado).
 
 import { useState, useEffect, useCallback, memo } from 'react'
-import { apurarConciliacao, sinalDoExtrato } from '@/lib/conciliacao-bancaria'
+import { apurarConciliacao, sinalDoExtrato, explicacaoDaListaVazia, type ComposicaoDaLista } from '@/lib/conciliacao-bancaria'
 
 interface Acc { id: string; name: string; type?: string | null }
 interface Props { clientId: string; accounts: Acc[] }
@@ -70,6 +70,9 @@ export default function ReconcileTab({ clientId, accounts }: Props) {
   const [cleared, setCleared] = useState<Set<string>>(new Set())
   const [historico, setHistorico] = useState<any[]>([])
   const [pendentes, setPendentes] = useState(0)
+  // O que existe na conta FORA da lista, com a data que foi carregada (a data
+  // do campo pode mudar depois sem recarregar): a lista vazia diz por quê.
+  const [composicao, setComposicao] = useState<{ c: ComposicaoDaLista; data: string } | null>(null)
   const [busy, setBusy] = useState(false)
   const [msg, setMsg] = useState('')
   const [carregado, setCarregado] = useState(false)
@@ -90,7 +93,7 @@ export default function ReconcileTab({ clientId, accounts }: Props) {
   // Ao trocar de conta: histórico e saldo inicial sugerido
   useEffect(() => {
     if (!accountId) return
-    setCarregado(false); setTxs([]); setCleared(new Set()); setMsg('')
+    setCarregado(false); setTxs([]); setCleared(new Set()); setMsg(''); setComposicao(null)
     pedir(`/api/bookkeeping/reconciliation?clientId=${clientId}&accountId=${accountId}`)
       .then(d => {
         if (!d?.ok) { setMsg(`Erro: ${d?.error}`); return }
@@ -138,11 +141,12 @@ export default function ReconcileTab({ clientId, accounts }: Props) {
       `/api/bookkeeping/reconciliation?clientId=${clientId}&accountId=${accountId}&statementDate=${statementDate}`)
     setBusy(false)
     // Volume acima do teto não é defeito: a rota diz quantos são e o que fazer.
-    if (d?.excesso) { setCarregado(false); setTxs([]); setCleared(new Set()); setMsg(`⚠️ ${d.error}`); return }
+    if (d?.excesso) { setCarregado(false); setTxs([]); setCleared(new Set()); setComposicao(null); setMsg(`⚠️ ${d.error}`); return }
     if (!d?.ok) { setMsg(`Erro: ${d?.error}`); return }
     setTxs(d.elegiveis || [])
     setCleared(new Set(d.jaMarcados || []))
     setPendentes(d.pendentesNaoAprovados || 0)
+    setComposicao(d.composicao ? { c: d.composicao, data: statementDate } : null)
     setHistorico(d.historico || [])
     setCarregado(true)
   }
@@ -298,7 +302,8 @@ export default function ReconcileTab({ clientId, accounts }: Props) {
               </button>
             </div>
 
-            {pendentes > 0 && (
+            {/* Com a lista vazia, quem explica é o quadro da tabela (explicacaoDaListaVazia). */}
+            {pendentes > 0 && txs.length > 0 && (
               <p style={{ fontSize:12, color:'#6a5a10', background:'#fff7e0', border:'1px solid #e0c060',
                 borderRadius:8, padding:'8px 11px', margin:'10px 0 0', lineHeight:1.5 }}>
                 ⚠️ Há {pendentes} lançamento(s) desta conta no período que ainda <b>não foram aprovados</b> —
@@ -350,11 +355,28 @@ export default function ReconcileTab({ clientId, accounts }: Props) {
               </thead>
               <tbody>
                 {txs.map(t => <Linha key={t.id} t={t} on={cleared.has(t.id)} alternar={toggle} />)}
-                {txs.length === 0 && (
-                  <tr><td colSpan={5} style={{ padding:'18px 12px', color:'#9aaab0', fontSize:13 }}>
-                    Nenhum lançamento aprovado nesta conta até a data informada.
-                  </td></tr>
-                )}
+                {txs.length === 0 && (() => {
+                  // Lista vazia sem explicação é afirmação falsa: "nenhum lançamento"
+                  // numa conta com 80 fazia concluir que não houve movimento.
+                  const porque = composicao ? explicacaoDaListaVazia(composicao.c, composicao.data) : null
+                  const comMovimento = !!porque?.comMovimento
+                  return (
+                    <tr><td colSpan={5} style={{ padding:'14px 12px' }}>
+                      {porque ? (
+                        <div style={{ fontSize:13, lineHeight:1.55, color: comMovimento ? '#6a4a00' : '#5a6a80',
+                          background: comMovimento ? '#fff7e0' : 'transparent', border: comMovimento ? '1px solid #e0c060' : 'none',
+                          borderRadius:8, padding: comMovimento ? '10px 12px' : 0 }}>
+                          <div style={{ fontWeight:700 }}>{comMovimento ? '⚠️ ' : ''}{porque.titulo}</div>
+                          <ul style={{ margin:'6px 0 0', paddingLeft:18 }}>
+                            {porque.itens.map(i => <li key={i} style={{ marginTop:3 }}>{i}</li>)}
+                          </ul>
+                        </div>
+                      ) : (
+                        <span style={{ color:'#9aaab0', fontSize:13 }}>Nada para conciliar até a data informada.</span>
+                      )}
+                    </td></tr>
+                  )
+                })()}
               </tbody>
             </table>
           </div>
