@@ -14,6 +14,7 @@ import { dataDaFirma } from '@/lib/dia-da-firma'
 import { avisoDaLista, type Grupo } from '@/lib/lista-de-lancamentos'
 import { mensagemDaSincronizacao } from '@/lib/plaid-paginacao'
 import { lerDaUrl, gravarNaUrl } from '@/lib/url-da-tela'
+import { ehCartao } from '@/lib/tipo-de-conta'
 
 // As abas do livro. A aba vai para a URL (`vista`): é por ela que o Voltar de
 // um relatório devolve à aba Relatórios em vez da inicial (lib/url-da-tela.ts).
@@ -196,6 +197,14 @@ export default function BookkeepingTab({ clientId }: Props) {
   const [statements, setStatements] = useState<Doc[]>([])
   const [loading, setLoading] = useState(true)
   const [extracting, setExtracting] = useState<string|null>(null)
+  // Importar PDF: a CONTA é escolhida aqui. O nome que a IA lia no PDF criava
+  // outra conta quando não batia com o cadastrado (a 8301 em dobro) e decidia
+  // o tipo por regex ("Discover ...2493" virava conta corrente).
+  const [pdfAlvo, setPdfAlvo] = useState<{ id: string; nome: string } | null>(null)
+  const [pdfConta, setPdfConta] = useState('')
+  const [pdfNovaNome, setPdfNovaNome] = useState('')
+  const [pdfNovaTipo, setPdfNovaTipo] = useState('checking')
+  const [pdfDe, setPdfDe] = useState(''); const [pdfAte, setPdfAte] = useState('')
   const [msg, setMsg] = useState('')
   const [year, setYear] = useState<number | 'all'>(new Date().getFullYear())
   const [statusFilter, setStatusFilter] = useState<string>('all')
@@ -257,6 +266,7 @@ export default function BookkeepingTab({ clientId }: Props) {
   const [csvPrev, setCsvPrev]     = useState<any>(null)
   const [csvAcc, setCsvAcc]       = useState('')
   const [csvNewAcc, setCsvNewAcc] = useState('')
+  const [csvNewTipo, setCsvNewTipo] = useState('checking')
   const [csvBusy, setCsvBusy]     = useState(false)
   // Importação do histórico do QuickBooks (relatório exportado)
   const [qbFile, setQbFile]     = useState<File | null>(null)
@@ -324,6 +334,27 @@ export default function BookkeepingTab({ clientId }: Props) {
     setCsvFrom(''); setCsvTo('')   // por padrão importa tudo; o recorte é decisão sua
   }
 
+  // A prévia depende da CONTA: no cartão, o sinal vai para o do livro. Trocar a
+  // conta, ou o tipo da conta nova, refaz a prévia — senão ela mostraria
+  // "entradas/saídas" diferentes do que vai entrar.
+  useEffect(() => {
+    if (!csvFile) return
+    let vivo = true
+    const fd = new FormData()
+    fd.append('file', csvFile); fd.append('clientId', clientId); fd.append('preview', 'true')
+    if (csvAcc) fd.append('accountId', csvAcc)
+    else fd.append('accountType', csvNewTipo)
+    fetch('/api/bookkeeping/import-csv', { method: 'POST', body: fd })
+      .then(r => r.json())
+      .catch(e => ({ error: (e as Error).message }))
+      .then(r => {
+        if (!vivo) return
+        if (r?.ok) setCsvPrev(r)
+        else setMsg(`Erro ao refazer a prévia para esta conta: ${r?.error || 'sem resposta'}`)
+      })
+    return () => { vivo = false }
+  }, [csvFile, csvAcc, csvNewTipo, clientId])
+
   const qbPreviewFile = async (f: File) => {
     setQbBusy(true); setMsg(''); setQbPrev(null)
     const fd = new FormData()
@@ -374,7 +405,7 @@ export default function BookkeepingTab({ clientId }: Props) {
     const fd = new FormData()
     fd.append('file', csvFile); fd.append('clientId', clientId); fd.append('preview', 'false')
     if (csvAcc) fd.append('accountId', csvAcc)
-    else if (csvNewAcc.trim()) fd.append('accountName', csvNewAcc.trim())
+    else if (csvNewAcc.trim()) { fd.append('accountName', csvNewAcc.trim()); fd.append('accountType', csvNewTipo) }
     if (csvFrom) fd.append('from', csvFrom)
     if (csvTo) fd.append('to', csvTo)
     let r: any
@@ -388,8 +419,9 @@ export default function BookkeepingTab({ clientId }: Props) {
       + (r.duplicadas ? ` · ${r.duplicadas} já existiam (não duplicou)` : '')
       + (r.duplicadas ? '' : '')
       + (r.foraDoPeriodo ? ` · ${r.foraDoPeriodo} fora do período escolhido (não importados)` : '')
-      + (r.ruled ? ` · ${r.ruled} reconhecido(s) pelas suas regras` : ''))
-    setCsvPrev(null); setCsvFile(null); setCsvAcc(''); setCsvNewAcc(''); setCsvFrom(''); setCsvTo('')
+      + (r.ruled ? ` · ${r.ruled} reconhecido(s) pelas suas regras` : '')
+      + (r.sinais?.resumo ? ` · ${r.sinais.resumo}` : ''))
+    setCsvPrev(null); setCsvFile(null); setCsvAcc(''); setCsvNewAcc(''); setCsvNewTipo('checking'); setCsvFrom(''); setCsvTo('')
     load()
   }
 
@@ -672,18 +704,42 @@ export default function BookkeepingTab({ clientId }: Props) {
 
   // Auto-extração: processa extratos pendentes ao abrir a aba (um por vez)
 
-  const extract = async (documentId: string, fileName: string) => {
-    if (plaidItems.length > 0 && !confirm(
-      `Importar as transações de "${fileName}"?\n\n⚠️ Este cliente tem banco conectado via Plaid. Importe este PDF somente se ele cobre um PERÍODO que o Plaid não trouxe (ex.: meses antigos) — senão as transações duplicam.\n\nO PDF continua arquivado para verificação de qualquer forma.`
+  const NOVA_CONTA = '__nova__'
+  const abrirImportacaoDoPdf = (id: string, nome: string) => {
+    setPdfAlvo({ id, nome }); setPdfConta(''); setPdfNovaNome(''); setPdfNovaTipo('checking'); setPdfDe(''); setPdfAte('')
+  }
+  const extract = async () => {
+    if (!pdfAlvo) return
+    const { id: documentId, nome: fileName } = pdfAlvo
+    if (!pdfConta || (pdfConta === NOVA_CONTA && !pdfNovaNome.trim())) {
+      setMsg('Escolha em qual conta importar este extrato (ou dê nome e tipo à conta nova).'); return
+    }
+    if (plaidItems.length > 0 && !pdfDe && !pdfAte && !confirm(
+      `Importar as transações de "${fileName}" sem recorte de período?\n\n⚠️ Este cliente tem banco conectado via Plaid. Se este extrato cobre dias que o Plaid já trouxe, use o período ("até" a véspera do primeiro lançamento do Plaid) — a descrição do PDF e a do Plaid são diferentes e as transações duplicariam.`
     )) return
     setExtracting(documentId); setMsg('')
-    const r = await fetch('/api/bookkeeping/extract', {
-      method:'POST', headers:{'content-type':'application/json'},
-      body: JSON.stringify({ documentId }),
-    })
-    const d = await r.json()
-    if (d.ok) setMsg(`✓ ${fileName}: ${d.inserted} transações extraídas${d.duplicates > 0 ? ` (${d.duplicates} duplicadas ignoradas)` : ''}${d.accountHint ? ` — ${d.accountHint}` : ''}`)
-    else setMsg(`${fileName}: ${d.error}`)
+    const corpo: Record<string, unknown> = { documentId }
+    if (pdfConta === NOVA_CONTA) corpo.novaConta = { name: pdfNovaNome.trim(), type: pdfNovaTipo }
+    else corpo.accountId = pdfConta
+    if (pdfDe) corpo.from = pdfDe
+    if (pdfAte) corpo.to = pdfAte
+    // Texto antes de JSON: um extrato longo pode estourar o tempo da função, e
+    // a Vercel devolve uma PÁGINA de erro — r.json() morreria calado.
+    let d: any
+    try {
+      const r = await fetch('/api/bookkeeping/extract', {
+        method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(corpo),
+      })
+      const bruto = await r.text()
+      try { d = JSON.parse(bruto) } catch { d = { error: `o servidor respondeu ${r.status} sem dados` } }
+    } catch (e) { d = { error: (e as Error).message } }
+    if (d?.ok) {
+      setMsg(`✓ ${fileName}: ${d.inserted} transações em "${d.conta}"`
+        + (d.duplicates > 0 ? ` (${d.duplicates} duplicadas ignoradas)` : '')
+        + (d.foraDoPeriodo > 0 ? ` · ${d.foraDoPeriodo} fora do período escolhido (não importadas)` : '')
+        + (d.sinais?.resumo ? ` · ${d.sinais.resumo}` : ''))
+      setPdfAlvo(null)
+    } else setMsg(`${fileName}: ${d?.error || 'falhou sem resposta'}`)
     setExtracting(null); load()
   }
 
@@ -1187,6 +1243,12 @@ export default function BookkeepingTab({ clientId }: Props) {
               <b>{csvPrev.resumo.total}</b> lançamentos · {fmtDate(csvPrev.resumo.de)} a {fmtDate(csvPrev.resumo.ate)}<br />
               {csvPrev.resumo.entradas} entradas · {csvPrev.resumo.saidas} saídas
               {csvPrev.resumo.ignoradas > 0 && <> · <span style={{ color:'#b02020' }}>{csvPrev.resumo.ignoradas} linha(s) ignorada(s)</span></>}
+              {csvPrev.sinais?.resumo && (
+                <span style={{ display:'block', margin:'6px 0', padding:'6px 10px', borderRadius:8, background: csvPrev.sinais.conferir ? '#fff7e0' : '#eef2ff',
+                  border: `1px solid ${csvPrev.sinais.conferir ? '#e0c060' : '#c8d4ec'}`, color:'#2D3278', fontSize:12.5 }}>
+                  {csvPrev.sinais.resumo}
+                </span>
+              )}
               <br />
               <span style={{ fontSize:11.5, color:'#8a9ab0' }}>
                 Colunas: {csvPrev.resumo.colunas.data} · {(csvPrev.resumo.colunas.descricao || []).join(' + ')} · {(csvPrev.resumo.colunas.valor || []).join(' / ')}
@@ -1253,20 +1315,25 @@ export default function BookkeepingTab({ clientId }: Props) {
             <div style={{ display:'flex', gap:8, flexWrap:'wrap', marginBottom:12 }}>
               <select value={csvAcc} onChange={e => setCsvAcc(e.target.value)} style={sel}>
                 <option value="">— nova conta —</option>
-                {accounts.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
+                {accounts.map(a => <option key={a.id} value={a.id}>{ehCartao(a.type) ? '💳' : '🏦'} {a.name}</option>)}
               </select>
-              {!csvAcc && (
+              {!csvAcc && (<>
                 <input value={csvNewAcc} onChange={e => setCsvNewAcc(e.target.value)}
                   placeholder="Nome da conta (ex.: Cambridge Savings ...1234)"
                   style={{ flex:'1 1 240px', padding:'8px 11px', border:'1.5px solid #e2e8f4', borderRadius:8, fontSize:13, outline:'none' }} />
-              )}
+                <select value={csvNewTipo} onChange={e => setCsvNewTipo(e.target.value)} style={sel}>
+                  <option value="checking">Conta corrente</option>
+                  <option value="savings">Poupança</option>
+                  <option value="credit_card">Cartão de crédito</option>
+                </select>
+              </>)}
             </div>
 
             <div style={{ display:'flex', gap:8, flexWrap:'wrap' }}>
               <button onClick={csvImport} disabled={csvBusy || (!csvAcc && !csvNewAcc.trim())} style={btn('#1a6b4a', csvBusy)}>
                 {csvBusy ? 'Importando…' : `⬇️ Importar ${csvPrev.resumo.total} lançamentos`}
               </button>
-              <button onClick={() => { setCsvPrev(null); setCsvFile(null); setCsvAcc(''); setCsvNewAcc('') }}
+              <button onClick={() => { setCsvPrev(null); setCsvFile(null); setCsvAcc(''); setCsvNewAcc(''); setCsvNewTipo('checking') }}
                 style={btn('#6a7a9a')}>Cancelar</button>
             </div>
           </div>
@@ -1416,18 +1483,62 @@ export default function BookkeepingTab({ clientId }: Props) {
         ) : (
           <div style={{ display:'flex', flexDirection:'column', gap:8 }}>
             {statements.filter(st => year === 'all' || String(st.tax_year) === String(year)).map(s => (
-              <div key={s.id} style={{ display:'flex', alignItems:'center', gap:10, padding:'8px 12px', background:'#f8faff', borderRadius:9, flexWrap:'wrap' }}>
+              <div key={s.id}>
+              <div style={{ display:'flex', alignItems:'center', gap:10, padding:'8px 12px', background:'#f8faff', borderRadius:9, flexWrap:'wrap' }}>
                 <span style={{ fontSize:13, fontWeight:600, color:'#1a2a3a', flex:1, minWidth:180 }}>📄 {s.file_name}</span>
                 <span style={{ fontSize:11, color:'#6a7a9a' }}>{s.tax_year}</span>
                 <span style={{ fontSize:11.5, color:'#8a9ab0' }}>📎 verificação</span>
                 {extractedDocIds.has(s.id) ? (
                   <span style={{ fontSize:12, color:'#1a6b4a', fontWeight:700 }}>✓ Importado</span>
                 ) : (
-                  <button onClick={() => extract(s.id, s.file_name)} disabled={!!extracting}
+                  <button onClick={() => abrirImportacaoDoPdf(s.id, s.file_name)} disabled={!!extracting}
                     style={btn('#2D3278', !!extracting)}>
                     {extracting === s.id ? '🤖 Lendo o PDF…' : '⬇️ Importar transações'}
                   </button>
                 )}
+              </div>
+              {pdfAlvo?.id === s.id && !extractedDocIds.has(s.id) && (() => {
+                const escolhida = accounts.find(a => a.id === pdfConta)
+                const cartao = pdfConta === NOVA_CONTA ? ehCartao(pdfNovaTipo) : ehCartao(escolhida?.type)
+                const pronto = !!pdfConta && (pdfConta !== NOVA_CONTA || !!pdfNovaNome.trim())
+                return (
+                  <div style={{ margin:'6px 0 4px 12px', padding:'10px 12px', border:'1.5px solid #c8d4ec', borderRadius:9, background:'#fff' }}>
+                    <div style={{ fontSize:12, fontWeight:700, color:'#0f2340', marginBottom:6 }}>Em qual conta entram as transações deste extrato?</div>
+                    <div style={{ display:'flex', gap:8, flexWrap:'wrap', marginBottom:8 }}>
+                      <select value={pdfConta} onChange={e => setPdfConta(e.target.value)} style={sel}>
+                        <option value="">— escolher a conta —</option>
+                        {accounts.map(a => <option key={a.id} value={a.id}>{ehCartao(a.type) ? '💳' : '🏦'} {a.name}</option>)}
+                        <option value={NOVA_CONTA}>➕ Conta nova…</option>
+                      </select>
+                      {pdfConta === NOVA_CONTA && (<>
+                        <input value={pdfNovaNome} onChange={e => setPdfNovaNome(e.target.value)} placeholder="Nome da conta (ex.: Discover ...2493)"
+                          style={{ flex:'1 1 200px', padding:'8px 11px', border:'1.5px solid #e2e8f4', borderRadius:8, fontSize:13, outline:'none' }} />
+                        <select value={pdfNovaTipo} onChange={e => setPdfNovaTipo(e.target.value)} style={sel}>
+                          <option value="checking">Conta corrente</option>
+                          <option value="savings">Poupança</option>
+                          <option value="credit_card">Cartão de crédito</option>
+                        </select>
+                      </>)}
+                    </div>
+                    <div style={{ display:'flex', gap:8, alignItems:'center', flexWrap:'wrap', fontSize:12, color:'#4a5a70', marginBottom:8 }}>
+                      Período (opcional): de <input type="date" value={pdfDe} onChange={e => setPdfDe(e.target.value)} style={sel} />
+                      até <input type="date" value={pdfAte} onChange={e => setPdfAte(e.target.value)} style={sel} />
+                    </div>
+                    {cartao && (
+                      <p style={{ fontSize:12, color:'#2D3278', margin:'0 0 8px', lineHeight:1.5 }}>
+                        💳 Fatura de cartão: no livro a compra <b>sai</b> e o pagamento <b>entra</b>. O sinal é acertado na importação,
+                        qualquer que seja o padrão do emissor (a Discover, por exemplo, imprime o pagamento negativo).
+                      </p>
+                    )}
+                    <div style={{ display:'flex', gap:8 }}>
+                      <button onClick={extract} disabled={!pronto || !!extracting} style={btn('#1a6b4a', !pronto || !!extracting)}>
+                        {extracting === s.id ? '🤖 Lendo o PDF…' : '⬇️ Importar'}
+                      </button>
+                      <button onClick={() => setPdfAlvo(null)} disabled={!!extracting} style={btn('#6a7a9a', !!extracting)}>Cancelar</button>
+                    </div>
+                  </div>
+                )
+              })()}
               </div>
             ))}
           </div>
