@@ -149,12 +149,16 @@ titulo('RELATORIO CONTABIL: UM PERIODO, FILTRO POR DATA, TODAS AS LINHAS')
     'app/api/bookkeeping/category-detail/route.ts': /periodoDosParametros\(/,
     'app/api/bookkeeping/vendors/route.ts':         /periodoDosParametros\(/,
     'app/api/bookkeeping/balance-sheet/route.ts':   /dataDeCorteDosParametros\(/,
+    'app/api/bookkeeping/balance-sheet/detalhe/route.ts': /dataDeCorteDosParametros\(/,
   }
   for (const [arq, periodo] of Object.entries(ROTAS)) {
     const nome = arq.split('/').slice(-2)[0]
     if (!existsSync(join(raiz, arq))) { falta(`${nome}: periodo unico e leitura paginada`, `arquivo inexistente: ${arq}`); continue }
     // Sem comentarios: o comentario que explica o defeito cita `.limit(10000)`
-    const codigo = readFileSync(join(raiz, arq), 'utf8').split('\n').filter(l => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n')
+    let codigo = readFileSync(join(raiz, arq), 'utf8').split('\n').filter(l => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n')
+    // O Balanco e o detalhe dele leem pelo leitor comum: a leitura e dele.
+    if (/lerLivroDoBalanco\(/.test(codigo) && existsSync(join(raiz, 'lib/balanco-servidor.ts')))
+      codigo += '\n' + readFileSync(join(raiz, 'lib/balanco-servidor.ts'), 'utf8').split('\n').filter(l => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n')
     if (!periodo.test(codigo)) falta(`${nome} le o periodo por lib/periodo-relatorio`, 'rota com conta propria de periodo diverge da tela e das irmas')
     else if (/\.limit\(\s*\d{4,}\s*\)/.test(codigo)) falta(`${nome} le todas as linhas`, '.limit(N) a partir de 1000 e truncamento silencioso: o PostgREST para em 1000')
     else if (/\.eq\(\s*'fiscal_year'/.test(codigo)) falta(`${nome} filtra por tx_date`, 'fiscal_year so sabe o ano; trimestre e mes precisam da data')
@@ -527,6 +531,7 @@ for (const imp of [
   'app/api/bookkeeping/vendors/route.ts',
   'app/api/bookkeeping/balance-sheet/route.ts',
   'app/api/bookkeeping/category-detail/route.ts',
+  'app/api/bookkeeping/balance-sheet/detalhe/route.ts',
   'app/api/billing/print/route.ts',
   'app/api/quotes/[id]/document/route.ts',
   'lib/relatorios-financeiro.ts',
@@ -3192,10 +3197,16 @@ titulo('DEMONSTRATIVO DO CLIENTE: FORMATO QUICKBOOKS, BALANCO QUE FECHA, A FIRMA
       && /STATUS_DO_LIVRO: readonly string\[\] = \['approved', 'reviewed'\]/.test(bal)
       && /\.in\('status', \['approved', 'reviewed'\]\)/.test(pnl),
       'com regras diferentes o Net Income do Balanco diverge do P&L do mesmo ano')
+    // A leitura mora em lib/balanco-servidor.ts e as DUAS rotas (o Balanco e o
+    // detalhe de cada linha) leem por ela: lido de outro jeito, o detalhe
+    // somaria outro numero.
+    const leitor = semComentarios('lib/balanco-servidor.ts') || '', det = semComentarios('app/api/bookkeeping/balance-sheet/detalhe/route.ts') || ''
     confere('O Balanco le todas as contas, todos os lancamentos e o plano inteiro',
-      /db\.from\('bank_accounts'\)\.select\('\*'\)\.eq\('client_id', clientId\),/.test(bs) && !/\.lte\('tx_date'/.test(bs)
-      && /todasAsLinhas<[^>]*>\(\(\) => db\.from\('bank_transactions'\)/.test(bs)
-      && /todasAsLinhas<[^>]*>\(\(\) => db\.from\('bookkeeping_categories'\)\.select\('name, kind'\)\)/.test(bs),
+      /db\.from\('bank_accounts'\)\.select\('\*'\)\.eq\('client_id', clientId\),/.test(leitor) && !/\.lte\('tx_date'/.test(leitor)
+      && /todasAsLinhas<[^>]*>\(\(\) => db\.from\('bank_transactions'\)/.test(leitor)
+      && /todasAsLinhas<[^>]*>\(\(\) => db\.from\('bookkeeping_categories'\)\.select\('name, kind'\)\)/.test(leitor)
+      && /lerLivroDoBalanco\(db, clientId\)/.test(bs) && /lerLivroDoBalanco\(db, clientId!, \{ detalhe: true \}\)/.test(det)
+      && !/from\('bank_transactions'\)|from\('bank_accounts'\)/.test(bs + det),
       'conta inativa some de um balanco em que tinha saldo; a referencia de saldo pode ser posterior a data; plano so ativo diverge do P&L')
     confere('O lancamento manual nao entra na referencia do banco',
       /ORIGENS_FORA_DO_BANCO: readonly string\[\] = \['manual', \.\.\.ORIGENS_DE_PASSAGEM\]/.test(bal),
@@ -3445,8 +3456,8 @@ titulo('BALANCO: O MANUAL CONCILIADO ESTA DENTRO DO SALDO CONCILIADO')
   const semComent = t => t.split('\n').filter(l => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n')
   const ler = a => existsSync(join(raiz, a)) ? semComent(readFileSync(join(raiz, a), 'utf8')) : ''
   const confere = (nome, cond, porque) => cond ? ok(nome) : falta(nome, porque)
-  const bal = ler('lib/balanco.ts'), rota = ler('app/api/bookkeeping/balance-sheet/route.ts')
-  if (!bal || !rota) {
+  const bal = ler('lib/balanco.ts'), rota = ler('app/api/bookkeeping/balance-sheet/route.ts'), leitor = ler('lib/balanco-servidor.ts')
+  if (!bal || !rota || !leitor) {
     falta('Ancoras do manual conciliado no Balanco', 'arquivo inexistente -- ancora perdida e FALHA')
   } else {
     confere('Conciliado = conciliacao CONCLUIDA, pela data em que fechou',
@@ -3457,8 +3468,115 @@ titulo('BALANCO: O MANUAL CONCILIADO ESTA DENTRO DO SALDO CONCILIADO')
       && /const aberturaPela = \(r: Referencia\) => r\.saldo - ls\.filter\(l => dia\(l\.tx_date\) <= r\.data && noBancoAte\(l, r\.data\)\)/.test(bal),
       'o manual marcado na conciliacao seria somado de novo por cima do saldo conciliado')
     confere('A rota do Balanco le a conciliacao de cada lancamento',
-      /\.select\('account_id, tx_date, amount, balance, category, status, source, reconciliation_id'\)/.test(rota),
+      /export const COLUNAS_DO_BALANCO = 'account_id, tx_date, amount, balance, category, status, source, reconciliation_id'/.test(leitor)
+      && /\.select\(o\.detalhe \? `\$\{COLUNAS_DO_BALANCO\}, \$\{COLUNAS_DO_DETALHE\}` : COLUNAS_DO_BALANCO\)/.test(leitor)
+      && /lerLivroDoBalanco\(db, clientId\)/.test(rota),
       'sem reconciliation_id o manual conciliado nunca e reconhecido')
+  }
+}
+
+titulo('BALANCO CLICAVEL: O DETALHE E A MESMA CONTA, SO PARA SOCIO E GERENTE')
+// Decisao do socio (11/2026): cada linha do Balanco abre os lancamentos que a
+// compoem, e so para o socio e o gerente. O pedido veio de "Transactions
+// Awaiting Review -2,698.18" com o Banking dizendo "Para revisar: 0": as duas
+// telas contam coisas diferentes (o Banking, o ano escolhido e as contas
+// ativas; o Balanco, tudo ate a data) e nao havia como ver QUAIS eram.
+// O detalhe precisa ser a MESMA conta do Balanco -- senao mostra um numero
+// que o Balanco nao diz --, e a trava e da ROTA, por nivel.
+{
+  const semComent = t => t.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1')
+  const ler = a => existsSync(join(raiz, a)) ? semComent(readFileSync(join(raiz, a), 'utf8')) : ''
+  const confere = (nome, cond, porque) => cond ? ok(nome) : falta(nome, porque)
+  const bal = ler('lib/balanco.ts'), mod = ler('lib/balanco-detalhe.ts'), leitor = ler('lib/balanco-servidor.ts')
+  const bs = ler('app/api/bookkeeping/balance-sheet/route.ts'), det = ler('app/api/bookkeeping/balance-sheet/detalhe/route.ts')
+  const manual = ler('app/api/bookkeeping/manual-entry/route.ts')
+  if (!bal || !mod || !leitor || !bs || !det || !manual) {
+    falta('Ancoras do Balanco clicavel', 'arquivo inexistente -- ancora perdida e FALHA')
+  } else {
+    // O corpo de uma funcao exportada: ate a proxima exportacao.
+    const corpoDe = (t, nome) => {
+      const i = t.indexOf(`export function ${nome}`)
+      if (i < 0) return ''
+      const j = t.indexOf('\nexport ', i + 10)
+      return t.slice(i, j < 0 ? t.length : j)
+    }
+    const montar = corpoDe(bal, 'montarBalanco'), detalhar = corpoDe(bal, 'detalharLinha')
+    confere('O detalhe e o Balanco saem da MESMA preparacao e da MESMA destinoNoBalanco',
+      /prepararLivro\(e\)/.test(montar) && /prepararLivro\(e\)/.test(detalhar)
+      && /destinoNoBalanco\(l, e\.plano, inicio\)/.test(montar) && /destinoNoBalanco\(l, e\.plano, inicio\)/.test(detalhar)
+      && !/ladoNoBalanco\(|STATUS_DO_LIVRO|STATUS_FORA|aberturaPela/.test(montar + detalhar),
+      'a classificacao copiada para o detalhe diverge do Balanco na primeira mudanca')
+    confere('O pareamento das transferencias nao muda o total (a ponta sem par vale o liquido de TODOS)',
+      /valor: somaDe\(movimentos\.map\(item\(1\)\)\), pareados: pares\.pareados/.test(detalhar)
+      && /if \(p\.itens \|\| p\.subtotais \|\| p\.chave === 'referencia'\)|\(p\.itens \|\| p\.subtotais \|\| p\.chave === 'referencia'\)/.test(bal),
+      'o total da ponta sem par dependeria de uma heuristica de exibicao')
+    // A rota do detalhe: quem chama, o nivel, o cliente -- ANTES de ler o livro.
+    const iAuth = det.indexOf('await getAuth()'), iStaff = det.indexOf('if (!auth?.isStaff) return pagina(403')
+    const iNivel = det.indexOf('if (!podeDetalharBalanco(await getStaffLevel(auth.userId)))')
+    const iCliente = det.indexOf('if (!(await canAccessClient(auth, clientId!)))'), iLe = det.indexOf('lerLivroDoBalanco(')
+    confere('O detalhe so abre para socio e gerente, com acesso ao cliente, e confere antes de ler',
+      iAuth >= 0 && iStaff > iAuth && iNivel > iStaff && iCliente > iNivel && iLe > iCliente,
+      'o assistente ou o cliente do portal abririam o livro do cliente lancamento por lancamento')
+    confere('A regra de quem pode e por NIVEL, numa funcao so',
+      /export const NIVEIS_DO_DETALHE: readonly string\[\] = \['owner', 'manager'\]/.test(mod)
+      && /export const podeDetalharBalanco = \(nivel: unknown\): boolean => NIVEIS_DO_DETALHE\.includes\(/.test(mod)
+      && !/perms|staff_grants|permissoesDe/.test(mod),
+      'chave de perms se concede a uma pessoa: o socio decidiu que e so socio e gerente')
+    confere('O detalhe confere contra o Balanco montado antes de mostrar',
+      /const noBalanco = valorDaLinhaNoBalanco\(b, linha\)/.test(det) && /if \(det\.valor !== noBalanco \|\| !detalheFecha\(det\)\)/.test(det)
+      && /if \(!b\.fecha\)/.test(det),
+      'detalhe que nao fecha com a linha mostraria um numero que o Balanco nao diz')
+    // O Balanco so desenha link para quem pode; o portal e o assistente, nunca.
+    const comLink = bs.split('\n').filter(l => /hrefDoDetalhe\(|hrefDoResultado\(/.test(l) && !/^\s*import\b/.test(l))
+    confere('O Balanco so desenha o link para quem pode abrir',
+      /const podeDetalhar = !isClient && !!auth && auth\.isStaff && podeDetalharBalanco\(await getStaffLevel\(auth\.userId\)\)/.test(bs)
+      && comLink.length >= 3 && comLink.every(l => /podeDetalhar \?/.test(l)),
+      'link para quem a rota recusa e botao que leva a uma tela de erro; no portal, revela que o detalhe existe')
+    confere('As linhas do Balanco abrem: bancos, cartoes, sem conta, contas do plano, Retained Earnings, fila e Net Income',
+      (bs.match(/abre\(\{ tipo: 'banco', id: x\.id \}\)/g) || []).length === 2
+      && /abre\(\{ tipo: 'sem-conta' \}\)/.test(bs) && /abre\(\{ tipo: 'lucros' \}\)/.test(bs) && /abre\(\{ tipo: 'aguardando' \}\)/.test(bs)
+      && /abreConta\('ativo'\)/.test(bs) && /abreConta\('passivo'\)/.test(bs) && /abreConta\('patrimonio'\)/.test(bs)
+      && /hrefDoResultado\(clientId, b\.inicioDoExercicio, cutoff\)/.test(bs),
+      'linha sem detalhe e justamente a que vai ser perguntada')
+    // A pagina e HTML montado no modulo: tudo do banco escapado.
+    confere('A pagina do detalhe escapa o que vem do banco',
+      !/\$\{\s*(l\.(description|payee|category|source|status|account_id)|descricao|rotulo|titulo|nota|nome|pg\.empresa|mensagem|a|c|href)\s*\}/.test(mod)
+      && /escaparHtml\(descricao \|\| '—'\)/.test(mod) && /escaparHtml\(pg\.empresa\)/.test(mod) && /href="\$\{escaparHtml\(href\)\}"/.test(mod),
+      'descricao do extrato ou nome de conta cru no HTML roda na sessao do socio')
+    confere('O detalhe da fila diz onde cada lancamento aparece no Banking',
+      /const onde = naFila \? ondeEstaNoBanking\(l, pg\.contas\) : null/.test(mod)
+      && /if \(temAno\)/.test(mod) && /status === 'pending' \? '🟠 Não reconhecidas' : status === 'auto' \? '🔵 Reconhecidas' : null/.test(mod),
+      '"esta tudo revisado" e a fila do Balanco nao fecha: sem dizer onde, ninguem acha o lancamento')
+    confere('O detalhe abre na mesma aba com viewport e barra (Voltar ao Balanco)',
+      /barraDoRelatorio\(\{[\s\S]{0,200}?rotuloVoltar: 'Voltar ao Balanço'/.test(det) && /META_RELATORIO/.test(det),
+      'impresso sem viewport e ilegivel no celular, e sem barra nao ha volta')
+    // O ano do Banking: todo gravador de bank_transactions grava fiscal_year.
+    // A lista e de onde a LINHA e montada (o Plaid monta em plaid-paginacao).
+    const GRAVADORES = {
+      'app/api/bookkeeping/extract/route.ts': 'app/api/bookkeeping/extract/route.ts',
+      'app/api/bookkeeping/import-csv/route.ts': 'app/api/bookkeeping/import-csv/route.ts',
+      'app/api/bookkeeping/import-quickbooks/route.ts': 'app/api/bookkeeping/import-quickbooks/route.ts',
+      'app/api/bookkeeping/manual-entry/route.ts': 'app/api/bookkeeping/manual-entry/route.ts',
+      'lib/caixa-recebimentos.ts': 'lib/caixa-recebimentos.ts',
+      'lib/plaid-sync.ts': 'lib/plaid-paginacao.ts',
+    }
+    const achados = []
+    for (const dir of ['app', 'lib']) for (const arq of arquivos(join(raiz, dir), ['.ts', '.tsx'])) {
+      const t = semComent(readFileSync(arq, 'utf8'))
+      if (/from\('bank_transactions'\)\s*\.(insert|upsert)\(/.test(t)) achados.push(rel(arq))
+    }
+    const novos = achados.filter(a => !(a in GRAVADORES))
+    const semAno = Object.entries(GRAVADORES).filter(([, onde]) => !/fiscal_year:/.test(ler(onde))).map(([g]) => g)
+    confere('Todo gravador de lancamento grava o ano (fiscal_year)',
+      achados.length > 0 && novos.length === 0 && semAno.length === 0
+      && /fiscal_year: Number\(String\(date\)\.slice\(0, 4\)\)/.test(manual),
+      achados.length === 0 ? 'nenhum gravador achado -- ancora perdida'
+        : novos.length ? `gravador novo fora da lista: ${novos.join(', ')}` : `sem fiscal_year: ${semAno.join(', ')} -- o lancamento some do Banking com o ano escolhido`)
+    const mig = existsSync(join(raiz, 'sql/lancamentos-ano-fiscal-v1.sql')) ? readFileSync(join(raiz, 'sql/lancamentos-ano-fiscal-v1.sql'), 'utf8') : ''
+    confere('A migracao preenche so o ano que falta (nao troca ano gravado)',
+      /set fiscal_year = extract\(year from tx_date::date\)::int\s*\n\s*where fiscal_year is null\s*\n\s*and tx_date is not null;/.test(mig)
+      && (mig.match(/^\s*update /gim) || []).length === 1,
+      'trocar ano gravado muda em que ano o Banking mostra o lancamento -- quem decide e gente')
   }
 }
 

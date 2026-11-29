@@ -101,6 +101,8 @@ export interface ContaDoBalanco {
   type?: string | null
   current_balance?: unknown
   balance_as_of?: unknown
+  /** Desativada (juntada a outra): sai das listas do Banking, mas o Balanço a lê. */
+  active?: unknown
 }
 
 export interface LancamentoDoBalanco {
@@ -279,6 +281,41 @@ export function ladoNoBalanco(conta: string, plano: Readonly<Record<string, stri
   return 'patrimonio'
 }
 
+/**
+ * Onde a perna do PLANO de um lançamento cai no Balanço (a outra perna é a
+ * conta bancária em que o dinheiro passou). É UMA função porque duas leem:
+ * `montarBalanco` soma por ela e `detalharLinha` lista por ela — se cada uma
+ * decidisse à sua maneira, o detalhe de uma linha somaria outro número.
+ */
+export type DestinoNoBalanco =
+  /** Transferência e pagamento de cartão: compõem o Retained Earnings (a ponta sem par). */
+  | { tipo: 'movimento' }
+  /** Na fila (não aprovado): "Transactions Awaiting Review". */
+  | { tipo: 'aguardando' }
+  /** Resultado: Net Income (ano da data) ou, antes de 1º de janeiro, o Retained Earnings. */
+  | { tipo: 'resultado'; anterior: boolean }
+  | { tipo: 'ativo' | 'passivo' | 'patrimonio'; conta: string }
+
+export function destinoNoBalanco(
+  l: LancamentoDoBalanco,
+  plano: Readonly<Record<string, string | null | undefined>>,
+  inicioDoExercicio: string,
+): DestinoNoBalanco {
+  const conta = l.category || CONTA_SEM_NOME
+  const lado = ladoNoBalanco(conta, plano)
+  // Transferência e pagamento de cartão: regra do motor, qualquer situação
+  // (as duas pontas se anulam; o que sobra é a ponta sem par até a data).
+  if (lado === 'movimento') return { tipo: 'movimento' }
+  if (!STATUS_DO_LIVRO.includes(String(l.status ?? ''))) return { tipo: 'aguardando' }
+  if (lado === 'resultado') return { tipo: 'resultado', anterior: dia(l.tx_date) < inicioDoExercicio }
+  return { tipo: lado, conta }
+}
+
+/** As contas do plano que entram no Retained Earnings, e não numa linha própria do patrimônio. */
+const mesmaConta = (k: string, alvo: string) => k.trim().toLowerCase() === alvo.toLowerCase()
+export const ehContaDoRetainedEarnings = (conta: string) =>
+  mesmaConta(conta, CONTA_DE_ABERTURA) || mesmaConta(conta, CONTA_DE_LUCROS_ACUMULADOS)
+
 export interface SaldoDeConta {
   id: string
   nome: string
@@ -296,7 +333,8 @@ export interface SaldoDeConta {
   estimativa: { saldo: number; referencia: Referencia } | null
 }
 
-export interface LinhaDeValor { conta: string; valor: number }
+/** `id`: só nas contas bancárias e nos cartões — é por ele que a linha abre o detalhe. */
+export interface LinhaDeValor { conta: string; valor: number; id?: string }
 
 export interface Balanco {
   corte: string
@@ -363,22 +401,31 @@ export function contasSemSaldoNaData(b: Pick<Balanco, 'contas'>): { foraDoBalanc
   }
 }
 
-export function montarBalanco(e: {
+/** O que o Balanço recebe: as contas, TODOS os lançamentos, as conciliações e o plano. */
+export interface EntradaDoBalanco<T extends LancamentoDoBalanco = LancamentoDoBalanco> {
   contas: readonly ContaDoBalanco[]
   /** TODOS os lançamentos do cliente, de qualquer data: a referência pode ser posterior à data do Balanço. */
-  lancamentos: readonly LancamentoDoBalanco[]
+  lancamentos: readonly T[]
   conciliacoes?: readonly ConciliacaoDoBalanco[]
   /** nome da conta → grupo (bookkeeping_categories.kind) */
   plano: Readonly<Record<string, string | null | undefined>>
   /** YYYY-MM-DD */
   corte: string
-}): Balanco {
+}
+
+/**
+ * A preparação que `montarBalanco` e `detalharLinha` fazem igual: os
+ * lançamentos vivos, o saldo de cada conta (referência, abertura) e o que
+ * conta como "do banco" até uma data. Uma só, para o detalhe de uma linha
+ * nunca somar outro número que o Balanço.
+ */
+function prepararLivro<T extends LancamentoDoBalanco>(e: EntradaDoBalanco<T>) {
   const corte = e.corte
   const inicio = `${corte.slice(0, 4)}-01-01`
   const vivos = e.lancamentos.filter(l => !STATUS_FORA.includes(String(l.status ?? '')) && DATA.test(dia(l.tx_date)))
 
   // ── As contas bancárias e os cartões ───────────────────────────────────
-  const porConta = new Map<string, LancamentoDoBalanco[]>()
+  const porConta = new Map<string, T[]>()
   for (const l of vivos) {
     const k = String(l.account_id ?? '')
     const lista = porConta.get(k)
@@ -423,6 +470,11 @@ export function montarBalanco(e: {
     const estimativa = posterior ? { saldo: aberturaPela(posterior) + mov, referencia: posterior } : null
     return { id, nome: String(c.name || 'Account'), cartao, saldo: abertura + mov, abertura, referencia: ref, estimativa }
   })
+  return { corte, inicio, vivos, porConta, ids, contas, noBancoAte }
+}
+
+export function montarBalanco(e: EntradaDoBalanco): Balanco {
+  const { corte, inicio, vivos, ids, contas } = prepararLivro(e)
 
   // ── As duas pernas de cada lançamento até a data ───────────────────────
   let semContaValor = 0, semContaQtd = 0
@@ -434,16 +486,13 @@ export function montarBalanco(e: {
     if (d > corte) continue
     const a = c0(l.amount)
     if (!ids.has(String(l.account_id ?? ''))) { semContaValor += a; semContaQtd++ }
-    const conta = l.category || CONTA_SEM_NOME
-    const lado = ladoNoBalanco(conta, e.plano)
-    // Transferência e pagamento de cartão: regra do motor, qualquer situação
-    // (as duas pontas se anulam; o que sobra é a ponta sem par até a data).
-    if (lado === 'movimento') { movimento += a; continue }
-    if (!STATUS_DO_LIVRO.includes(String(l.status ?? ''))) { aguardando += a; aguardandoQtd++; continue }
-    if (lado === 'resultado') { if (d < inicio) lucros += a; else resultado += a }
-    else if (lado === 'ativo') somar(ativos, conta, -a)
-    else if (lado === 'passivo') somar(passivos, conta, a)
-    else somar(patrimonio, conta, a)
+    const destino = destinoNoBalanco(l, e.plano, inicio)
+    if (destino.tipo === 'movimento') movimento += a
+    else if (destino.tipo === 'aguardando') { aguardando += a; aguardandoQtd++ }
+    else if (destino.tipo === 'resultado') { if (destino.anterior) lucros += a; else resultado += a }
+    else if (destino.tipo === 'ativo') somar(ativos, destino.conta, -a)
+    else if (destino.tipo === 'passivo') somar(passivos, destino.conta, a)
+    else somar(patrimonio, destino.conta, a)
   }
 
   // ── Patrimônio ──────────────────────────────────────────────────────────
@@ -453,9 +502,8 @@ export function montarBalanco(e: {
   const aberturaDeContas = contas.reduce((s, c) => s + c.abertura, 0)
   let aberturaDoPlano = 0, lucrosDoPlano = 0
   patrimonio.forEach((v, k) => {
-    const nome = k.trim().toLowerCase()
-    if (nome === CONTA_DE_ABERTURA.toLowerCase()) { aberturaDoPlano += v; patrimonio.delete(k) }
-    else if (nome === CONTA_DE_LUCROS_ACUMULADOS.toLowerCase()) { lucrosDoPlano += v; patrimonio.delete(k) }
+    if (mesmaConta(k, CONTA_DE_ABERTURA)) { aberturaDoPlano += v; patrimonio.delete(k) }
+    else if (mesmaConta(k, CONTA_DE_LUCROS_ACUMULADOS)) { lucrosDoPlano += v; patrimonio.delete(k) }
   })
   const composicaoDosLucros = {
     resultadoAnterior: lucros,
@@ -467,8 +515,8 @@ export function montarBalanco(e: {
     + composicaoDosLucros.saldoDeAbertura + composicaoDosLucros.transferenciasSemPar
   const contasDePatrimonio = naoZeradas(patrimonio)
 
-  const bancos = contas.filter(c => !c.cartao && c.saldo !== 0).map(c => ({ conta: c.nome, valor: c.saldo })).sort((a, b) => ordem(a.conta, b.conta))
-  const cartoes = contas.filter(c => c.cartao && c.saldo !== 0).map(c => ({ conta: c.nome, valor: -c.saldo })).sort((a, b) => ordem(a.conta, b.conta))
+  const bancos = contas.filter(c => !c.cartao && c.saldo !== 0).map(c => ({ conta: c.nome, valor: c.saldo, id: c.id })).sort((a, b) => ordem(a.conta, b.conta))
+  const cartoes = contas.filter(c => c.cartao && c.saldo !== 0).map(c => ({ conta: c.nome, valor: -c.saldo, id: c.id })).sort((a, b) => ordem(a.conta, b.conta))
   const outrosAtivos = naoZeradas(ativos), outrosPassivos = naoZeradas(passivos)
 
   const ativo = soma(bancos) + semContaValor + soma(outrosAtivos)
@@ -482,5 +530,213 @@ export function montarBalanco(e: {
     aguardandoRevisao: { quantidade: aguardandoQtd, valor: aguardando }, resultadoDoExercicio: resultado,
     totais: { ativo, passivo, patrimonio: pl, passivoEPatrimonio: passivo + pl },
     fecha: ativo === passivo + pl,
+  }
+}
+
+// ── O DETALHE DE UMA LINHA ─────────────────────────────────────────────────
+// Decisão do sócio (11/2026): cada linha do Balanço abre os lançamentos que a
+// compõem (só sócio e gerente — lib/balanco-detalhe.ts). O pedido veio de um
+// caso real: "Transactions Awaiting Review −2,698.18" com o Banking dizendo
+// "Para revisar: 0" em todas as contas, e nenhum jeito de ver QUAIS eram.
+// O detalhe sai da MESMA preparação e da MESMA `destinoNoBalanco` do
+// Balanço, e a soma das partes é o número da linha ao centavo
+// (`detalheFecha`); a rota ainda confere contra `montarBalanco` antes de
+// mostrar (`valorDaLinhaNoBalanco`).
+
+/** Uma linha do Balanço que se abre. */
+export type LinhaDoBalanco =
+  /** Conta bancária ou cartão. */
+  | { tipo: 'banco'; id: string }
+  /** "Transactions Without a Bank Account". */
+  | { tipo: 'sem-conta' }
+  /** Conta do plano: Other Assets, Other Current Liabilities, Equity. */
+  | { tipo: 'ativo' | 'passivo' | 'patrimonio'; conta: string }
+  /** Retained Earnings. */
+  | { tipo: 'lucros' }
+  /** Transactions Awaiting Review. */
+  | { tipo: 'aguardando' }
+
+/** Um lançamento no detalhe: `valor` em centavos, no SINAL DA LINHA do Balanço (cartão: a dívida positiva). */
+export interface ItemDoDetalhe<T> { lancamento: T; valor: number }
+export interface SubtotalDoDetalhe { chave: string; valor: number; ano?: number; contaId?: string; nome?: string }
+
+export type ChaveDaParte =
+  | 'referencia' | 'depois' | 'por-cima' | 'lancamentos'
+  | 'anteriores' | 'conta-de-lucros' | 'abertura-contas' | 'abertura-plano' | 'sem-par'
+
+export interface ParteDoDetalhe<T> {
+  chave: ChaveDaParte
+  /** Centavos, no sinal da linha. A soma das partes é o valor da linha. */
+  valor: number
+  /** Os lançamentos que somam `valor`. */
+  itens?: ItemDoDetalhe<T>[]
+  /** Subtotais que somam `valor` (resultado por ano, abertura por conta). */
+  subtotais?: SubtotalDoDetalhe[]
+  /** 'referencia': o saldo conhecido e quantos lançamentos até ele já estão dentro. */
+  referencia?: Referencia
+  dentroDaReferencia?: number
+  /** 'sem-par': quantos lançamentos formam pares e se anulam (não são listados). */
+  pareados?: number
+}
+
+export interface DetalheDaLinha<T> {
+  linha: LinhaDoBalanco
+  /** Centavos, como a linha aparece no Balanço. */
+  valor: number
+  /** -1 no cartão: o Balanço mostra a dívida positiva, e os itens vêm nesse sinal. */
+  sinal: 1 | -1
+  partes: ParteDoDetalhe<T>[]
+  /** Só na conta bancária ou no cartão. */
+  conta?: SaldoDeConta
+}
+
+/** O número que a linha mostra no Balanço montado — a conferência independente do detalhe. Null: a linha não existe. */
+export function valorDaLinhaNoBalanco(b: Balanco, linha: LinhaDoBalanco): number | null {
+  // Pelo nome SEM espaço nas pontas, como `linhasDasContas` agrupa a linha que se vê.
+  const daLista = (ls: readonly LinhaDeValor[], conta: string) =>
+    ls.filter(l => l.conta.trim() === conta.trim()).reduce((s, l) => s + l.valor, 0)
+  switch (linha.tipo) {
+    case 'banco': {
+      const c = b.contas.find(x => x.id === linha.id)
+      return c ? (c.cartao ? -c.saldo : c.saldo) : null
+    }
+    case 'sem-conta': return b.semConta.valor
+    case 'ativo': return daLista(b.outrosAtivos, linha.conta)
+    case 'passivo': return daLista(b.outrosPassivos, linha.conta)
+    case 'patrimonio': return ehContaDoRetainedEarnings(linha.conta) ? null : daLista(b.patrimonio, linha.conta)
+    case 'lucros': return b.lucrosAcumulados
+    case 'aguardando': return b.aguardandoRevisao.valor
+  }
+}
+
+/** A soma das partes é o valor da linha, e a de cada parte é o que ela lista. */
+export function detalheFecha(d: DetalheDaLinha<unknown>): boolean {
+  const soma = (xs: readonly { valor: number }[]) => xs.reduce((s, x) => s + x.valor, 0)
+  if (soma(d.partes) !== d.valor) return false
+  return d.partes.every(p => (!p.itens || soma(p.itens) === p.valor) && (!p.subtotais || soma(p.subtotais) === p.valor)
+    && (p.itens || p.subtotais || p.chave === 'referencia'))
+}
+
+const DIA_MS = 86400000
+const emDias = (d: string) => Date.UTC(Number(d.slice(0, 4)), Number(d.slice(5, 7)) - 1, Number(d.slice(8, 10))) / DIA_MS
+
+/**
+ * Transferências e pagamentos de cartão: quais formam PAR (mesmo valor com
+ * sinal oposto, até `janelaDias` de distância) e quais sobram. Os pares se
+ * anulam, então a soma dos que sobram é exatamente o líquido de todos — é o
+ * que o Balanço põe no Retained Earnings como "ponta sem par". Os pares saem
+ * do mais provável para o menos: OUTRA conta antes da mesma (a mesma conta é
+ * estorno, não transferência), depois o mais PRÓXIMO na data — senão uma
+ * linha de mesmo valor dias antes roubava o par da transferência do dia.
+ * Linha de valor zero não muda a soma e não é listada.
+ * É para MOSTRAR: o total não depende do pareamento.
+ */
+export function parearMovimentos(
+  ls: readonly { account_id?: unknown; tx_date: unknown; amount: unknown }[],
+  janelaDias = 7,
+): { semPar: number[]; pareados: number } {
+  const xs = ls
+    .map((l, i) => ({ i, c: c0(l.amount), d: dia(l.tx_date), conta: String(l.account_id ?? ''), par: false }))
+    .filter(x => x.c !== 0 && DATA.test(x.d))
+  const negativos = new Map<number, typeof xs>()
+  for (const x of xs) {
+    if (x.c > 0) continue
+    const lista = negativos.get(-x.c)
+    if (lista) lista.push(x)
+    else negativos.set(-x.c, [x])
+  }
+  const candidatos: { p: (typeof xs)[number]; n: (typeof xs)[number]; mesma: number; dist: number }[] = []
+  for (const p of xs) {
+    if (p.c < 0) continue
+    for (const n of negativos.get(p.c) || []) {
+      const dist = Math.abs(emDias(p.d) - emDias(n.d))
+      if (dist <= janelaDias) candidatos.push({ p, n, mesma: p.conta === n.conta ? 1 : 0, dist })
+    }
+  }
+  candidatos.sort((a, b) => a.mesma - b.mesma || a.dist - b.dist
+    || Math.min(a.p.i, a.n.i) - Math.min(b.p.i, b.n.i) || Math.max(a.p.i, a.n.i) - Math.max(b.p.i, b.n.i))
+  for (const k of candidatos) if (!k.p.par && !k.n.par) { k.p.par = true; k.n.par = true }
+  return { semPar: xs.filter(x => !x.par).map(x => x.i).sort((a, b) => a - b), pareados: xs.filter(x => x.par).length }
+}
+
+/**
+ * Os lançamentos (e as partes) que compõem UMA linha do Balanço, pela mesma
+ * conta de `montarBalanco`. Null quando a linha não existe (conta de outro
+ * cliente, conta do plano que compõe o Retained Earnings).
+ */
+export function detalharLinha<T extends LancamentoDoBalanco>(e: EntradaDoBalanco<T>, linha: LinhaDoBalanco): DetalheDaLinha<T> | null {
+  const { corte, inicio, vivos, porConta, ids, contas, noBancoAte } = prepararLivro(e)
+  const porData = (ls: readonly T[]) => ls
+    .map((l, i) => ({ l, i }))
+    .sort((a, b) => { const x = dia(a.l.tx_date), y = dia(b.l.tx_date); return x < y ? -1 : x > y ? 1 : a.i - b.i })
+    .map(x => x.l)
+  const somaDe = (xs: readonly { valor: number }[]) => xs.reduce((s, x) => s + x.valor, 0)
+  const ateCorte = porData(vivos.filter(l => dia(l.tx_date) <= corte))
+  const item = (sinal: number) => (l: T): ItemDoDetalhe<T> => ({ lancamento: l, valor: sinal * c0(l.amount) })
+  const parte = (chave: ChaveDaParte, itens: ItemDoDetalhe<T>[]): ParteDoDetalhe<T> => ({ chave, valor: somaDe(itens), itens })
+  const pelaDestino = (f: (d: DestinoNoBalanco) => boolean) => ateCorte.filter(l => f(destinoNoBalanco(l, e.plano, inicio)))
+
+  switch (linha.tipo) {
+    case 'banco': {
+      const conta = contas.find(c => c.id === linha.id)
+      if (!conta) return null
+      const sinal = conta.cartao ? -1 : 1
+      const ls = porData(porConta.get(conta.id) || [])
+      const r = conta.referencia
+      let partes: ParteDoDetalhe<T>[]
+      if (r) {
+        // saldo = referência + o que veio depois dela até a data + o que não
+        // passa pelo saldo do banco até ela (manual não conciliado, passagem).
+        const ateRef = ls.filter(l => dia(l.tx_date) <= r.data)
+        partes = [
+          { chave: 'referencia', valor: sinal * r.saldo, referencia: r, dentroDaReferencia: ateRef.filter(l => noBancoAte(l, r.data)).length },
+          parte('depois', ls.filter(l => dia(l.tx_date) > r.data && dia(l.tx_date) <= corte).map(item(sinal))),
+          parte('por-cima', ateRef.filter(l => !noBancoAte(l, r.data)).map(item(sinal))),
+        ]
+      } else {
+        partes = [parte('lancamentos', ls.filter(l => dia(l.tx_date) <= corte).map(item(sinal)))]
+      }
+      return { linha, valor: sinal * conta.saldo, sinal, partes, conta }
+    }
+    case 'sem-conta': {
+      const p = parte('lancamentos', ateCorte.filter(l => !ids.has(String(l.account_id ?? ''))).map(item(1)))
+      return { linha, valor: p.valor, sinal: 1, partes: [p] }
+    }
+    case 'ativo':
+    case 'passivo':
+    case 'patrimonio': {
+      if (linha.tipo === 'patrimonio' && ehContaDoRetainedEarnings(linha.conta)) return null
+      // Ativo: o que saiu do banco para ela (-valor); passivo e patrimônio: o que entrou.
+      const sinal = linha.tipo === 'ativo' ? -1 : 1
+      const p = parte('lancamentos', pelaDestino(d => d.tipo === linha.tipo && d.conta.trim() === linha.conta.trim()).map(item(sinal)))
+      return { linha, valor: p.valor, sinal: 1, partes: [p] }
+    }
+    case 'aguardando': {
+      const p = parte('lancamentos', pelaDestino(d => d.tipo === 'aguardando').map(item(1)))
+      return { linha, valor: p.valor, sinal: 1, partes: [p] }
+    }
+    case 'lucros': {
+      const porAno = new Map<number, number>()
+      for (const l of pelaDestino(d => d.tipo === 'resultado' && d.anterior)) {
+        const ano = Number(dia(l.tx_date).slice(0, 4))
+        porAno.set(ano, (porAno.get(ano) || 0) + c0(l.amount))
+      }
+      const anos = Array.from(porAno.keys()).sort((a, b) => a - b)
+      const anteriores: SubtotalDoDetalhe[] = anos.map(ano => ({ chave: String(ano), ano, valor: porAno.get(ano) as number }))
+      const aberturas: SubtotalDoDetalhe[] = contas.filter(c => c.abertura !== 0)
+        .sort((x, y) => ordem(x.nome, y.nome))
+        .map(c => ({ chave: c.id, contaId: c.id, nome: c.nome, valor: c.abertura }))
+      const movimentos = pelaDestino(d => d.tipo === 'movimento')
+      const pares = parearMovimentos(movimentos)
+      const partes: ParteDoDetalhe<T>[] = [
+        { chave: 'anteriores', valor: somaDe(anteriores), subtotais: anteriores },
+        parte('conta-de-lucros', pelaDestino(d => d.tipo === 'patrimonio' && mesmaConta(d.conta, CONTA_DE_LUCROS_ACUMULADOS)).map(item(1))),
+        { chave: 'abertura-contas', valor: somaDe(aberturas), subtotais: aberturas },
+        parte('abertura-plano', pelaDestino(d => d.tipo === 'patrimonio' && mesmaConta(d.conta, CONTA_DE_ABERTURA)).map(item(1))),
+        // Os pares se anulam: a soma dos que sobram é o líquido de TODOS.
+        { ...parte('sem-par', pares.semPar.map(i => movimentos[i]).map(item(1))), valor: somaDe(movimentos.map(item(1))), pareados: pares.pareados },
+      ]
+      return { linha, valor: somaDe(partes), sinal: 1, partes }
+    }
   }
 }
