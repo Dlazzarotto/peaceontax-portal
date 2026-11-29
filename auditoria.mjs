@@ -3436,6 +3436,32 @@ titulo('IMPORTAR EXTRATO: A CONTA E ESCOLHIDA, E CONTA NOVA NAO REPETE O FINAL')
   }
 }
 
+titulo('BALANCO: O MANUAL CONCILIADO ESTA DENTRO DO SALDO CONCILIADO')
+// A Braintree da Activation Church, conciliada em 12/31/2025 com $34,251.62,
+// saia no Balanco com $5,437.03: todo lancamento MANUAL era somado por cima do
+// saldo conciliado, inclusive o digitado para a conciliacao fechar e marcado
+// nela -- que estava no extrato e ja estava dentro do saldo.
+{
+  const semComent = t => t.split('\n').filter(l => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n')
+  const ler = a => existsSync(join(raiz, a)) ? semComent(readFileSync(join(raiz, a), 'utf8')) : ''
+  const confere = (nome, cond, porque) => cond ? ok(nome) : falta(nome, porque)
+  const bal = ler('lib/balanco.ts'), rota = ler('app/api/bookkeeping/balance-sheet/route.ts')
+  if (!bal || !rota) {
+    falta('Ancoras do manual conciliado no Balanco', 'arquivo inexistente -- ancora perdida e FALHA')
+  } else {
+    confere('Conciliado = conciliacao CONCLUIDA, pela data em que fechou',
+      /if \(String\(c\.status \?\? ''\) === 'completed' && c\.id != null && DATA\.test\(d\)\) conciliadaEm\.set\(String\(c\.id\), d\)/.test(bal),
+      'em andamento ou sem data contaria como compensado')
+    confere('O manual conciliado ate a data da referencia sai da abertura como o do banco',
+      /const noBancoAte = \(l: LancamentoDoBalanco, data: string\): boolean => \{\s*if \(doBanco\(l\)\) return true[\s\S]{0,200}?return em !== undefined && em <= data/.test(bal)
+      && /const aberturaPela = \(r: Referencia\) => r\.saldo - ls\.filter\(l => dia\(l\.tx_date\) <= r\.data && noBancoAte\(l, r\.data\)\)/.test(bal),
+      'o manual marcado na conciliacao seria somado de novo por cima do saldo conciliado')
+    confere('A rota do Balanco le a conciliacao de cada lancamento',
+      /\.select\('account_id, tx_date, amount, balance, category, status, source, reconciliation_id'\)/.test(rota),
+      'sem reconciliation_id o manual conciliado nunca e reconhecido')
+  }
+}
+
 titulo('DUPLICACOES A DECIDIR (nao sao erros, sao escolhas)')
 // Resolvidas: Plans x recurring_plans (sql/contrato-unico-v1.sql), Quotes x
 // estimates (orcamentos no Financeiro), staff_roles x team_members
