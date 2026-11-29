@@ -3373,6 +3373,69 @@ titulo('JUNTAR CONTAS BANCARIAS: TUDO VAI JUNTO, A ORIGEM SAI DAS LISTAS')
   }
 }
 
+titulo('IMPORTAR EXTRATO: A CONTA E ESCOLHIDA, E CONTA NOVA NAO REPETE O FINAL')
+// A Activation Church ficou com TRES cartoes 2493 e duas contas 8301: o PDF
+// criava a conta pelo nome que a IA lia, o CSV abria em "nova conta" e o
+// QuickBooks em "criar conta" -- quem nao mexia no seletor ganhava mais um
+// cartao. A unica trava era o nome IDENTICO, que "Discover ...2493" passa ao
+// lado de "Capital One Discover it ...2493".
+{
+  const semComent = t => t.split('\n').filter(l => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n')
+  const ler = a => existsSync(join(raiz, a)) ? semComent(readFileSync(join(raiz, a), 'utf8')) : ''
+  const confere = (nome, cond, porque) => cond ? ok(nome) : falta(nome, porque)
+  const mod = ler('lib/final-da-conta.ts'), tela = ler('components/BookkeepingTab.tsx')
+  const pdf = ler('app/api/bookkeeping/extract/route.ts'), csv = ler('app/api/bookkeeping/import-csv/route.ts')
+  const qb = ler('app/api/bookkeeping/import-quickbooks/route.ts')
+  if ([mod, tela, pdf, csv, qb].some(x => !x)) {
+    falta('Ancoras da escolha da conta na importacao', 'arquivo inexistente -- ancora perdida e FALHA')
+  } else {
+    // As tres portas que criam conta passam pela MESMA decisao, antes do insert.
+    for (const [nome, t, insert] of [
+      ['PDF', pdf, /from\('bank_accounts'\)\s*\.insert\(/],
+      ['CSV', csv, /from\('bank_accounts'\)\s*\.insert\(/],
+      ['QuickBooks', qb, /from\('bank_accounts'\)\.insert\(/],
+    ]) {
+      const iDec = t.search(/decidirContaNova\(/), iIns = t.search(insert)
+      confere(`${nome}: conta nova passa por decidirContaNova antes de nascer`,
+        iDec > 0 && iIns > 0 && iDec < iIns && /if \(decisao\.ok === false\)/.test(t),
+        'nome diferente com o mesmo final criaria a mesma conta de novo')
+    }
+    confere('QuickBooks: nada de upsert por nome (regravava o tipo e criava sem perguntar)',
+      !/onConflict: 'client_id,name'/.test(qb), 'o upsert criava a conta que so tinha o nome diferente')
+    confere('QuickBooks: a conta escolhida e deste cliente e ativa',
+      /const escolhida = contasDoCliente\.find\(c => c\.id === e\.accountId\)[\s\S]{0,200}?if \(!escolhida\)[\s\S]{0,400}?escolhida\.active === false/.test(qb),
+      'um id de conta de outro cliente misturaria os livros')
+    confere('CSV: importar exige a conta',
+      /if \(!preview && !accountId && !accountName\)/.test(csv), 'os lancamentos entravam sem conta (Transactions Without a Bank Account)')
+    confere('O final e o ULTIMO grupo de exatamente 4 digitos, sem lookbehind',
+      /function finalDaConta\(nome: unknown\): string \| null \{\s*const gs = gruposDeQuatro\(nome\)\s*return gs\.length \? gs\[gs\.length - 1\] : null/.test(mod)
+      && !/\(\?<[!=]/.test(mod),
+      'navegador antigo nao conhece lookbehind e a tela inteira deixaria de carregar')
+    confere('Nenhum seletor abre em "conta nova": o vazio e "escolher a conta"',
+      ['csvAcc', 'e.accountId', 'pdfConta'].every(v => new RegExp(`<select value=\\{${v.replace('.', '\\.')}\\}[\\s\\S]{0,250}?<option value="">— escolher a conta —</option>`).test(tela))
+      && !/<option value="">— nova conta —<\/option>/.test(tela) && !/<option value="">— criar conta/.test(tela),
+      'quem nao mexe no seletor ganhava mais um cartao')
+    confere('PDF e CSV escolhem a conta que o nome do arquivo cita',
+      /const sug = contaPeloArquivo\(nome, accounts\)/.test(tela) && /const sugCsv = contaPeloArquivo\(f\.name, accounts\)/.test(tela),
+      'o final no nome do arquivo ("...-2493.pdf") ficava sem uso')
+    confere('QuickBooks liga cada conta a de mesmo nome ou a unica com o mesmo final',
+      /const sugerida = mesmoNome \? mesmoNome\.id : iguais\.length === 1 \? iguais\[0\]\.id : ''/.test(tela),
+      'o padrao era criar conta nova')
+    confere('A confirmacao de "outra conta" so sai da caixa marcada',
+      /if \(pdfConta === NOVA_CONTA && pdfOutraConta\) corpo\.outraContaComMesmoFinal = true/.test(tela)
+      && /if \(csvOutraConta\) fd\.append\('outraContaComMesmoFinal', 'true'\)/.test(tela)
+      && /outraConta: e\.outraConta \}/.test(tela),
+      'a rota recusa; mandar a confirmacao sempre desligaria a trava')
+    confere('Os botoes de importar esperam a decisao do mesmo final',
+      /const pronto = !!pdfConta && \(pdfConta !== NOVA_CONTA \|\| \(!!pdfNovaNome\.trim\(\) && \(!iguaisPdf\.length \|\| pdfOutraConta\)\)\)/.test(tela)
+      && /disabled=\{csvBusy \|\| !csvPronto\}/.test(tela) && /\|\| qbFaltaDecidir\}/.test(tela),
+      'importar passaria direto pela trava da tela')
+    confere('O Banking aponta as contas com o mesmo final',
+      /const gruposDobrados = gruposComOMesmoFinal\(accounts\)/.test(tela) && /\{gruposDobrados\.length > 0 && \(/.test(tela),
+      'conta em dobro so aparecia no Balanco, somando duas vezes')
+  }
+}
+
 titulo('DUPLICACOES A DECIDIR (nao sao erros, sao escolhas)')
 // Resolvidas: Plans x recurring_plans (sql/contrato-unico-v1.sql), Quotes x
 // estimates (orcamentos no Financeiro), staff_roles x team_members

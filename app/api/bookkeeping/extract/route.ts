@@ -1,6 +1,9 @@
 // POST /api/bookkeeping/extract — extrai transações de um extrato (PDF)
 // Body: { documentId, accountId } ou { documentId, novaConta: { name, type } },
 //       e opcionalmente { from, to } (YYYY-MM-DD) para importar só um período.
+//       Conta nova com o MESMO FINAL de uma existente é recusada (é a mesma
+//       conta cadastrada duas vezes — lib/final-da-conta.ts), a não ser com
+//       { outraContaComMesmoFinal: true }, que a tela só manda pela caixa marcada.
 // Baixa o PDF do storage → a IA lê e extrai → insere em bank_transactions (com
 // dedupe) na conta ESCOLHIDA na tela. Equipe apenas. ~1 chamada de IA por extrato.
 //
@@ -18,6 +21,7 @@
 //     motor — determinístico, com teste sobre as faturas reais da Discover.
 
 import { NextRequest, NextResponse } from 'next/server'
+import { decidirContaNova } from '@/lib/final-da-conta'
 import { applyRulesToClient } from '@/lib/apply-rules'
 import { getAuth, canAccessClient, serviceDb } from '@/lib/api-auth'
 import { ehCartao } from '@/lib/tipo-de-conta'
@@ -132,11 +136,15 @@ export async function POST(req: NextRequest) {
     }
     conta = { id: acc.id, name: acc.name, type: acc.type }
   } else {
-    const { data: mesmoNome, error: errNome } = await db.from('bank_accounts')
-      .select('id').eq('client_id', doc.client_id).eq('name', novaConta!.name).maybeSingle()
-    if (errNome) return NextResponse.json({ error: `Falhou ao conferir o nome da conta: ${errNome.message}` }, { status: 500 })
-    if (mesmoNome) {
-      return NextResponse.json({ error: `Já existe a conta "${novaConta!.name}" neste cliente — escolha-a na lista em vez de criar outra.` }, { status: 409 })
+    // Conta nova: nem o nome de uma existente nem o FINAL de uma ativa — o
+    // nome igual era a única trava, e "Discover ...2493" passava ao lado de
+    // "Capital One Discover it ...2493" (três cartões 2493 na Activation Church).
+    const { data: contas, error: errContas } = await db.from('bank_accounts')
+      .select('id, name, type, active').eq('client_id', doc.client_id)
+    if (errContas) return NextResponse.json({ error: `Falhou ao conferir as contas do cliente: ${errContas.message}` }, { status: 500 })
+    const decisao = decidirContaNova(novaConta!.name, contas || [], corpo?.outraContaComMesmoFinal === true)
+    if (decisao.ok === false) {
+      return NextResponse.json({ error: decisao.mensagem, motivo: decisao.motivo, contas: decisao.contas }, { status: 409 })
     }
   }
   const cartao = ehCartao(conta ? conta.type : novaConta!.type)

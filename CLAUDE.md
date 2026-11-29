@@ -1928,6 +1928,43 @@ Vêm da seção 2 da especificação. Toda mudança de código precisa respeitá
   Banking sempre tem o ano escolhido — a tela abre no ano corrente, e cliente
   sem lançamento nele via "Todos os anos" no seletor com a lista filtrando o
   ano corrente (todo janeiro, para quase todo cliente).
+- **A conta da importação é ESCOLHIDA, e conta nova não repete o FINAL de
+  uma existente** (`lib/final-da-conta.ts`, puro; rotas `extract`,
+  `import-csv` e `import-quickbooks`; painéis do `BookkeepingTab`). A
+  Activation Church ficou com TRÊS cartões 2493 e duas contas 8301: o PDF
+  criava a conta pelo nome que a IA lia (até o PR #83), o CSV abria em
+  "— nova conta —" e o QuickBooks em "— criar conta X —" — quem não mexia no
+  seletor ganhava mais um cartão. E a única trava era o nome IDÊNTICO, que
+  "Discover ...2493" passa ao lado de "Capital One Discover it ...2493".
+  Agora **nenhum seletor abre em criar**: o vazio é "— escolher a conta —" e
+  o Importar espera. **A conta que o nome do arquivo cita pelo final vem
+  escolhida** (`contaPeloArquivo`: "…-2493.pdf" → o cartão 2493, só quando é
+  UMA conta, com o aviso "confira"); no QuickBooks cada conta do relatório
+  vem ligada à ativa de mesmo nome ou à ÚNICA com o mesmo final. **Conta nova
+  com o mesmo final de uma ativa é recusada nas três rotas**
+  (`decidirContaNova`; a tela avisa antes, com o MESMO texto, e oferece
+  "Usar" a existente), a não ser que quem importa marque "É outra conta, com
+  o mesmo final" — dois bancos podem dar o mesmo final; é raro, e por isso é
+  um ato. Nome igual (sem diferença de maiúscula e espaço, inclusive de conta
+  desativada) é recusado mesmo confirmado. O **final** é o ÚLTIMO grupo de
+  EXATAMENTE 4 dígitos do nome ("12M ...5412" → 5412; "(2493) - 2" → 2493; a
+  data "20251226" de um arquivo não cita conta) — não é o `digitosDaConta`
+  do motor, que pergunta outra coisa (quais contas uma DESCRIÇÃO cita) e usa
+  todos os grupos. Sem lookbehind na expressão: navegador antigo não o
+  conhece, e a aba inteira deixaria de carregar. O Banking **aponta as contas
+  ativas com o mesmo final** (`gruposComOMesmoFinal`), com o caminho: juntar.
+  De passagem, três defeitos das mesmas rotas: o CSV **importava sem conta**
+  (os lançamentos caíam em "Transactions Without a Bank Account" — a tela
+  impedia, a rota não); o QuickBooks **aceitava o id de uma conta de OUTRO
+  cliente** (e de conta desativada); e o `upsert` por nome do QuickBooks
+  **regravava o TIPO** da conta existente. 42 casos em
+  `testes/final-da-conta.mts`; 13 conferências na auditoria, sabotadas de 19
+  jeitos; 30 conferências no build de produção (as três rotas, os três
+  painéis, o aviso, e a importação do QuickBooks ligando o Discover ao cartão
+  do Plaid e criando só a conta nova). **Não fecha**: a conta que o PLAID
+  cria (pelo nome do banco) quando já existe a do extrato — o aviso do
+  Banking a aponta e o caminho é juntar; amarrar a sincronização pela
+  `plaid_account_id` é a dívida já anotada.
 - **UTF-8 sem BOM, sempre.** O projeto já sofreu com acentos corrompidos
   (o "ã" virando "A" com til mais "£") por arquivos copiados de ZIP e
   editados no Windows. A

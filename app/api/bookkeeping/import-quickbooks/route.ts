@@ -13,10 +13,15 @@
 //
 // Campos do formulário (multipart):
 //   file, clientId, preview, from?, to?
-//   contas       JSON [{ nome, importar, accountId|null, tipo, inverter }]
+//   contas       JSON [{ nome, importar, accountId|null, tipo, inverter, outraConta? }]
 //                nome = conta como está no QuickBooks; accountId = conta já
-//                cadastrada (ou null para criar com esse nome); inverter = true
-//                quando o relatório mostra saídas como positivas (cartão).
+//                cadastrada, DESTE cliente e ativa (ou null para usar a de mesmo
+//                nome, ou criar com esse nome); inverter = true quando o
+//                relatório mostra saídas como positivas (cartão).
+//                A conta nova com o MESMO FINAL de uma ativa é recusada
+//                (lib/final-da-conta.ts) — "DISCOVER IT CARD (2493)" ao lado de
+//                "Capital One Discover it ...2493" é a mesma conta —, a não ser
+//                com outraConta = true, que a tela só manda pela caixa marcada.
 //   mapeamento   JSON { "Split do QuickBooks": "Categoria do sistema" }
 //
 // Dedupe: mesma chave do CSV/PDF (client_id, tx_date, description, amount) —
@@ -26,11 +31,12 @@ import { NextRequest, NextResponse } from 'next/server'
 import { getAuth, canAccessClient, serviceDb } from '@/lib/api-auth'
 import { applyRulesToClient } from '@/lib/apply-rules'
 import { lerRelatorioQuickBooks, descricaoDaLinha, splitIndefinido, normalizarCategoriaQB } from '@/lib/quickbooks-import'
+import { decidirContaNova } from '@/lib/final-da-conta'
 
 export const dynamic = 'force-dynamic'
 export const maxDuration = 300
 
-type ContaEscolha = { nome: string; importar?: boolean; accountId?: string | null; tipo?: string; inverter?: boolean }
+type ContaEscolha = { nome: string; importar?: boolean; accountId?: string | null; tipo?: string; inverter?: boolean; outraConta?: boolean }
 
 export async function POST(req: NextRequest) {
   const auth = await getAuth()
@@ -62,7 +68,7 @@ export async function POST(req: NextRequest) {
     // parecendo que o arquivo e que nao trazia conta.
     const [{ data: cats, error: errCats }, { data: contasCliente, error: errContas }] = await Promise.all([
       db.from('bookkeeping_categories').select('name').eq('active', true),
-      db.from('bank_accounts').select('id, name').eq('client_id', clientId),
+      db.from('bank_accounts').select('id, name, type, active').eq('client_id', clientId),
     ])
     if (errCats || errContas) {
       return NextResponse.json({ error: `Catalogo de contas: ${(errCats || errContas)!.message}` }, { status: 500 })
@@ -138,21 +144,43 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Nenhum lançamento selecionado: confira as contas marcadas e o período.' }, { status: 422 })
     }
 
-    // Contas bancárias: usa a escolhida ou cria com o nome do QuickBooks
+    // Contas bancárias: a escolhida na tela (deste cliente e ativa), a ATIVA de
+    // mesmo nome (o QuickBooks chama a conta sempre igual) ou uma nova — e a
+    // nova não repete o final de uma ativa. O upsert por nome antigo criava,
+    // sem perguntar, a conta que só tinha o nome diferente ("DISCOVER IT CARD
+    // (2493)" ao lado do cartão do Plaid), regravava o TIPO da existente e
+    // aceitava o id de uma conta de OUTRO cliente.
+    const contasDoCliente: { id: string; name: string; type?: string | null; active?: boolean | null }[] = [...(contasCliente || [])]
     const idDaConta = new Map<string, string | null>()
     for (const nomeQB of new Set(selecionadas.map(l => l.account || '(sem conta)'))) {
       const e = porContaQB.get(nomeQB)
-      if (e?.accountId) { idDaConta.set(nomeQB, e.accountId); continue }
-      const { data: acc, error } = await db.from('bank_accounts').upsert(
+      if (e?.accountId) {
+        const escolhida = contasDoCliente.find(c => c.id === e.accountId)
+        if (!escolhida) return NextResponse.json({ error: `A conta escolhida para "${nomeQB}" não é deste cliente.` }, { status: 400 })
+        if (escolhida.active === false) {
+          return NextResponse.json({ error: `A conta escolhida para "${nomeQB}" ("${escolhida.name}") está desativada — escolha a conta em que ela foi juntada.` }, { status: 400 })
+        }
+        idDaConta.set(nomeQB, escolhida.id)
+        continue
+      }
+      const mesmoNome = contasDoCliente.find(c => c.name === nomeQB && c.active !== false)
+      if (mesmoNome) { idDaConta.set(nomeQB, mesmoNome.id); continue }
+      const decisao = decidirContaNova(nomeQB, contasDoCliente, e?.outraConta === true)
+      if (decisao.ok === false) {
+        return NextResponse.json({
+          error: `Conta do QuickBooks "${nomeQB}": ${decisao.mensagem}`, motivo: decisao.motivo, contas: decisao.contas, contaQB: nomeQB,
+        }, { status: 409 })
+      }
+      const { data: acc, error } = await db.from('bank_accounts').insert(
         // 'credit_card', como o resto do sistema grava: com 'credit' o cartão
         // entrava no Balanço e no fluxo de caixa como DINHEIRO em banco e o
         // 1099 não o reconhecia como cartão (sql/contas-cartao-tipo-v1.sql
         // acerta as contas que já nasceram assim).
         { client_id: clientId, name: nomeQB, account_hint: nomeQB, type: e?.tipo === 'credit' || e?.tipo === 'credit_card' ? 'credit_card' : 'checking' },
-        { onConflict: 'client_id,name' }
-      ).select('id').single()
-      if (error) return NextResponse.json({ error: `Conta "${nomeQB}": ${error.message}` }, { status: 500 })
-      idDaConta.set(nomeQB, acc?.id ?? null)
+      ).select('id, name, type, active').single()
+      if (error || !acc) return NextResponse.json({ error: `Conta "${nomeQB}": ${error?.message || 'sem resposta'}` }, { status: 500 })
+      idDaConta.set(nomeQB, acc.id)
+      contasDoCliente.push(acc)   // a próxima conta do relatório já enxerga esta
     }
 
     // Categoria: Split casado com o sistema, ou mapeado pela equipe; senão pendente
