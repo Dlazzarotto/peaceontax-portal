@@ -67,6 +67,14 @@
 // da firma não passam pelo saldo do banco: ficam fora dessa conta e entram no
 // caixa por cima, como no QuickBooks. Conta sem referência abre em zero e a
 // tela da equipe avisa.
+// EXCETO o que foi CONCILIADO: o lançamento marcado numa conciliação concluída
+// de data até a da referência estava no extrato — é a linha que a importação
+// não trouxe e alguém digitou à mão para a conciliação fechar —, e portanto já
+// está DENTRO do saldo conciliado. Somá-lo por cima contava duas vezes: a
+// Braintree da Activation Church, conciliada em 12/31/2025 com $34,251.62,
+// saía no Balanço com $5,437.03 (os manuais conciliados, −$28,814.59, por cima).
+// O manual conciliado DEPOIS da data da referência (o cheque que compensou no
+// mês seguinte) segue por cima: naquela data ele ainda não tinha passado.
 
 import { grupoNoResultado, MOVIMENTOS_DE_BALANCO, CONTA_SEM_NOME } from './grupo-do-resultado.ts'
 import { ORIGENS_DE_PASSAGEM } from './fluxo-de-caixa.ts'
@@ -103,9 +111,12 @@ export interface LancamentoDoBalanco {
   category?: string | null
   status?: string | null
   source?: string | null
+  /** A conciliação em que o lançamento foi marcado (bank_reconciliations.id). */
+  reconciliation_id?: string | null
 }
 
 export interface ConciliacaoDoBalanco {
+  id?: unknown
   account_id?: unknown
   statement_date: unknown
   ending_balance: unknown
@@ -381,6 +392,18 @@ export function montarBalanco(e: {
     if (lista) lista.push(c)
     else concPorConta.set(k, [c])
   }
+  // Onde cada conciliação CONCLUÍDA fechou: o lançamento marcado nela estava no
+  // extrato daquela data, seja qual for a origem (ver o cabeçalho).
+  const conciliadaEm = new Map<string, string>()
+  for (const c of e.conciliacoes || []) {
+    const d = dia(c.statement_date)
+    if (String(c.status ?? '') === 'completed' && c.id != null && DATA.test(d)) conciliadaEm.set(String(c.id), d)
+  }
+  const noBancoAte = (l: LancamentoDoBalanco, data: string): boolean => {
+    if (doBanco(l)) return true
+    const em = l.reconciliation_id ? conciliadaEm.get(String(l.reconciliation_id)) : undefined
+    return em !== undefined && em <= data
+  }
   const ids = new Set<string>()
   const contas: SaldoDeConta[] = e.contas.map(c => {
     const id = String(c.id)
@@ -392,7 +415,7 @@ export function montarBalanco(e: {
       saldoDoBanco: c.current_balance, saldoDoBancoEm: diaDoBanco(c.balance_as_of),
     })
     // Abertura = referência − lançamentos do banco até a data dela.
-    const aberturaPela = (r: Referencia) => r.saldo - ls.filter(l => doBanco(l) && dia(l.tx_date) <= r.data).reduce((s, l) => s + c0(l.amount), 0)
+    const aberturaPela = (r: Referencia) => r.saldo - ls.filter(l => dia(l.tx_date) <= r.data && noBancoAte(l, r.data)).reduce((s, l) => s + c0(l.amount), 0)
     const mov = ls.filter(l => dia(l.tx_date) <= corte).reduce((s, l) => s + c0(l.amount), 0)
     const ref = escolherReferencia(refs, corte)
     const abertura = ref ? aberturaPela(ref) : 0

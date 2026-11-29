@@ -76,7 +76,8 @@ export async function GET(req: NextRequest) {
     // TODOS os lançamentos, de qualquer data: a referência de saldo pode ser
     // posterior à data do Balanço. Em páginas (o PostgREST para em mil).
     todasAsLinhas<any>(() => db.from('bank_transactions')
-      .select('account_id, tx_date, amount, balance, category, status, source')
+      // reconciliation_id: o manual conciliado estava no extrato (lib/balanco.ts).
+      .select('account_id, tx_date, amount, balance, category, status, source, reconciliation_id')
       .eq('client_id', clientId)),
     // O plano INTEIRO, ativo ou não, como o P&L lê: com planos diferentes o
     // Net Income do Balanço não bateria com o do P&L do mesmo ano.

@@ -1440,7 +1440,17 @@ Vêm da seção 2 da especificação. Toda mudança de código precisa respeitá
   definição (`lib/tipo-de-conta.ts`), que o Balanço e a conciliação importam. O sentido do saldo corrido do cartão (dívida positiva) é
   votado pelos próprios dados. Lançamento `manual` e a conta de passagem não
   passam pelo banco: ficam fora da referência e entram no caixa por cima
-  (senão o cheque não compensado era engolido pela abertura). O Balanço lê
+  (senão o cheque não compensado era engolido pela abertura) — **EXCETO o
+  que foi CONCILIADO**: o lançamento marcado numa conciliação CONCLUÍDA de
+  data até a da referência estava no extrato (é a linha que a importação não
+  trouxe e alguém digitou para a conciliação fechar) e já está DENTRO do
+  saldo conciliado. A Braintree da Activation Church, conciliada em
+  12/31/2025 com $34,251.62, saía no Balanço com $5,437.03: os manuais
+  conciliados (−$28,814.59) somados de novo por cima. O manual conciliado
+  DEPOIS da data (o cheque que compensou no mês seguinte) e o marcado em
+  conciliação em andamento seguem por cima. A rota lê `reconciliation_id`; 9
+  casos em `testes/balanco.mts` e a varredura com lançamentos conciliados; 3
+  conferências na auditoria, sabotadas de 4 jeitos. O Balanço lê
   TODAS as contas (a inativa tinha saldo na data) e TODOS os lançamentos (a
   referência posterior vira a estimativa das notas). Conferido no build de
   produção contra um livro SIMULADO que reproduz o Balance Sheet do

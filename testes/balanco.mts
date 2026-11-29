@@ -225,6 +225,57 @@ eq('conta fora do plano é resultado (despesa), como no P&L', ladoNoBalanco('Con
   eq('c5: fecha', b.fecha, true)
 }
 
+// ── Cenário 5b: o manual CONCILIADO estava no extrato (a Braintree) ───────
+// A Braintree da Activation Church, conciliada em 12/31/2025 com $34,251.62,
+// saía com $5,437.03: os lançamentos digitados à mão para a conciliação fechar
+// (−$28,814.59, marcados nela) eram somados POR CIMA do saldo conciliado.
+{
+  const contas: ContaDoBalanco[] = [{ id: 'br', name: 'Braintree ...6580', type: 'checking' }]
+  const conc = [{ id: 'r1225', account_id: 'br', statement_date: '2025-12-31', ending_balance: 34251.62, status: 'completed' }]
+  const base: LancamentoDoBalanco[] = [
+    { account_id: 'br', tx_date: '2025-05-20', amount: 10000, category: 'Donations', status: 'approved', source: 'plaid', reconciliation_id: 'r1225' },
+    { account_id: 'br', tx_date: '2025-06-01', amount: -3000, category: 'Rent', status: 'approved', source: 'plaid', reconciliation_id: 'r1225' },
+  ]
+  const manuaisConciliados: LancamentoDoBalanco[] = [
+    { account_id: 'br', tx_date: '2025-01-02', amount: -20000, category: 'Rent', status: 'approved', source: 'manual', reconciliation_id: 'r1225' },
+    { account_id: 'br', tx_date: '2025-03-10', amount: -8814.59, category: 'Utilities', status: 'approved', source: 'manual', reconciliation_id: 'r1225' },
+  ]
+  let b = montarBalanco({ contas, lancamentos: [...base, ...manuaisConciliados], plano, corte: '2025-12-31', conciliacoes: conc })
+  eq('c5b: manual conciliado em 12/31 — o caixa é o saldo conciliado, sem somar de novo', b.bancos, [{ conta: 'Braintree ...6580', valor: 3425162 }])
+  eq('c5b: fecha', b.fecha, true)
+
+  // O mesmo manual SEM conciliação é cheque não compensado: fica por cima.
+  const soltos = manuaisConciliados.map(l => ({ ...l, reconciliation_id: null }))
+  b = montarBalanco({ contas, lancamentos: [...base, ...soltos], plano, corte: '2025-12-31', conciliacoes: conc })
+  eq('c5b: manual fora de conciliação segue por cima (não compensado)', b.bancos, [{ conta: 'Braintree ...6580', valor: 3425162 - 2881459 }])
+
+  // Conciliado DEPOIS da data do Balanço: naquela data ainda não tinha passado.
+  const conc2 = [...conc, { id: 'r0126', account_id: 'br', statement_date: '2026-01-31', ending_balance: 1, status: 'completed' }]
+  const chequeDeDezembro: LancamentoDoBalanco[] = [
+    { account_id: 'br', tx_date: '2025-12-29', amount: -500, category: 'Rent', status: 'approved', source: 'manual', reconciliation_id: 'r0126' },
+  ]
+  b = montarBalanco({ contas, lancamentos: [...base, ...manuaisConciliados, ...chequeDeDezembro], plano, corte: '2025-12-31', conciliacoes: conc2 })
+  eq('c5b: cheque de 12/29 compensado só em janeiro segue por cima em 12/31', b.bancos, [{ conta: 'Braintree ...6580', valor: 3425162 - 50000 }])
+  eq('c5b: e o Balanço fecha', b.fecha, true)
+
+  // Marcado numa conciliação EM ANDAMENTO não é compensado ainda.
+  const conc3 = [...conc, { id: 'rand', account_id: 'br', statement_date: '2025-12-31', ending_balance: 0, status: 'in_progress' }]
+  const emAndamento = [{ ...chequeDeDezembro[0], reconciliation_id: 'rand' }]
+  b = montarBalanco({ contas, lancamentos: [...base, ...manuaisConciliados, ...emAndamento], plano, corte: '2025-12-31', conciliacoes: conc3 })
+  eq('c5b: marcado em conciliação em andamento segue por cima', b.bancos, [{ conta: 'Braintree ...6580', valor: 3425162 - 50000 }])
+
+  // Conciliação sem id (a tabela antiga sem a coluna lida): o manual fica por cima, como antes.
+  b = montarBalanco({ contas, lancamentos: [...base, ...manuaisConciliados], plano, corte: '2025-12-31',
+    conciliacoes: [{ account_id: 'br', statement_date: '2025-12-31', ending_balance: 34251.62, status: 'completed' }] })
+  eq('c5b: sem o id da conciliação, nada muda em relação a antes', b.bancos, [{ conta: 'Braintree ...6580', valor: 3425162 - 2881459 }])
+
+  // Balanço de uma data ANTERIOR à conciliação: o manual de 01/02 ainda não tinha sido conciliado
+  // (a referência de 12/31 é posterior; a conta fica só com os lançamentos até a data).
+  b = montarBalanco({ contas, lancamentos: [...base, ...manuaisConciliados], plano, corte: '2025-06-30', conciliacoes: conc })
+  eq('c5b: antes da conciliação, a conta fica com os lançamentos (sem referência na data)', b.bancos, [{ conta: 'Braintree ...6580', valor: -2000000 - 881459 + 1000000 - 300000 }])
+  eq('c5b: e fecha', b.fecha, true)
+}
+
 // ── Cenário 6: conta sem banco, conta inativa, cartão importado como "credit" ──
 {
   const contas: ContaDoBalanco[] = [
@@ -317,9 +368,14 @@ eq('conta fora do plano é resultado (despesa), como no P&L', ladoNoBalanco('Con
         amount: Math.round((sorte() - 0.5) * 2e5) / 100,
         balance: sorte() < 0.3 ? Math.round((sorte() - 0.3) * 1e6) / 100 : null,
         category: escolha(categorias), status: escolha(status), source: escolha(origens),
+        // marcado numa conciliação (concluída, em andamento ou que não existe)
+        reconciliation_id: escolha([null, null, 'rc', 'rand', 'sumiu']),
       })
     }
-    const conc = sorte() < 0.3 ? [{ account_id: 'a', statement_date: '2024-06-30', ending_balance: Math.round(sorte() * 1e5) / 100, status: 'completed' }] : []
+    const conc = sorte() < 0.3 ? [
+      { id: 'rc', account_id: 'a', statement_date: escolha(['2024-06-30', '2025-01-31']), ending_balance: Math.round(sorte() * 1e5) / 100, status: 'completed' },
+      { id: 'rand', account_id: 'a', statement_date: '2024-12-31', ending_balance: 0, status: 'in_progress' },
+    ] : []
     const corte = escolha(['2023-12-31', '2024-06-30', '2024-12-31', '2025-03-15'])
     const b = montarBalanco({ contas, lancamentos: lancs, plano, corte, conciliacoes: conc })
     if (!b.fecha || b.totais.ativo !== b.totais.passivoEPatrimonio) falhas++
