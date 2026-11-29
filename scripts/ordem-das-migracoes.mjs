@@ -41,6 +41,9 @@ export const DEPENDE_DE = {
   'sql/contrato-unico-funcao-v1.sql':        ['sql/contrato-unico-v1.sql'],
   // As funcoes do plano de contas gravam na trilha e leem a marca do 1099.
   'sql/plano-de-contas-edicao-funcao-v1.sql': ['sql/plano-de-contas-edicao-v1.sql', 'sql/plano-de-contas-1099-v1.sql'],
+  // A juncao de contas grava na trilha que a v1 acerta (as colunas de que ela
+  // depende vindas de outras migracoes, a funcao confere ela mesma).
+  'sql/juntar-contas-funcao-v1.sql':        ['sql/juntar-contas-v1.sql'],
 }
 
 /**

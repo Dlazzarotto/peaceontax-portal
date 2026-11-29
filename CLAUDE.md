@@ -1889,6 +1889,45 @@ Vêm da seção 2 da especificação. Toda mudança de código precisa respeitá
   oferece ("Exclua-as antes de reprocessar" aponta para nada), e ele apaga
   lançamento APROVADO sem senha, motivo nem trilha (princípios 2 e 3) —
   desfazer importação é decisão do sócio.
+- **Juntar duas contas bancárias é UMA função do banco, e a conta de origem
+  sai das listas** (`juntar_contas_bancarias` em `sql/juntar-contas-funcao-v1.sql`,
+  trilha em `sql/juntar-contas-v1.sql`, texto em `lib/juntar-contas.ts`;
+  Banking → ✏️ Editar conta → "Ou juntar com outra conta"). O "mover todos os
+  lançamentos para outra conta" trocava só `bank_transactions.account_id`: a
+  origem ficava ATIVA, vazia e com a conciliação dela — e conciliação
+  concluída é REFERÊNCIA de saldo no Balanço. A conta "movida" seguia no
+  demonstrativo com o saldo do extrato conciliado, e o mesmo dinheiro somava
+  de novo no destino: as duas "Bank of America 8301" da Activation Church
+  continuaram no Balanço depois de "migradas". Os lançamentos que foram
+  ficavam presos (`reconciliation_id`) a uma conciliação de OUTRA conta. Agora,
+  numa transação: trava as duas contas na ordem do id (duas junções cruzadas
+  esperam uma pela outra — testado com duas sessões), leva lançamentos E
+  conciliações, desativa a origem (nunca apaga: fica no histórico, sai das
+  listas e do seletor da importação) e grava a trilha. **Recusa**: origem que
+  recebe do Plaid (a sincronização acha a conta pelo NOME e grava o saldo do
+  banco a cada rodada — esvaziada, ela se encheria de novo; o caminho é juntar
+  no sentido contrário), duas conciliações em andamento, conciliação da mesma
+  data nas duas (dois saldos para o mesmo dia), destino inativo, outro
+  cliente. Devolve `possiveis_duplicatas` (mesmo valor no mesmo dia nas duas):
+  juntar conta em dobro é justamente quando o mesmo extrato pode ter entrado
+  nas duas, com descrições que a trava do livro não pega. A função NÃO atribui
+  variável por consulta, porque o pacote `colar-no-sql-editor/juntar-contas.sql`
+  junta tabela e função num script só. `bank_account_audit` nasceu no PAINEL e
+  a rota descartava o erro da gravação: a v1 garante as colunas, e a edição de
+  nome e tipo passou a gravar a trilha ANTES e recusar quando ela falha — e
+  recusa, antes dela, o nome de outra conta do mesmo cliente (o banco
+  recusaria a edição, e a trilha diria que mudou; o caminho é juntar).
+  Função ausente (código antes da migração) recusa citando as migrações —
+  nunca cai no "mover" antigo. Testado no PG 16 (o caso real, as recusas, a
+  trilha recusada desfazendo tudo, a tabela do painel com `id bigint` e
+  `statement_date` timestamptz, duas sessões simultâneas, o pacote aplicado
+  duas vezes); exercitado no build de produção — o Balanço ANTES mostra as
+  duas contas e janeiro contado duas vezes, DEPOIS só uma, partindo da
+  conciliação. 40 casos em `testes/juntar-contas.mts`; 12 conferências na
+  auditoria, sabotadas de 18 jeitos. **De passagem**: o seletor de ano do
+  Banking sempre tem o ano escolhido — a tela abre no ano corrente, e cliente
+  sem lançamento nele via "Todos os anos" no seletor com a lista filtrando o
+  ano corrente (todo janeiro, para quase todo cliente).
 - **UTF-8 sem BOM, sempre.** O projeto já sofreu com acentos corrompidos
   (o "ã" virando "A" com til mais "£") por arquivos copiados de ZIP e
   editados no Windows. A
@@ -1958,6 +1997,16 @@ middleware.ts        controle de acesso por rota
   a segunda compra entra — migração, os três importadores e o Plaid. Decisão
   do sócio. As recusadas até lá voltam com uma sincronização do começo
   (cursor apagado): a gravação é idempotente pelo `plaid_tx_id`.
+- **Renomear uma conta que vem do Plaid cria OUTRA na sincronização
+  seguinte.** `lib/plaid-sync.ts` acha a conta pelo NOME (`upsert` com
+  `onConflict: 'client_id,name'`, o nome sendo "<instituição> <conta>
+  ...<final>") e regrava nome e tipo a cada rodada: renomeada pela tela, a
+  conta deixa de receber, e a próxima sincronização cria uma com o nome do
+  banco — é como nasce uma conta em dobro. Trocar o tipo (o CD do BofA vem
+  como `checking`) é desfeito em silêncio na rodada seguinte. O conserto que
+  fecha os dois é amarrar pela `plaid_account_id` (coluna nova, migração, a
+  sincronização e o caminho de quem já está conectado); a trava provisória é
+  recusar renomear conta do Plaid. Decisão do sócio.
 - Avisos de lint `react-hooks/exhaustive-deps` e `no-img-element`: conhecidos,
   não bloqueiam.
 - **Consulta de faturas além do dia** (`lib/escopo-faturas.ts`,
