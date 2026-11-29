@@ -14,10 +14,17 @@
 // virava entrada de dinheiro. A conta nova diz o TIPO (antes nascia sempre
 // "checking"), e o nome de uma conta que já existe é recusado: o upsert por
 // nome regravava o tipo dela — o cartão virava conta corrente.
+//
+// Importar EXIGE a conta (accountId, ou accountName + accountType): sem ela os
+// lançamentos entravam sem conta e caíam em "Transactions Without a Bank
+// Account" no Balanço. E a conta nova com o MESMO FINAL de uma existente é
+// recusada (lib/final-da-conta.ts), a não ser com outraContaComMesmoFinal=true,
+// que a tela só manda pela caixa marcada.
 
 import { NextRequest, NextResponse } from 'next/server'
 import { getAuth, canAccessClient, serviceDb } from '@/lib/api-auth'
 import { applyRulesToClient } from '@/lib/apply-rules'
+import { decidirContaNova } from '@/lib/final-da-conta'
 import { ehCartao } from '@/lib/tipo-de-conta'
 import { sinaisDoCartao } from '@/lib/sinal-de-cartao'
 
@@ -124,6 +131,9 @@ export async function POST(req: NextRequest) {
     if (!accountId && accountName && !TIPOS_DE_CONTA.includes(accountType)) {
       return NextResponse.json({ error: 'Conta nova: o tipo é conta corrente, poupança ou cartão de crédito.' }, { status: 400 })
     }
+    if (!preview && !accountId && !accountName) {
+      return NextResponse.json({ error: 'Escolha em qual conta importar este CSV, ou crie a conta dizendo o nome e o tipo.' }, { status: 400 })
+    }
 
     // A conta decide o sinal: tem de ser DESTE cliente, e conta nova não pode
     // repetir o nome de uma existente (o upsert por nome regravava o tipo dela).
@@ -135,11 +145,15 @@ export async function POST(req: NextRequest) {
       if (errConta) return NextResponse.json({ error: `Falhou ao ler a conta escolhida: ${errConta.message}` }, { status: 500 })
       if (!acc || acc.client_id !== clientId) return NextResponse.json({ error: 'A conta escolhida não é deste cliente.' }, { status: 400 })
       tipoDaConta = acc.type
-    } else if (accountName) {
-      const { data: mesmoNome, error: errNome } = await dbc.from('bank_accounts')
-        .select('id').eq('client_id', clientId).eq('name', accountName).maybeSingle()
-      if (errNome) return NextResponse.json({ error: `Falhou ao conferir o nome da conta: ${errNome.message}` }, { status: 500 })
-      if (mesmoNome) return NextResponse.json({ error: `Já existe a conta "${accountName}" neste cliente — escolha-a na lista em vez de criar outra.` }, { status: 409 })
+    } else if (accountName && !preview) {
+      // Conta nova: nem o nome de uma existente nem o FINAL de uma ativa.
+      const { data: contas, error: errContas } = await dbc.from('bank_accounts')
+        .select('id, name, type, active').eq('client_id', clientId)
+      if (errContas) return NextResponse.json({ error: `Falhou ao conferir as contas do cliente: ${errContas.message}` }, { status: 500 })
+      const decisao = decidirContaNova(accountName, contas || [], String(form.get('outraContaComMesmoFinal') || '') === 'true')
+      if (decisao.ok === false) {
+        return NextResponse.json({ error: decisao.mensagem, motivo: decisao.motivo, contas: decisao.contas }, { status: 409 })
+      }
     }
     const cartao = ehCartao(tipoDaConta)
 

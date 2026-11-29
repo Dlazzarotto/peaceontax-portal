@@ -16,6 +16,13 @@ import { mensagemDaSincronizacao } from '@/lib/plaid-paginacao'
 import { lerDaUrl, gravarNaUrl } from '@/lib/url-da-tela'
 import { ehCartao } from '@/lib/tipo-de-conta'
 import { avisoAntesDeJuntar } from '@/lib/juntar-contas'
+import { contaPeloArquivo, contasComOMesmoFinal, gruposComOMesmoFinal, avisoDeMesmoFinal } from '@/lib/final-da-conta'
+
+// "Conta nova" nos seletores de conta da importação (PDF, CSV e QuickBooks):
+// um valor que não é id de conta nenhuma. O vazio é "ainda não escolhida" —
+// criar conta é um ATO, nunca o padrão (era o padrão no CSV e no QuickBooks,
+// e a cada importação nascia mais um cartão).
+const NOVA_CONTA = '__nova__'
 
 // As abas do livro. A aba vai para a URL (`vista`): é por ela que o Voltar de
 // um relatório devolve à aba Relatórios em vez da inicial (lib/url-da-tela.ts).
@@ -206,6 +213,8 @@ export default function BookkeepingTab({ clientId }: Props) {
   const [pdfNovaNome, setPdfNovaNome] = useState('')
   const [pdfNovaTipo, setPdfNovaTipo] = useState('checking')
   const [pdfDe, setPdfDe] = useState(''); const [pdfAte, setPdfAte] = useState('')
+  const [pdfSugerida, setPdfSugerida] = useState<{ id: string; final: string } | null>(null)
+  const [pdfOutraConta, setPdfOutraConta] = useState(false)
   const [msg, setMsg] = useState('')
   const [year, setYear] = useState<number | 'all'>(new Date().getFullYear())
   const [statusFilter, setStatusFilter] = useState<string>('all')
@@ -269,11 +278,15 @@ export default function BookkeepingTab({ clientId }: Props) {
   const [csvNewAcc, setCsvNewAcc] = useState('')
   const [csvNewTipo, setCsvNewTipo] = useState('checking')
   const [csvBusy, setCsvBusy]     = useState(false)
+  // A conta escolhida pelo final citado no nome do arquivo, e a confirmação de
+  // que a conta nova com o mesmo final de uma existente é mesmo OUTRA conta.
+  const [csvSugerida, setCsvSugerida] = useState<{ id: string; final: string } | null>(null)
+  const [csvOutraConta, setCsvOutraConta] = useState(false)
   // Importação do histórico do QuickBooks (relatório exportado)
   const [qbFile, setQbFile]     = useState<File | null>(null)
   const [qbPrev, setQbPrev]     = useState<any>(null)
   const [qbBusy, setQbBusy]     = useState(false)
-  const [qbContas, setQbContas] = useState<Record<string, { importar: boolean; accountId: string; tipo: string; inverter: boolean }>>({})
+  const [qbContas, setQbContas] = useState<Record<string, { importar: boolean; accountId: string; tipo: string; inverter: boolean; outraConta: boolean; sugerida: string }>>({})
   const [qbMap, setQbMap]       = useState<Record<string, string>>({})
   const [qbFrom, setQbFrom]     = useState('')
   const [qbTo, setQbTo]         = useState('')
@@ -332,6 +345,11 @@ export default function BookkeepingTab({ clientId }: Props) {
     setCsvBusy(false)
     if (!r?.ok) { setMsg(`Erro ao ler o CSV: ${r?.error || 'formato não reconhecido'}`); return }
     setCsvFile(f); setCsvPrev(r)
+    // A conta que o NOME do arquivo cita pelo final, quando é uma só, vem
+    // escolhida (com o aviso para conferir). Sem ela, "— escolher a conta —".
+    const sugCsv = contaPeloArquivo(f.name, accounts)
+    setCsvAcc(sugCsv ? sugCsv.conta.id : ''); setCsvSugerida(sugCsv ? { id: sugCsv.conta.id, final: sugCsv.final } : null)
+    setCsvNewAcc(''); setCsvOutraConta(false)
     setCsvFrom(''); setCsvTo('')   // por padrão importa tudo; o recorte é decisão sua
   }
 
@@ -343,8 +361,8 @@ export default function BookkeepingTab({ clientId }: Props) {
     let vivo = true
     const fd = new FormData()
     fd.append('file', csvFile); fd.append('clientId', clientId); fd.append('preview', 'true')
-    if (csvAcc) fd.append('accountId', csvAcc)
-    else fd.append('accountType', csvNewTipo)
+    if (csvAcc && csvAcc !== NOVA_CONTA) fd.append('accountId', csvAcc)
+    else if (csvAcc === NOVA_CONTA) fd.append('accountType', csvNewTipo)
     fetch('/api/bookkeeping/import-csv', { method: 'POST', body: fd })
       .then(r => r.json())
       .catch(e => ({ error: (e as Error).message }))
@@ -368,11 +386,19 @@ export default function BookkeepingTab({ clientId }: Props) {
     setQbBusy(false)
     if (!r?.ok) { setMsg(`Erro ao ler o relatório: ${r?.error || 'formato não reconhecido'}`); return }
     setQbFile(f); setQbPrev(r); setQbFrom(''); setQbTo('')
-    // Cada conta do QuickBooks: por padrão cria conta nova com o mesmo nome; cartão detectado pelo nome
+    // Cada conta do QuickBooks vem LIGADA à conta do sistema que é ela: a ativa
+    // de mesmo nome, ou a única ativa com o mesmo final ("DISCOVER IT CARD
+    // (2493)" → "Capital One Discover it ...2493"). Sem nenhuma, "— escolher a
+    // conta —": criar é um ato. O padrão era CRIAR, e a cada importação nascia
+    // mais um cartão. O nome diz se é cartão, para o tipo da conta nova.
+    const ativas = (r.contasCliente || []).filter((a: any) => a.active !== false)
     const escolhas: Record<string, any> = {}
     for (const c of r.contas || []) {
       const cartao = /amex|visa|mastercard|master card|credit|cartao|cartão|card/i.test(c.nome)
-      escolhas[c.nome] = { importar: true, accountId: '', tipo: cartao ? 'credit' : 'checking', inverter: false }
+      const mesmoNome = ativas.find((a: any) => a.name === c.nome)
+      const iguais = contasComOMesmoFinal(c.nome, ativas)
+      const sugerida = mesmoNome ? mesmoNome.id : iguais.length === 1 ? iguais[0].id : ''
+      escolhas[c.nome] = { importar: true, accountId: sugerida, tipo: cartao ? 'credit' : 'checking', inverter: false, outraConta: false, sugerida }
     }
     setQbContas(escolhas); setQbMap({})
   }
@@ -385,7 +411,8 @@ export default function BookkeepingTab({ clientId }: Props) {
     if (qbFrom) fd.append('from', qbFrom)
     if (qbTo) fd.append('to', qbTo)
     fd.append('contas', JSON.stringify(Object.entries(qbContas).map(([nome, e]) => ({
-      nome, importar: e.importar, accountId: e.accountId || null, tipo: e.tipo, inverter: e.inverter }))))
+      nome, importar: e.importar, accountId: e.accountId && e.accountId !== NOVA_CONTA ? e.accountId : null,
+      tipo: e.tipo, inverter: e.inverter, outraConta: e.outraConta }))))
     fd.append('mapeamento', JSON.stringify(qbMap))
     let r: any
     try {
@@ -405,8 +432,11 @@ export default function BookkeepingTab({ clientId }: Props) {
     setCsvBusy(true); setMsg('')
     const fd = new FormData()
     fd.append('file', csvFile); fd.append('clientId', clientId); fd.append('preview', 'false')
-    if (csvAcc) fd.append('accountId', csvAcc)
-    else if (csvNewAcc.trim()) { fd.append('accountName', csvNewAcc.trim()); fd.append('accountType', csvNewTipo) }
+    if (csvAcc && csvAcc !== NOVA_CONTA) fd.append('accountId', csvAcc)
+    else if (csvAcc === NOVA_CONTA && csvNewAcc.trim()) {
+      fd.append('accountName', csvNewAcc.trim()); fd.append('accountType', csvNewTipo)
+      if (csvOutraConta) fd.append('outraContaComMesmoFinal', 'true')
+    }
     if (csvFrom) fd.append('from', csvFrom)
     if (csvTo) fd.append('to', csvTo)
     let r: any
@@ -423,6 +453,7 @@ export default function BookkeepingTab({ clientId }: Props) {
       + (r.ruled ? ` · ${r.ruled} reconhecido(s) pelas suas regras` : '')
       + (r.sinais?.resumo ? ` · ${r.sinais.resumo}` : ''))
     setCsvPrev(null); setCsvFile(null); setCsvAcc(''); setCsvNewAcc(''); setCsvNewTipo('checking'); setCsvFrom(''); setCsvTo('')
+    setCsvSugerida(null); setCsvOutraConta(false)
     load()
   }
 
@@ -708,9 +739,13 @@ export default function BookkeepingTab({ clientId }: Props) {
 
   // Auto-extração: processa extratos pendentes ao abrir a aba (um por vez)
 
-  const NOVA_CONTA = '__nova__'
   const abrirImportacaoDoPdf = (id: string, nome: string) => {
-    setPdfAlvo({ id, nome }); setPdfConta(''); setPdfNovaNome(''); setPdfNovaTipo('checking'); setPdfDe(''); setPdfAte('')
+    // A conta que o nome do arquivo cita pelo final ("…-2493.pdf"), quando é
+    // uma só, já vem escolhida — com o aviso para conferir. Sem ela, quem
+    // importa escolhe; conta nova é um ato.
+    const sug = contaPeloArquivo(nome, accounts)
+    setPdfAlvo({ id, nome }); setPdfConta(sug ? sug.conta.id : ''); setPdfSugerida(sug ? { id: sug.conta.id, final: sug.final } : null)
+    setPdfOutraConta(false); setPdfNovaNome(''); setPdfNovaTipo('checking'); setPdfDe(''); setPdfAte('')
   }
   const extract = async () => {
     if (!pdfAlvo) return
@@ -724,6 +759,7 @@ export default function BookkeepingTab({ clientId }: Props) {
     setExtracting(documentId); setMsg('')
     const corpo: Record<string, unknown> = { documentId }
     if (pdfConta === NOVA_CONTA) corpo.novaConta = { name: pdfNovaNome.trim(), type: pdfNovaTipo }
+    if (pdfConta === NOVA_CONTA && pdfOutraConta) corpo.outraContaComMesmoFinal = true
     else corpo.accountId = pdfConta
     if (pdfDe) corpo.from = pdfDe
     if (pdfAte) corpo.to = pdfAte
@@ -1179,6 +1215,34 @@ export default function BookkeepingTab({ clientId }: Props) {
     color: disabled ? '#9aaab0' : '#fff', border:'none', borderRadius:8,
     fontSize:12.5, fontWeight:700, cursor: disabled ? 'not-allowed' : 'pointer',
   })
+
+  // A conta nova com o MESMO FINAL de uma existente (lib/final-da-conta.ts): a
+  // tela avisa com o MESMO texto que a rota devolveria. "Usar" escolhe a
+  // existente; a caixa diz que é mesmo outra conta (dois bancos podem dar o
+  // mesmo final — raro, e por isso é um ato).
+  const avisoDoMesmoFinal = (nome: string, iguais: { id: string; name: string }[], usar: (id: string) => void,
+                             outra: boolean, setOutra: (v: boolean) => void) => (
+    <div style={{ margin:'0 0 10px', padding:'9px 12px', borderRadius:9, background:'#fff7e6', border:'1px solid #f0d9a8', fontSize:12, color:'#6a4a00', lineHeight:1.5 }}>
+      ⚠️ {avisoDeMesmoFinal(nome, iguais)}
+      <div style={{ display:'flex', gap:8, flexWrap:'wrap', alignItems:'center', marginTop:6 }}>
+        {iguais.map(c => (
+          <button key={c.id} type="button" onClick={() => usar(c.id)} style={btn('#2D3278')}>Usar "{c.name}"</button>
+        ))}
+        <label style={{ display:'flex', gap:5, alignItems:'center', cursor:'pointer', fontWeight:700 }}>
+          <input type="checkbox" checked={outra} onChange={e => setOutra(e.target.checked)} /> É outra conta, com o mesmo final
+        </label>
+      </div>
+    </div>
+  )
+  const iguaisCsv = csvAcc === NOVA_CONTA ? contasComOMesmoFinal(csvNewAcc, accounts) : []
+  const csvPronto = !!csvAcc && (csvAcc !== NOVA_CONTA || (!!csvNewAcc.trim() && (!iguaisCsv.length || csvOutraConta)))
+  // Conta do QuickBooks marcada sem conta escolhida, ou "criar" repetindo o
+  // final de uma existente sem a confirmação: o botão espera.
+  const qbAtivas = ((qbPrev?.contasCliente || []) as any[]).filter(a => a.active !== false)
+  const qbFaltaDecidir = Object.entries(qbContas).some(([nome, e]) => e.importar && (
+    !e.accountId || (e.accountId === NOVA_CONTA && !e.outraConta && contasComOMesmoFinal(nome, qbAtivas).length > 0)))
+  // Contas ativas com o mesmo final: quase sempre a mesma conta cadastrada duas vezes.
+  const gruposDobrados = gruposComOMesmoFinal(accounts)
   const sel = { padding:'7px 11px', border:'1.5px solid #e2e8f4', borderRadius:8, fontSize:13, fontWeight:700, color:'#0f2340', outline:'none', cursor:'pointer' }
 
   const MENU: [typeof view, string][] = [
@@ -1321,14 +1385,15 @@ export default function BookkeepingTab({ clientId }: Props) {
               )}
             </div>
 
-            <div style={{ fontSize:11.5, fontWeight:700, color:'#6a7a9a', marginBottom:5 }}>Conta bancária destes lançamentos</div>
-            <div style={{ display:'flex', gap:8, flexWrap:'wrap', marginBottom:12 }}>
-              <select value={csvAcc} onChange={e => setCsvAcc(e.target.value)} style={sel}>
-                <option value="">— nova conta —</option>
+            <div style={{ fontSize:11.5, fontWeight:700, color:'#6a7a9a', marginBottom:5 }}>Em qual conta entram estes lançamentos?</div>
+            <div style={{ display:'flex', gap:8, flexWrap:'wrap', marginBottom:8 }}>
+              <select value={csvAcc} onChange={e => { setCsvAcc(e.target.value); setCsvOutraConta(false) }} style={sel}>
+                <option value="">— escolher a conta —</option>
                 {accounts.map(a => <option key={a.id} value={a.id}>{ehCartao(a.type) ? '💳' : '🏦'} {a.name}</option>)}
+                <option value={NOVA_CONTA}>➕ Conta nova…</option>
               </select>
-              {!csvAcc && (<>
-                <input value={csvNewAcc} onChange={e => setCsvNewAcc(e.target.value)}
+              {csvAcc === NOVA_CONTA && (<>
+                <input value={csvNewAcc} onChange={e => { setCsvNewAcc(e.target.value); setCsvOutraConta(false) }}
                   placeholder="Nome da conta (ex.: Cambridge Savings ...1234)"
                   style={{ flex:'1 1 240px', padding:'8px 11px', border:'1.5px solid #e2e8f4', borderRadius:8, fontSize:13, outline:'none' }} />
                 <select value={csvNewTipo} onChange={e => setCsvNewTipo(e.target.value)} style={sel}>
@@ -1338,12 +1403,18 @@ export default function BookkeepingTab({ clientId }: Props) {
                 </select>
               </>)}
             </div>
+            {csvSugerida && csvAcc === csvSugerida.id && (
+              <p style={{ fontSize:12, color:'#2D3278', margin:'0 0 8px' }}>
+                🔎 Escolhida pelo final <b>{csvSugerida.final}</b> no nome do arquivo — confira antes de importar.
+              </p>
+            )}
+            {iguaisCsv.length > 0 && avisoDoMesmoFinal(csvNewAcc, iguaisCsv, id => { setCsvAcc(id); setCsvOutraConta(false) }, csvOutraConta, setCsvOutraConta)}
 
-            <div style={{ display:'flex', gap:8, flexWrap:'wrap' }}>
-              <button onClick={csvImport} disabled={csvBusy || (!csvAcc && !csvNewAcc.trim())} style={btn('#1a6b4a', csvBusy)}>
+            <div style={{ display:'flex', gap:8, flexWrap:'wrap', marginTop:4 }}>
+              <button onClick={csvImport} disabled={csvBusy || !csvPronto} style={btn('#1a6b4a', csvBusy || !csvPronto)}>
                 {csvBusy ? 'Importando…' : `⬇️ Importar ${csvPrev.resumo.total} lançamentos`}
               </button>
-              <button onClick={() => { setCsvPrev(null); setCsvFile(null); setCsvAcc(''); setCsvNewAcc(''); setCsvNewTipo('checking') }}
+              <button onClick={() => { setCsvPrev(null); setCsvFile(null); setCsvAcc(''); setCsvNewAcc(''); setCsvNewTipo('checking'); setCsvSugerida(null); setCsvOutraConta(false) }}
                 style={btn('#6a7a9a')}>Cancelar</button>
             </div>
           </div>
@@ -1398,7 +1469,7 @@ export default function BookkeepingTab({ clientId }: Props) {
             <div style={{ fontSize:11.5, fontWeight:700, color:'#6a7a9a', marginBottom:5 }}>Contas encontradas no relatório</div>
             <div style={{ display:'flex', flexDirection:'column', gap:6, marginBottom:12 }}>
               {(qbPrev.contas || []).map((c: any) => {
-                const e = qbContas[c.nome] || { importar: true, accountId: '', tipo: 'checking', inverter: false }
+                const e = qbContas[c.nome] || { importar: true, accountId: '', tipo: 'checking', inverter: false, outraConta: false, sugerida: '' }
                 const set = (patch: any) => setQbContas(p => ({ ...p, [c.nome]: { ...e, ...patch } }))
                 return (
                   <div key={c.nome} style={{ display:'flex', gap:8, flexWrap:'wrap', alignItems:'center', fontSize:12.5, background:'#fff', border:'1px solid #e2e8f4', borderRadius:8, padding:'8px 10px' }}>
@@ -1407,11 +1478,12 @@ export default function BookkeepingTab({ clientId }: Props) {
                       <b>{c.nome}</b>
                     </label>
                     <span style={{ color:'#6a7a9a' }}>{c.total} lanç. · {c.entradas} entradas · {c.saidas} saídas</span>
-                    <select value={e.accountId} onChange={ev => set({ accountId: ev.target.value })} style={sel}>
-                      <option value="">— criar conta "{c.nome}" —</option>
-                      {(qbPrev.contasCliente || []).map((a: any) => <option key={a.id} value={a.id}>{a.name}</option>)}
+                    <select value={e.accountId} onChange={ev => set({ accountId: ev.target.value, outraConta: false })} style={sel}>
+                      <option value="">— escolher a conta —</option>
+                      {qbAtivas.map((a: any) => <option key={a.id} value={a.id}>{ehCartao(a.type) ? '💳' : '🏦'} {a.name}</option>)}
+                      <option value={NOVA_CONTA}>➕ criar conta "{c.nome}"</option>
                     </select>
-                    {!e.accountId && (
+                    {e.accountId === NOVA_CONTA && (
                       <select value={e.tipo} onChange={ev => set({ tipo: ev.target.value })} style={sel}>
                         <option value="checking">conta corrente/poupança</option>
                         <option value="credit">cartão de crédito</option>
@@ -1420,6 +1492,15 @@ export default function BookkeepingTab({ clientId }: Props) {
                     <label style={{ display:'flex', gap:5, alignItems:'center', cursor:'pointer', color:'#6a5a10' }} title="Use se o relatório mostrar as compras como valor positivo (comum em cartão de crédito)">
                       <input type="checkbox" checked={e.inverter} onChange={ev => set({ inverter: ev.target.checked })} /> inverter sinal
                     </label>
+                    {e.sugerida && e.accountId === e.sugerida && (
+                      <span style={{ fontSize:11.5, color:'#2D3278' }}>🔎 ligada pelo nome ou pelo final — confira</span>
+                    )}
+                    {e.accountId === NOVA_CONTA && contasComOMesmoFinal(c.nome, qbAtivas).length > 0 && (
+                      <div style={{ flexBasis:'100%' }}>
+                        {avisoDoMesmoFinal(c.nome, contasComOMesmoFinal(c.nome, qbAtivas), id => set({ accountId: id, outraConta: false }),
+                          e.outraConta, v => set({ outraConta: v }))}
+                      </div>
+                    )}
                   </div>
                 )
               })}
@@ -1470,7 +1551,11 @@ export default function BookkeepingTab({ clientId }: Props) {
             </div>
 
             <div style={{ display:'flex', gap:8, flexWrap:'wrap' }}>
-              <button onClick={qbImport} disabled={qbBusy || !Object.values(qbContas).some(e => e.importar)} style={btn('#1a6b4a', qbBusy)}>
+              {qbFaltaDecidir && (
+                <span style={{ fontSize:12, color:'#8a5a00', alignSelf:'center' }}>Escolha a conta de cada conta marcada (ou crie) para importar.</span>
+              )}
+              <button onClick={qbImport} disabled={qbBusy || !Object.values(qbContas).some(e => e.importar) || qbFaltaDecidir}
+                style={btn('#1a6b4a', qbBusy || qbFaltaDecidir)}>
                 {qbBusy ? 'Importando…' : '⬇️ Importar do QuickBooks'}
               </button>
               <button onClick={() => { setQbPrev(null); setQbFile(null) }} style={btn('#6a7a9a')}>Cancelar</button>
@@ -1510,18 +1595,19 @@ export default function BookkeepingTab({ clientId }: Props) {
               {pdfAlvo?.id === s.id && !extractedDocIds.has(s.id) && (() => {
                 const escolhida = accounts.find(a => a.id === pdfConta)
                 const cartao = pdfConta === NOVA_CONTA ? ehCartao(pdfNovaTipo) : ehCartao(escolhida?.type)
-                const pronto = !!pdfConta && (pdfConta !== NOVA_CONTA || !!pdfNovaNome.trim())
+                const iguaisPdf = pdfConta === NOVA_CONTA ? contasComOMesmoFinal(pdfNovaNome, accounts) : []
+                const pronto = !!pdfConta && (pdfConta !== NOVA_CONTA || (!!pdfNovaNome.trim() && (!iguaisPdf.length || pdfOutraConta)))
                 return (
                   <div style={{ margin:'6px 0 4px 12px', padding:'10px 12px', border:'1.5px solid #c8d4ec', borderRadius:9, background:'#fff' }}>
                     <div style={{ fontSize:12, fontWeight:700, color:'#0f2340', marginBottom:6 }}>Em qual conta entram as transações deste extrato?</div>
                     <div style={{ display:'flex', gap:8, flexWrap:'wrap', marginBottom:8 }}>
-                      <select value={pdfConta} onChange={e => setPdfConta(e.target.value)} style={sel}>
+                      <select value={pdfConta} onChange={e => { setPdfConta(e.target.value); setPdfOutraConta(false) }} style={sel}>
                         <option value="">— escolher a conta —</option>
                         {accounts.map(a => <option key={a.id} value={a.id}>{ehCartao(a.type) ? '💳' : '🏦'} {a.name}</option>)}
                         <option value={NOVA_CONTA}>➕ Conta nova…</option>
                       </select>
                       {pdfConta === NOVA_CONTA && (<>
-                        <input value={pdfNovaNome} onChange={e => setPdfNovaNome(e.target.value)} placeholder="Nome da conta (ex.: Discover ...2493)"
+                        <input value={pdfNovaNome} onChange={e => { setPdfNovaNome(e.target.value); setPdfOutraConta(false) }} placeholder="Nome da conta (ex.: Discover ...2493)"
                           style={{ flex:'1 1 200px', padding:'8px 11px', border:'1.5px solid #e2e8f4', borderRadius:8, fontSize:13, outline:'none' }} />
                         <select value={pdfNovaTipo} onChange={e => setPdfNovaTipo(e.target.value)} style={sel}>
                           <option value="checking">Conta corrente</option>
@@ -1530,6 +1616,12 @@ export default function BookkeepingTab({ clientId }: Props) {
                         </select>
                       </>)}
                     </div>
+                    {pdfSugerida && pdfConta === pdfSugerida.id && (
+                      <p style={{ fontSize:12, color:'#2D3278', margin:'0 0 8px' }}>
+                        🔎 Escolhida pelo final <b>{pdfSugerida.final}</b> no nome do arquivo — confira antes de importar.
+                      </p>
+                    )}
+                    {iguaisPdf.length > 0 && avisoDoMesmoFinal(pdfNovaNome, iguaisPdf, id => { setPdfConta(id); setPdfOutraConta(false) }, pdfOutraConta, setPdfOutraConta)}
                     <div style={{ display:'flex', gap:8, alignItems:'center', flexWrap:'wrap', fontSize:12, color:'#4a5a70', marginBottom:8 }}>
                       Período (opcional): de <input type="date" value={pdfDe} onChange={e => setPdfDe(e.target.value)} style={sel} />
                       até <input type="date" value={pdfAte} onChange={e => setPdfAte(e.target.value)} style={sel} />
@@ -1576,7 +1668,16 @@ export default function BookkeepingTab({ clientId }: Props) {
       )}
 
       {/* Contas bancárias (estilo QuickBooks) */}
-      {accounts.length > 0 && (
+      {accounts.length > 0 && (<>
+        {gruposDobrados.length > 0 && (
+          <div style={{ marginBottom:12, padding:'10px 14px', borderRadius:10, background:'#fff7e6', border:'1px solid #f0d9a8', fontSize:12.5, color:'#6a4a00', lineHeight:1.55 }}>
+            ⚠️ <b>Contas com o mesmo final</b> — quase sempre é a mesma conta cadastrada duas vezes, e o Balanço soma as duas.
+            Junte a que veio de extrato na que vem do banco: ✏️ Editar conta → &quot;Ou juntar com outra conta&quot; (no sentido errado, o sistema recusa e diz o certo).
+            {gruposDobrados.map(g => (
+              <div key={g.final} style={{ marginTop:4 }}>Final <b>{g.final}</b>: {g.contas.map(c => c.name).join(' · ')}</div>
+            ))}
+          </div>
+        )}
         <div style={{ display:'flex', gap:12, marginBottom:14, flexWrap:'wrap' }}>
           <div onClick={() => setAccountFilter('all')}
             style={{ cursor:'pointer', background: accountFilter==='all' ? '#2D3278' : '#fff', color: accountFilter==='all' ? '#fff' : '#0f2340',
@@ -1605,7 +1706,7 @@ export default function BookkeepingTab({ clientId }: Props) {
             </div>
           ))}
         </div>
-      )}
+      </>)}
 
       </>)}
 
