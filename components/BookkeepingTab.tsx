@@ -15,6 +15,7 @@ import { avisoDaLista, type Grupo } from '@/lib/lista-de-lancamentos'
 import { mensagemDaSincronizacao } from '@/lib/plaid-paginacao'
 import { lerDaUrl, gravarNaUrl } from '@/lib/url-da-tela'
 import { ehCartao } from '@/lib/tipo-de-conta'
+import { avisoAntesDeJuntar } from '@/lib/juntar-contas'
 
 // As abas do livro. A aba vai para a URL (`vista`): é por ela que o Voltar de
 // um relatório devolve à aba Relatórios em vez da inicial (lib/url-da-tela.ts).
@@ -508,9 +509,12 @@ export default function BookkeepingTab({ clientId }: Props) {
     setEaErr('')
     if (eaReason.trim().length < 5) { setEaErr('Descreva o motivo (mínimo 5 caracteres).'); return }
     if (!eaPass) { setEaErr('Confirme com a sua senha.'); return }
+    // Juntar é a mesma função do banco que a rota chama: o texto daqui é o de
+    // lib/juntar-contas.ts, o mesmo do aviso embaixo da escolha do destino.
+    const destinoDaJuncao = accounts.find(a => a.id === eaMoveTo)?.name || 'a outra conta'
     if (eaMoveTo && !confirm(
-      `Mover TODOS os lançamentos de "${editAcc.name}" para outra conta?\n\n`
-      + `Isso muda onde ${editAcc.forReview + editAcc.inRegister} lançamento(s) estão registrados.`)) return
+      `Juntar "${editAcc.name}" em "${destinoDaJuncao}"?\n\n`
+      + avisoAntesDeJuntar(editAcc.name, destinoDaJuncao, editAcc.forReview + editAcc.inRegister))) return
 
     setEaBusy(true)
     let r: any
@@ -1156,10 +1160,16 @@ export default function BookkeepingTab({ clientId }: Props) {
   // importadas precisa poder escolher o ano dos extratos que enviou)
   // Os anos que EXISTEM no banco (anosDoBanco): vindos da lista carregada, o
   // ano que ficava todo depois do corte não aparecia para ser escolhido.
+  // E o ano ESCOLHIDO, sempre: a tela abre no ano corrente, e cliente sem
+  // lançamento nele não tinha esse ano na lista — o navegador mostrava a
+  // primeira opção, "Todos os anos", enquanto a tela filtrava pelo ano
+  // corrente. Lista vazia com o seletor dizendo o contrário (todo janeiro,
+  // para quase todo cliente).
   const years = (Array.from(new Set([
     ...anosDoBanco,
     ...txs.map(t => t.fiscal_year),
     ...statements.map(st => st.tax_year),
+    ...(year === 'all' ? [] : [year]),
   ].filter(Boolean).map(Number))) as number[]).sort((a, b) => b - a)
   const money = (n: number) => `${n < 0 ? '−' : ''}$${Math.abs(n).toFixed(2)}`
 
@@ -1930,7 +1940,7 @@ export default function BookkeepingTab({ clientId }: Props) {
 
             <div style={{ borderTop:'1px solid #eef1f6', paddingTop:12, marginBottom:12 }}>
               <label style={{ display:'block', fontSize:11, fontWeight:800, color:'#6a7a9a', marginBottom:3 }}>
-                Ou mover todos os lançamentos para outra conta
+                Ou juntar com outra conta (a mesma conta cadastrada duas vezes)
               </label>
               <select value={eaMoveTo} onChange={e => setEaMoveTo(e.target.value)} style={{ ...sel, width:'100%' }}>
                 <option value="">— não mover —</option>
@@ -1939,8 +1949,8 @@ export default function BookkeepingTab({ clientId }: Props) {
               </select>
               {eaMoveTo && (
                 <p style={{ fontSize:12, color:'#b02020', margin:'6px 0 0', fontWeight:700, lineHeight:1.45 }}>
-                  ⚠️ {editAcc.forReview + editAcc.inRegister} lançamento(s) sairão de "{editAcc.name}".
-                  Nome e tipo não são alterados nesta operação.
+                  ⚠️ {avisoAntesDeJuntar(editAcc.name, accounts.find(a => a.id === eaMoveTo)?.name || 'a outra conta',
+                    editAcc.forReview + editAcc.inRegister)}
                 </p>
               )}
             </div>
@@ -1964,7 +1974,7 @@ export default function BookkeepingTab({ clientId }: Props) {
             <div style={{ display:'flex', gap:8, justifyContent:'flex-end' }}>
               <button onClick={() => setEditAcc(null)} style={btn('#6a7a9a')}>Cancelar</button>
               <button onClick={salvarConta} disabled={eaBusy} style={btn(eaMoveTo ? '#b02020' : '#1a6b4a', eaBusy)}>
-                {eaBusy ? 'Salvando…' : eaMoveTo ? 'Mover lançamentos' : 'Salvar alterações'}
+                {eaBusy ? 'Salvando…' : eaMoveTo ? 'Juntar e desativar esta' : 'Salvar alterações'}
               </button>
             </div>
           </div>

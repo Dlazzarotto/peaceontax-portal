@@ -3313,6 +3313,66 @@ titulo('FATURA DE CARTAO IMPORTADA: O SINAL DO LIVRO, DECIDIDO EM CODIGO')
     'a rota recusaria sem conta, ou a previa mostraria um sinal diferente do que entra')
 }
 
+titulo('JUNTAR CONTAS BANCARIAS: TUDO VAI JUNTO, A ORIGEM SAI DAS LISTAS')
+// "Mover todos os lancamentos para outra conta" trocava so a conta dos
+// lancamentos: a origem ficava ATIVA e com a conciliacao, que seguia dando a
+// ela o saldo do extrato no Balanco -- as duas "Bank of America 8301" da
+// Activation Church seguiram no demonstrativo depois de "migradas", com o
+// mesmo dinheiro somado no destino. E a trilha era gravada depois, com o erro
+// descartado.
+{
+  const semComent = t => t.split('\n').filter(l => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n')
+  const ler = a => existsSync(join(raiz, a)) ? semComent(readFileSync(join(raiz, a), 'utf8')) : ''
+  const lerSql = a => existsSync(join(raiz, a))
+    ? readFileSync(join(raiz, a), 'utf8').split('\n').filter(l => !/^\s*--/.test(l)).join('\n') : ''
+  const confere = (nome, cond, porque) => cond ? ok(nome) : falta(nome, porque)
+  const rota = ler('app/api/bookkeeping/accounts/route.ts'), tela = ler('components/BookkeepingTab.tsx')
+  const fn = lerSql('sql/juntar-contas-funcao-v1.sql'), trilha = lerSql('sql/juntar-contas-v1.sql')
+  const ordem = ler('scripts/ordem-das-migracoes.mjs')
+  if ([rota, tela, fn, trilha, ordem].some(x => !x)) {
+    falta('Ancoras da juncao de contas', 'arquivo inexistente -- ancora perdida e FALHA')
+  } else {
+    confere('A rota junta pela funcao do banco, sem trocar account_id ela mesma',
+      /db\.rpc\('juntar_contas_bancarias'/.test(rota) && !/from\('bank_transactions'\)[\s\S]{0,120}?\.update\(/.test(rota),
+      'trocar so a conta dos lancamentos deixa a origem ativa e com a conciliacao')
+    confere('A funcao leva as conciliacoes junto com os lancamentos',
+      /update bank_reconciliations set account_id = p_destino[^;]*where account_id = p_origem/.test(fn)
+      && /update bank_transactions set account_id = p_destino[^;]*where account_id = p_origem/.test(fn),
+      'a conciliacao que fica na origem vira o saldo dela no Balanco -- o mesmo dinheiro conta duas vezes')
+    confere('A funcao desativa a origem, sem apagar',
+      /update bank_accounts set active = false where id = p_origem/.test(fn) && !/delete from bank_accounts/i.test(fn),
+      'a conta vazia seguiria nas listas e no seletor da importacao')
+    confere('A trilha da juncao entra na mesma transacao',
+      /insert into bank_account_audit[\s\S]{0,400}?'transactions_moved'/.test(fn),
+      'juntar sem rastro (principio 2)')
+    confere('A origem que recebe do Plaid e recusada',
+      /if v_saldo_em is not null and exists \([\s\S]{0,300}?plaid_items[\s\S]{0,200}?'disconnected'[\s\S]{0,400}?'origem_no_plaid'/.test(fn),
+      'a sincronizacao acha a conta pelo NOME e a encheria de novo')
+    confere('As duas contas sao travadas na ordem do id',
+      /perform 1 from bank_accounts where id in \(p_origem, p_destino\) order by id for update/.test(fn),
+      'duas juncoes cruzadas ao mesmo tempo se travariam')
+    confere('A funcao e fechada para o navegador',
+      /revoke all on function public\.juntar_contas_bancarias\([^)]*\) from public, anon, authenticated/.test(fn),
+      'qualquer um com a anon key juntaria contas')
+    confere('A funcao nao atribui variavel por consulta (o pacote do SQL Editor junta tabela e funcao)',
+      !/\bselect\b[^;]*\binto\b/is.test(fn),
+      'o detector de RLS do SQL Editor le a variavel como tabela criada e reescreve o script')
+    confere('A trilha da edicao vem ANTES e o erro dela e conferido',
+      !/\.then\(\(\) => null, \(\) => null\)/.test(rota)
+      && /const errTrilha = await registrar\('account_edited'[\s\S]{0,400}?if \(errTrilha\)[\s\S]{0,600}?from\('bank_accounts'\)\s*\.update\(upd\)/.test(rota),
+      'edicao de conta sem rastro garantido (principio 2)')
+    confere('A tela avisa, antes de juntar, que a origem sai das listas e leva as conciliacoes',
+      (tela.match(/avisoAntesDeJuntar\(editAcc\.name/g) || []).length === 2,
+      'quem junta nao saberia que a conta sai das listas -- o aviso e a confirmacao usam o texto do modulo')
+    confere('O seletor de ano do Banking sempre tem o ano escolhido',
+      /const years = \(Array\.from\(new Set\(\[[\s\S]{0,300}?\.\.\.\(year === 'all' \? \[\] : \[year\]\)/.test(tela),
+      'sem lancamento no ano corrente, o seletor mostrava "Todos os anos" com a tela filtrando o ano corrente')
+    confere('A funcao roda depois da trilha (ordem declarada)',
+      /'sql\/juntar-contas-funcao-v1\.sql':\s*\['sql\/juntar-contas-v1\.sql'\]/.test(ordem),
+      "na ordem alfabetica a funcao ('f') rodaria antes da trilha ('v')")
+  }
+}
+
 titulo('DUPLICACOES A DECIDIR (nao sao erros, sao escolhas)')
 // Resolvidas: Plans x recurring_plans (sql/contrato-unico-v1.sql), Quotes x
 // estimates (orcamentos no Financeiro), staff_roles x team_members

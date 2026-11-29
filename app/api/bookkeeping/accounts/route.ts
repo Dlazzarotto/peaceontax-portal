@@ -1,23 +1,43 @@
 // PATCH /api/bookkeeping/accounts
 //
-// Altera uma conta bancária do cliente (nome, tipo) ou move os lançamentos
-// dela para outra conta.
+// Altera uma conta bancária do cliente (nome, tipo) ou JUNTA a conta em outra
+// do mesmo cliente (moveToAccountId).
 //
 // Exige, cumulativamente:
 //   1. usuário da equipe com nível owner ou manager (staff_roles)
 //   2. senha do próprio usuário, conferida no servidor
 //   3. motivo com pelo menos 5 caracteres
-// Tudo fica registrado em bank_account_audit.
+// Tudo fica registrado em bank_account_audit — e a trilha vem ANTES: na edição,
+// gravada e conferida antes de editar; na junção, na mesma transação.
+//
+// Juntar é UMA função do banco (juntar_contas_bancarias, em
+// sql/juntar-contas-funcao-v1.sql): lançamentos E conciliações vão para o
+// destino, a origem é desativada e a trilha é gravada — tudo ou nada. O
+// "mover" antigo trocava só a conta dos lançamentos: a origem ficava ativa e
+// com a conciliação, que seguia dando a ela o saldo do extrato no Balanço, com
+// o mesmo dinheiro já somado no destino. O texto é de lib/juntar-contas.ts.
 
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@supabase/supabase-js'
 import { getAuth, canAccessClient, serviceDb } from '@/lib/api-auth'
 import { getStaffLevel } from '@/lib/staff-perms'
+import { mensagemDaJuncao, recusaDaJuncao, MIGRACOES_DA_JUNCAO, type ResultadoDaJuncao } from '@/lib/juntar-contas'
 
 export const dynamic = 'force-dynamic'
 export const maxDuration = 120
 
 const TIPOS = ['checking', 'savings', 'credit_card']
+
+/** O erro da CHAMADA à função (não a recusa dela): função ausente, trava do livro, o resto. */
+function erroDaJuncao(error: any): NextResponse {
+  const m = String(error?.message || '')
+  if (m.includes('juntar_contas_bancarias') && /does not exist|not find|schema cache/i.test(m)) {
+    return NextResponse.json({
+      error: `Juntar contas precisa das migrações ${MIGRACOES_DA_JUNCAO}. Rode no SQL Editor (ou pelo workflow Migrações do banco) e tente de novo. Nada foi alterado.`,
+    }, { status: 409 })
+  }
+  return NextResponse.json({ error: `Nada foi alterado (a junção é tudo ou nada): ${m}` }, { status: 500 })
+}
 
 export async function PATCH(req: NextRequest) {
   const auth = await getAuth()
@@ -77,49 +97,40 @@ export async function PATCH(req: NextRequest) {
     return NextResponse.json({ error: 'Sem acesso a este cliente' }, { status: 403 })
   }
 
-  const antes = { name: conta.name, type: conta.type }
-  const registrar = async (acao: string, novo: unknown, extra?: unknown) => {
-    await db.from('bank_account_audit').insert({
+  // ── Juntar com outra conta ──
+  // Uma função do banco, tudo ou nada: lançamentos e conciliações vão, a
+  // origem é desativada, a trilha entra na mesma transação. A recusa (Plaid,
+  // conciliação na mesma data, destino inativo…) volta como dado, não erro.
+  if (moveToAccountId) {
+    const { data, error } = await db.rpc('juntar_contas_bancarias', {
+      p_origem: accountId, p_destino: moveToAccountId, p_ator: auth.userId,
+      p_nivel: nivel, p_motivo: String(reason).trim(),
+    })
+    if (error) return erroDaJuncao(error)
+    const r = (data || {}) as ResultadoDaJuncao
+    if (!r.ok) return NextResponse.json({ error: recusaDaJuncao(r) }, { status: 409 })
+    return NextResponse.json({
+      ok: true, movidos: r.lancamentos ?? 0, conciliacoes: r.conciliacoes ?? 0,
+      possiveisDuplicatas: r.possiveis_duplicatas ?? 0, destino: r.destino,
+      message: mensagemDaJuncao(r),
+    })
+  }
+
+  // A trilha da edição vem ANTES e o erro dela é conferido (princípio 2): a
+  // versão antiga gravava depois e descartava a recusa — nenhuma edição de
+  // conta tinha rastro garantido.
+  const registrar = async (acao: string, novo: unknown) => {
+    const { error } = await db.from('bank_account_audit').insert({
       account_id: conta.id,
       client_id: conta.client_id,
       action: acao,
       performed_by: auth.userId,
       staff_level: nivel,
       reason: String(reason).trim(),
-      previous_state: antes,
+      previous_state: { name: conta.name, type: conta.type },
       new_state: novo,
-      details: extra ?? null,
-    }).then(() => null, () => null)
-  }
-
-  // ── Mover lançamentos para outra conta ──
-  if (moveToAccountId) {
-    if (moveToAccountId === accountId) {
-      return NextResponse.json({ error: 'A conta de destino é a mesma de origem.' }, { status: 400 })
-    }
-    const { data: destino } = await db.from('bank_accounts')
-      .select('id, client_id, name').eq('id', moveToAccountId).single()
-    if (!destino) return NextResponse.json({ error: 'Conta de destino não encontrada' }, { status: 404 })
-    if (destino.client_id !== conta.client_id) {
-      return NextResponse.json({ error: 'As duas contas precisam ser do mesmo cliente.' }, { status: 400 })
-    }
-
-    const { count } = await db.from('bank_transactions')
-      .select('id', { count: 'exact', head: true }).eq('account_id', accountId)
-
-    const { error: movErr } = await db.from('bank_transactions')
-      .update({ account_id: moveToAccountId, updated_at: new Date().toISOString() })
-      .eq('account_id', accountId)
-    if (movErr) return NextResponse.json({ error: movErr.message }, { status: 500 })
-
-    await registrar('transactions_moved',
-      { moved_to: destino.name },
-      { account_id_destino: moveToAccountId, lancamentos: count ?? 0 })
-
-    return NextResponse.json({
-      ok: true, movidos: count ?? 0, destino: destino.name,
-      message: `${count ?? 0} lançamento(s) movidos para "${destino.name}".`,
     })
+    return error
   }
 
   // ── Alterar nome/tipo ──
@@ -138,12 +149,32 @@ export async function PATCH(req: NextRequest) {
     return NextResponse.json({ error: 'Nada para alterar.' }, { status: 400 })
   }
 
+  // Nome de OUTRA conta do mesmo cliente: o banco recusaria a edição (um nome
+  // por cliente — é a chave com que a sincronização do Plaid acha a conta), e
+  // a trilha, que vem antes, diria que mudou. Se é a mesma conta cadastrada
+  // duas vezes, o caminho é juntar.
+  if (typeof upd.name === 'string' && upd.name !== conta.name) {
+    const { data: outra, error: errNome } = await db.from('bank_accounts').select('id')
+      .eq('client_id', conta.client_id).eq('name', upd.name).neq('id', accountId).limit(1)
+    if (errNome) return NextResponse.json({ error: `Nada foi alterado: não deu para conferir o nome (${errNome.message}).` }, { status: 500 })
+    if (outra?.length) {
+      return NextResponse.json({
+        error: `Já existe a conta "${upd.name}" neste cliente. Se é a mesma conta cadastrada duas vezes, junte as duas (Ou juntar com outra conta). Nada foi alterado.`,
+      }, { status: 409 })
+    }
+  }
+
+  const errTrilha = await registrar('account_edited', { name: upd.name ?? conta.name, type: upd.type ?? conta.type })
+  if (errTrilha) {
+    return NextResponse.json({
+      error: `Nada foi alterado: a trilha da conta não gravou (${errTrilha.message}). A migração sql/juntar-contas-v1.sql acerta a tabela da trilha.`,
+    }, { status: 500 })
+  }
+
   const { data: nova, error } = await db.from('bank_accounts')
     .update(upd).eq('id', accountId)
     .select('id, name, type').single()
   if (error) return NextResponse.json({ error: error.message }, { status: 500 })
-
-  await registrar('account_edited', { name: nova.name, type: nova.type })
 
   return NextResponse.json({
     ok: true, account: nova,
