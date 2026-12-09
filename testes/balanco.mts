@@ -17,6 +17,9 @@ import {
 import { somarPorConta, secoesDoResultado, totaisDoResultado } from '../lib/grupo-do-resultado.ts'
 
 let passou = 0, falhou = 0
+// As linhas de banco e cartão levam o id da conta (é por ele que a linha abre
+// o detalhe — lib/balanco-detalhe.ts); aqui se comparam os valores.
+const semId = (ls: readonly { conta: string; valor: number }[]) => ls.map(({ conta, valor }) => ({ conta, valor }))
 const eq = (n: string, a: any, b: any) => {
   JSON.stringify(a) === JSON.stringify(b) ? passou++
     : (falhou++, console.log('FALHOU:', n, '\n  obtido:', JSON.stringify(a), '\n  esperado:', JSON.stringify(b)))
@@ -129,7 +132,7 @@ eq('conta fora do plano é resultado (despesa), como no P&L', ladoNoBalanco('Con
   // banco em 10/01/2025 = 5000; depois da data entrou +400 → em 31/12 = 4600
   // O banco só disse o saldo DEPOIS da data (10/01/2025): o Balanço de 31/12
   // não o usa — fica com os lançamentos do sistema até a data.
-  eq('c1: sem saldo até a data, o caixa é só a soma dos lançamentos', b.bancos, [{ conta: 'Checking 8301', valor: 63000 }])
+  eq('c1: sem saldo até a data, o caixa é só a soma dos lançamentos', semId(b.bancos), [{ conta: 'Checking 8301', valor: 63000 }])
   eq('c1: a referência posterior não é usada', b.contas[0].referencia, null)
   eq('c1: ela vira só estimativa (saldo do banco menos o que entrou depois)', b.contas[0].estimativa, { saldo: 460000, referencia: { data: '2025-01-10', saldo: 500000, fonte: 'banco' } })
   // abertura = 5000 − (1000 − 300 − 100 + 50 − 20 + 400) = 3970
@@ -142,7 +145,7 @@ eq('conta fora do plano é resultado (despesa), como no P&L', ladoNoBalanco('Con
   eq('c1: fecha', b.fecha, true)
   // Na data em que o banco informou o saldo, ele vale (no dia do escritório)
   const noDia = montarBalanco({ contas, lancamentos: lancs, plano, corte: '2025-01-10' })
-  eq('c1: na data do saldo do banco, o caixa é o do banco', noDia.bancos, [{ conta: 'Checking 8301', valor: 500000 }])
+  eq('c1: na data do saldo do banco, o caixa é o do banco', semId(noDia.bancos), [{ conta: 'Checking 8301', valor: 500000 }])
   eq('c1: e a abertura deduzida dele compõe o Retained Earnings', noDia.composicaoDosLucros.saldoDeAbertura, 397000)
   eq('c1: a referência é o banco, no dia do escritório', noDia.contas[0].referencia, { data: '2025-01-10', saldo: 500000, fonte: 'banco' })
   // O Balanço de uma data passada não muda quando o saldo de HOJE muda
@@ -165,8 +168,9 @@ eq('conta fora do plano é resultado (despesa), como no P&L', ladoNoBalanco('Con
     { account_id: 'cc', tx_date: '2024-03-02', amount: 600, category: 'Credit Card Payment', status: 'auto' },
   ]
   const b = montarBalanco({ contas, lancamentos: lancs, plano, corte: '2024-12-31' })
-  eq('c2: o cartão é passivo (dívida positiva)', b.cartoes, [{ conta: 'Visa 2493', valor: 10000 }])
-  eq('c2: a conta corrente depois de pagar o cartão', b.bancos, [{ conta: 'Checking', valor: 140000 }])
+  eq('c2: o cartão é passivo (dívida positiva)', semId(b.cartoes), [{ conta: 'Visa 2493', valor: 10000 }])
+  eq('c2: banco e cartão levam o id da conta (abre o detalhe)', [b.cartoes.map(x => x.id), b.bancos.map(x => x.id)], [['cc'], ['chk']])
+  eq('c2: a conta corrente depois de pagar o cartão', semId(b.bancos), [{ conta: 'Checking', valor: 140000 }])
   eq('c2: o pagamento com as duas pontas não deixa transferência sem par', b.composicaoDosLucros.transferenciasSemPar, 0)
   eq('c2: a ponta "auto" do pagamento conta (regra do motor), não fica na fila', b.aguardandoRevisao.quantidade, 0)
   eq('c2: Net Income', b.resultadoDoExercicio, 130000)
@@ -220,7 +224,7 @@ eq('conta fora do plano é resultado (despesa), como no P&L', ladoNoBalanco('Con
   ]
   const b = montarBalanco({ contas, lancamentos: lancs, plano, corte: '2024-12-31' })
   // banco em 31/12 = 1100 (o cheque ainda não passou); livro = 1100 − 400
-  eq('c5: o cheque não compensado sai do caixa do livro', b.bancos, [{ conta: 'Checking', valor: 70000 }])
+  eq('c5: o cheque não compensado sai do caixa do livro', semId(b.bancos), [{ conta: 'Checking', valor: 70000 }])
   eq('c5: a abertura não engole o lançamento manual', b.composicaoDosLucros.saldoDeAbertura, 100000)
   eq('c5: fecha', b.fecha, true)
 }
@@ -241,13 +245,13 @@ eq('conta fora do plano é resultado (despesa), como no P&L', ladoNoBalanco('Con
     { account_id: 'br', tx_date: '2025-03-10', amount: -8814.59, category: 'Utilities', status: 'approved', source: 'manual', reconciliation_id: 'r1225' },
   ]
   let b = montarBalanco({ contas, lancamentos: [...base, ...manuaisConciliados], plano, corte: '2025-12-31', conciliacoes: conc })
-  eq('c5b: manual conciliado em 12/31 — o caixa é o saldo conciliado, sem somar de novo', b.bancos, [{ conta: 'Braintree ...6580', valor: 3425162 }])
+  eq('c5b: manual conciliado em 12/31 — o caixa é o saldo conciliado, sem somar de novo', semId(b.bancos), [{ conta: 'Braintree ...6580', valor: 3425162 }])
   eq('c5b: fecha', b.fecha, true)
 
   // O mesmo manual SEM conciliação é cheque não compensado: fica por cima.
   const soltos = manuaisConciliados.map(l => ({ ...l, reconciliation_id: null }))
   b = montarBalanco({ contas, lancamentos: [...base, ...soltos], plano, corte: '2025-12-31', conciliacoes: conc })
-  eq('c5b: manual fora de conciliação segue por cima (não compensado)', b.bancos, [{ conta: 'Braintree ...6580', valor: 3425162 - 2881459 }])
+  eq('c5b: manual fora de conciliação segue por cima (não compensado)', semId(b.bancos), [{ conta: 'Braintree ...6580', valor: 3425162 - 2881459 }])
 
   // Conciliado DEPOIS da data do Balanço: naquela data ainda não tinha passado.
   const conc2 = [...conc, { id: 'r0126', account_id: 'br', statement_date: '2026-01-31', ending_balance: 1, status: 'completed' }]
@@ -255,24 +259,24 @@ eq('conta fora do plano é resultado (despesa), como no P&L', ladoNoBalanco('Con
     { account_id: 'br', tx_date: '2025-12-29', amount: -500, category: 'Rent', status: 'approved', source: 'manual', reconciliation_id: 'r0126' },
   ]
   b = montarBalanco({ contas, lancamentos: [...base, ...manuaisConciliados, ...chequeDeDezembro], plano, corte: '2025-12-31', conciliacoes: conc2 })
-  eq('c5b: cheque de 12/29 compensado só em janeiro segue por cima em 12/31', b.bancos, [{ conta: 'Braintree ...6580', valor: 3425162 - 50000 }])
+  eq('c5b: cheque de 12/29 compensado só em janeiro segue por cima em 12/31', semId(b.bancos), [{ conta: 'Braintree ...6580', valor: 3425162 - 50000 }])
   eq('c5b: e o Balanço fecha', b.fecha, true)
 
   // Marcado numa conciliação EM ANDAMENTO não é compensado ainda.
   const conc3 = [...conc, { id: 'rand', account_id: 'br', statement_date: '2025-12-31', ending_balance: 0, status: 'in_progress' }]
   const emAndamento = [{ ...chequeDeDezembro[0], reconciliation_id: 'rand' }]
   b = montarBalanco({ contas, lancamentos: [...base, ...manuaisConciliados, ...emAndamento], plano, corte: '2025-12-31', conciliacoes: conc3 })
-  eq('c5b: marcado em conciliação em andamento segue por cima', b.bancos, [{ conta: 'Braintree ...6580', valor: 3425162 - 50000 }])
+  eq('c5b: marcado em conciliação em andamento segue por cima', semId(b.bancos), [{ conta: 'Braintree ...6580', valor: 3425162 - 50000 }])
 
   // Conciliação sem id (a tabela antiga sem a coluna lida): o manual fica por cima, como antes.
   b = montarBalanco({ contas, lancamentos: [...base, ...manuaisConciliados], plano, corte: '2025-12-31',
     conciliacoes: [{ account_id: 'br', statement_date: '2025-12-31', ending_balance: 34251.62, status: 'completed' }] })
-  eq('c5b: sem o id da conciliação, nada muda em relação a antes', b.bancos, [{ conta: 'Braintree ...6580', valor: 3425162 - 2881459 }])
+  eq('c5b: sem o id da conciliação, nada muda em relação a antes', semId(b.bancos), [{ conta: 'Braintree ...6580', valor: 3425162 - 2881459 }])
 
   // Balanço de uma data ANTERIOR à conciliação: o manual de 01/02 ainda não tinha sido conciliado
   // (a referência de 12/31 é posterior; a conta fica só com os lançamentos até a data).
   b = montarBalanco({ contas, lancamentos: [...base, ...manuaisConciliados], plano, corte: '2025-06-30', conciliacoes: conc })
-  eq('c5b: antes da conciliação, a conta fica com os lançamentos (sem referência na data)', b.bancos, [{ conta: 'Braintree ...6580', valor: -2000000 - 881459 + 1000000 - 300000 }])
+  eq('c5b: antes da conciliação, a conta fica com os lançamentos (sem referência na data)', semId(b.bancos), [{ conta: 'Braintree ...6580', valor: -2000000 - 881459 + 1000000 - 300000 }])
   eq('c5b: e fecha', b.fecha, true)
 }
 
@@ -289,9 +293,9 @@ eq('conta fora do plano é resultado (despesa), como no P&L', ladoNoBalanco('Con
     { account_id: 'qb', tx_date: '2024-04-01', amount: -250, category: 'Utilities', status: 'approved' },
   ]
   const b = montarBalanco({ contas, lancamentos: lancs, plano, corte: '2024-12-31' })
-  eq('c6: a conta inativa com saldo na data aparece', b.bancos, [{ conta: 'Old Savings', valor: 80000 }])
+  eq('c6: a conta inativa com saldo na data aparece', semId(b.bancos), [{ conta: 'Old Savings', valor: 80000 }])
   eq('c6: o lançamento sem conta bancária não some', b.semConta, { quantidade: 1, valor: -6000 })
-  eq('c6: o cartão gravado como "credit" é passivo, não dinheiro', b.cartoes, [{ conta: 'Amex (3005)', valor: 25000 }])
+  eq('c6: o cartão gravado como "credit" é passivo, não dinheiro', semId(b.cartoes), [{ conta: 'Amex (3005)', valor: 25000 }])
   eq('c6: fecha', b.fecha, true)
 }
 
@@ -321,7 +325,7 @@ eq('conta fora do plano é resultado (despesa), como no P&L', ladoNoBalanco('Con
     contas, lancamentos: lancs, plano, corte: '2024-12-31',
     conciliacoes: [{ account_id: 'a', statement_date: '2024-12-31', ending_balance: 1500, status: 'completed' }],
   })
-  eq('c8: o saldo da conciliação concluída manda', b.bancos, [{ conta: 'Checking', valor: 150000 }])
+  eq('c8: o saldo da conciliação concluída manda', semId(b.bancos), [{ conta: 'Checking', valor: 150000 }])
   eq('c8: fonte conciliação', b.contas[0].referencia?.fonte, 'conciliacao')
 }
 
@@ -408,7 +412,7 @@ eq('conta fora do plano é resultado (despesa), como no P&L', ladoNoBalanco('Con
     conciliacoes: [{ account_id: 'a', statement_date: '2024-12-31', ending_balance: 9000, status: 'completed' }] })
   // conciliação em 31/12 = 9000; lançamentos do banco até lá = 4000−1500+700−300−2000 = 900 → abertura 8100; + 700 da conta OBE
   eq('quatro partes: com a conciliação de 31/12, a abertura deduzida entra', comConciliacao.composicaoDosLucros.saldoDeAbertura, 880000)
-  eq('quatro partes: e o caixa é o da conciliação', comConciliacao.bancos, [{ conta: 'Checking', valor: 900000 }])
+  eq('quatro partes: e o caixa é o da conciliação', semId(comConciliacao.bancos), [{ conta: 'Checking', valor: 900000 }])
   eq('quatro partes: fecha com a conciliação', comConciliacao.fecha, true)
   eq('o Retained Earnings é a soma das quatro', b.lucrosAcumulados, k.resultadoAnterior + k.contaDoPlano + k.saldoDeAbertura + k.transferenciasSemPar)
   eq('e o Balanço fecha', b.fecha, true)
@@ -434,13 +438,13 @@ eq('conta fora do plano é resultado (despesa), como no P&L', ladoNoBalanco('Con
   eq('o cartão sem nada em 2025 fica fora do demonstrativo — e é apontado', sem.foraDoBalanco.map(c => c.nome), ['Capital One Discover it ...2493'])
   eq('a conta com lançamentos e sem saldo aparece só com eles — e é apontada', sem.soLancamentos.map(c => c.nome), ['Peabody ...8301'])
   eq('a conciliada e a que não tem nada não entram em nenhum grupo', b.contas.filter(c => !sem.foraDoBalanco.includes(c) && !sem.soLancamentos.includes(c)).map(c => c.nome), ['Conciliada', 'Sem nada'])
-  eq('o cartão não está nas linhas do demonstrativo', b.cartoes, [])
+  eq('o cartão não está nas linhas do demonstrativo', semId(b.cartoes), [])
   // A tela de conciliação grava o saldo da fatura (positivo) no sinal do livro (negativo)
   const comFatura = montarBalanco({
     contas, lancamentos: lancs, plano, corte: '2025-12-31',
     conciliacoes: [...conc, { account_id: 'cap', statement_date: '2025-12-31', ending_balance: -7547.01, status: 'completed' }],
   })
-  eq('conciliado com o saldo da fatura, o cartão volta como dívida positiva', comFatura.cartoes, [{ conta: 'Capital One Discover it ...2493', valor: 754701 }])
+  eq('conciliado com o saldo da fatura, o cartão volta como dívida positiva', semId(comFatura.cartoes), [{ conta: 'Capital One Discover it ...2493', valor: 754701 }])
   eq('e sai da lista dos sem saldo', contasSemSaldoNaData(comFatura).foraDoBalanco, [])
   eq('fecha', comFatura.fecha, true)
 }

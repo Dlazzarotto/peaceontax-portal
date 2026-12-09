@@ -19,8 +19,10 @@ import { getUser } from '@/lib/supabase-server'
 import { barraDoRelatorio, META_RELATORIO, voltarDosRelatoriosContabeis } from '@/lib/relatorio-barra'
 import { idDaFirma } from '@/lib/caixa-firma'
 import { dataDeCorteDosParametros, dataPorExtensoEN } from '@/lib/periodo-relatorio'
-import { todasAsLinhas } from '@/lib/paginar'
-import { montarBalanco, contasSemSaldoNaData, type LinhaDeValor, type Referencia } from '@/lib/balanco'
+import { lerLivroDoBalanco } from '@/lib/balanco-servidor'
+import { getStaffLevel } from '@/lib/staff-perms'
+import { podeDetalharBalanco, hrefDoDetalhe, hrefDoResultado } from '@/lib/balanco-detalhe'
+import { montarBalanco, contasSemSaldoNaData, type LinhaDeValor, type LinhaDoBalanco, type Referencia } from '@/lib/balanco'
 import { htmlDoDemonstrativo, linhasDasContas, valorDoTotal, type LinhaDoDemonstrativo } from '@/lib/demonstrativo'
 
 export const dynamic = 'force-dynamic'
@@ -60,41 +62,13 @@ export async function GET(req: NextRequest) {
   }
 
   const db = serviceDb()
-  // Balanço com lançamento faltando é demonstrativo ERRADO, não incompleto:
-  // qualquer leitura que falhe recusa o relatório.
-  const [
-    { data: client, error: errCliente },
-    { data: contas, error: errContas },
-    { data: txs, error: errTxs },
-    { data: cats, error: errCats },
-  ] = await Promise.all([
-    db.from('clients').select('name, business_name').eq('id', clientId).single(),
-    // Todas, ativas ou não: a conta encerrada depois da data tinha saldo nela.
-    // `*` porque current_balance e balance_as_of só existem depois de
-    // sql/caixa-saldo-da-conta-v1.sql — sem elas, a referência do banco falta.
-    db.from('bank_accounts').select('*').eq('client_id', clientId),
-    // TODOS os lançamentos, de qualquer data: a referência de saldo pode ser
-    // posterior à data do Balanço. Em páginas (o PostgREST para em mil).
-    todasAsLinhas<any>(() => db.from('bank_transactions')
-      // reconciliation_id: o manual conciliado estava no extrato (lib/balanco.ts).
-      .select('account_id, tx_date, amount, balance, category, status, source, reconciliation_id')
-      .eq('client_id', clientId)),
-    // O plano INTEIRO, ativo ou não, como o P&L lê: com planos diferentes o
-    // Net Income do Balanço não bateria com o do P&L do mesmo ano.
-    todasAsLinhas<{ name: string; kind: string }>(() => db.from('bookkeeping_categories').select('name, kind')),
-  ])
-  for (const [oque, err] of [['o cliente', errCliente], ['as contas bancárias', errContas], ['os lançamentos', errTxs],
-                             ['o plano de contas', errCats]] as const) {
-    if (err) return NextResponse.json({ error: `Balanço não gerado — falhou ao ler ${oque}: ${err.message}` }, { status: 500 })
-  }
-  // Conciliações: a tabela nasceu no painel e se lê só com `*`. Se a leitura
-  // falhar, o Balanço sai com a referência do extrato ou do banco, e a nota
-  // da equipe diz que a da conciliação ficou de fora — não é lista vazia calada.
-  const { data: concs, error: errConcs } = await db.from('bank_reconciliations').select('*').eq('client_id', clientId)
-
-  const plano: Record<string, string> = {}
-  for (const c of cats) plano[c.name] = c.kind
-  const b = montarBalanco({ contas: contas || [], lancamentos: txs, conciliacoes: errConcs ? [] : (concs || []), plano, corte: cutoff })
+  // A leitura é a mesma do detalhe de cada linha (lib/balanco-servidor.ts):
+  // lida de outro jeito, o detalhe somaria outro número. Qualquer leitura que
+  // falhe recusa o relatório; a das conciliações vira nota da equipe.
+  const livro = await lerLivroDoBalanco(db, clientId)
+  if ('erro' in livro) return NextResponse.json({ error: livro.erro }, { status: 500 })
+  const { cliente: client, errConcs } = livro
+  const b = montarBalanco({ contas: livro.contas, lancamentos: livro.lancamentos, conciliacoes: livro.conciliacoes, plano: livro.plano, corte: cutoff })
   // Por construção fecha sempre. Se não fechar, é defeito do cálculo — e um
   // Balanço que não fecha não sai.
   if (!b.fecha) {
@@ -103,10 +77,21 @@ export async function GET(req: NextRequest) {
     }, { status: 500 })
   }
 
+  // ── O Balanço clicável ─────────────────────────────────────────────────
+  // Decisão do sócio (11/2026): cada linha abre os lançamentos que a compõem,
+  // e só para o sócio e o gerente. A tela não decide: o link só nasce aqui,
+  // para quem `podeDetalharBalanco` aprova, e a rota do detalhe pergunta de
+  // novo. O cliente (portal) e o assistente veem o Balanço sem link.
+  const podeDetalhar = !isClient && !!auth && auth.isStaff && podeDetalharBalanco(await getStaffLevel(auth.userId))
+  const base = { clientId, asOf: cutoff, from: sp.get('from') }
+  const abre = (linha: LinhaDoBalanco) => (podeDetalhar ? hrefDoDetalhe(base, linha) : undefined)
+  const abreConta = (tipo: 'ativo' | 'passivo' | 'patrimonio') =>
+    (podeDetalhar ? (c: string) => hrefDoDetalhe(base, { tipo, conta: c }) : undefined)
+
   // ── As linhas, na ordem do QuickBooks ──────────────────────────────────
   const L: LinhaDoDemonstrativo[] = []
   const titulo = (rotulo: string, nivel: number) => L.push({ tipo: 'titulo', rotulo, nivel })
-  const conta = (rotulo: string, nivel: number, valor: number) => L.push({ tipo: 'conta', rotulo, nivel, valor })
+  const conta = (rotulo: string, nivel: number, valor: number, href?: string) => L.push({ tipo: 'conta', rotulo, nivel, valor, href })
   const total = (rotulo: string, nivel: number, valor: number, geral = false) => L.push({ tipo: geral ? 'totalGeral' : 'total', rotulo, nivel, valor })
 
   const totalBancos = soma(b.bancos) + b.semConta.valor
@@ -114,14 +99,14 @@ export async function GET(req: NextRequest) {
   if (b.bancos.length || b.semConta.valor) {
     titulo('Current Assets', 1)
     titulo('Bank Accounts', 2)
-    for (const x of b.bancos) conta(x.conta, 3, x.valor)
-    if (b.semConta.valor) conta('Transactions Without a Bank Account', 3, b.semConta.valor)
+    for (const x of b.bancos) conta(x.conta, 3, x.valor, x.id ? abre({ tipo: 'banco', id: x.id }) : undefined)
+    if (b.semConta.valor) conta('Transactions Without a Bank Account', 3, b.semConta.valor, abre({ tipo: 'sem-conta' }))
     total('Total Bank Accounts', 2, totalBancos)
     total('Total Current Assets', 1, totalBancos)
   }
   if (b.outrosAtivos.length) {
     titulo('Other Assets', 1)
-    L.push(...linhasDasContas(b.outrosAtivos, 2))
+    L.push(...linhasDasContas(b.outrosAtivos, 2, abreConta('ativo')))
     total('Total Other Assets', 1, soma(b.outrosAtivos))
   }
   total('TOTAL ASSETS', 0, b.totais.ativo, true)
@@ -132,22 +117,23 @@ export async function GET(req: NextRequest) {
     titulo('Current Liabilities', 2)
     if (b.cartoes.length) {
       titulo('Credit Cards', 3)
-      for (const x of b.cartoes) conta(x.conta, 4, x.valor)
+      for (const x of b.cartoes) conta(x.conta, 4, x.valor, x.id ? abre({ tipo: 'banco', id: x.id }) : undefined)
       total('Total Credit Cards', 3, soma(b.cartoes))
     }
     if (b.outrosPassivos.length) {
       titulo('Other Current Liabilities', 3)
-      L.push(...linhasDasContas(b.outrosPassivos, 4))
+      L.push(...linhasDasContas(b.outrosPassivos, 4, abreConta('passivo')))
       total('Total Other Current Liabilities', 3, soma(b.outrosPassivos))
     }
     total('Total Current Liabilities', 2, b.totais.passivo)
     total('Total Liabilities', 1, b.totais.passivo)
   }
   titulo('Equity', 1)
-  L.push(...linhasDasContas(b.patrimonio, 2))
-  conta('Retained Earnings', 2, b.lucrosAcumulados)
-  if (b.aguardandoRevisao.valor) conta('Transactions Awaiting Review', 2, b.aguardandoRevisao.valor)
-  conta('Net Income', 2, b.resultadoDoExercicio)
+  L.push(...linhasDasContas(b.patrimonio, 2, abreConta('patrimonio')))
+  conta('Retained Earnings', 2, b.lucrosAcumulados, abre({ tipo: 'lucros' }))
+  if (b.aguardandoRevisao.valor) conta('Transactions Awaiting Review', 2, b.aguardandoRevisao.valor, abre({ tipo: 'aguardando' }))
+  // O Net Income é a conta do P&L do ano até a data: abre nele, que já abre cada conta.
+  conta('Net Income', 2, b.resultadoDoExercicio, podeDetalhar ? hrefDoResultado(clientId, b.inicioDoExercicio, cutoff) : undefined)
   total('Total Equity', 1, b.totais.patrimonio)
   total('TOTAL LIABILITIES AND EQUITY', 0, b.totais.passivoEPatrimonio, true)
 
@@ -176,6 +162,10 @@ export async function GET(req: NextRequest) {
     avisos.push(`${b.aguardandoRevisao.quantidade} transaction(s) up to ${dataPorExtensoEN(cutoff)} are still awaiting review — this balance sheet is preliminary.`)
   }
   const frases: string[] = []
+  if (podeDetalhar) {
+    frases.push('Clique numa linha do Balanço para ver os lançamentos que a compõem (só para o sócio e o gerente).'
+      + (b.aguardandoRevisao.valor ? ' Em "Transactions Awaiting Review", o detalhe diz onde cada lançamento aparece no Banking.' : ''))
+  }
   if (b.aguardandoRevisao.quantidade > 0) {
     frases.push(`${b.aguardandoRevisao.quantidade} lançamento(s) até ${mmddyyyy(cutoff)} ainda estão na fila (pendentes ou reconhecidos, sem aprovação), líquido de ${valorDoTotal(b.aguardandoRevisao.valor)}. O caixa já os inclui, porque o dinheiro passou pelo banco; o resultado ainda não — por isso a linha "Transactions Awaiting Review". Aprovados, eles vão para o Net Income (ou para a conta de balanço deles) e a linha some.`)
   }
