@@ -156,3 +156,24 @@ export function janelaViva(expiraEm: unknown, agora: Date = new Date()): boolean
   const t = new Date(String(expiraEm)).getTime()
   return Number.isFinite(t) && t > agora.getTime()
 }
+
+/**
+ * Abrir UMA fatura pelo id — editar, imprimir, abrir pela aba Parcelamentos —
+ * tem o MESMO alcance da lista: o sócio sempre; os outros, a fatura que eles
+ * emitiram, a concessão `verTodasFaturas` ou a janela de consulta viva.
+ *
+ * Era um `if` solto na rota de faturas, e a impressão (`/api/billing/print`)
+ * não tinha nenhum: bastava o id para imprimir qualquer fatura da carteira,
+ * com os pagamentos do cliente. Fechar a lista e deixar a impressão aberta é
+ * fechar a porta e esquecer a janela. A aba Parcelamentos recebe a resposta
+ * pronta do servidor, pela mesma função, e só desenha o link para quem pode.
+ *
+ * A fatura PRÓPRIA abre em qualquer data, como a rota de faturas já fazia —
+ * é dívida anotada ("Consulta de faturas além do dia", no CLAUDE.md), não
+ * decisão desta função.
+ */
+export function podeAbrirFatura(quem: QuemConsulta, fatura: { created_by?: unknown }): boolean {
+  if (quem.nivel === 'owner') return true
+  if (fatura.created_by != null && String(fatura.created_by) === quem.userId) return true
+  return quem.verTodas || quem.autorizado
+}

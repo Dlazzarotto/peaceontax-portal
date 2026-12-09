@@ -238,6 +238,26 @@ Vêm da seção 2 da especificação. Toda mudança de código precisa respeitá
   O `?id=` respeita o MESMO escopo: fechar a lista e deixar o id aberto é
   fechar a porta e esquecer a janela. 40 casos em
   `testes/escopo-faturas.mts`; a auditoria confere os quatro elos.
+  **Abrir UMA fatura é uma regra só, em três portas** (`podeAbrirFatura`;
+  a janela é lida por `quemConsulta` de `lib/escopo-faturas-servidor.ts`):
+  a edição pelo `?id=`, a IMPRESSÃO e a aba Parcelamentos. A impressão
+  (`/api/billing/print`) não conferia nada além de "é da equipe" — com o id,
+  imprimia-se qualquer fatura da carteira, inclusive a de empresa que o
+  assistente não pode abrir — e punha texto do banco cru no HTML (o nome do
+  cliente é digitado por ele no convite). Agora confere `canAccessClient` e
+  `podeAbrirFatura` ANTES de ler itens e pagamentos, e escapa tudo: a
+  auditoria tem uma lista FECHADA do que pode ser interpolado ali, e
+  interpolação nova fora dela falha. A aba Parcelamentos recebe pronto
+  `podeAbrirFatura` (o link do número da fatura só nasce com ele; sem ele, 🔒
+  e a explicação de como liberar) e `faltaPagar` (o saldo da fatura, total
+  menos o recebido — a mesma conta da coluna Saldo e da impressão). Na
+  fatura impressa, o parcelamento termina em "Falta pagar", a parcela
+  `canceled` sai "cancelada" e, com parcela em aberto, o rodapé diz
+  "conforme o parcelamento" — o `due_date` da fatura parcelada é o da 1ª
+  parcela. 52 casos em `testes/escopo-faturas.mts`; oito conferências na
+  auditoria, sabotadas de 16 jeitos; 31 conferências contra o build de
+  produção (sócio, gerente com e sem `verTodasFaturas`, janela viva e
+  vencida, assistente, cliente) e 10 na tela.
 - **Dado de cliente tem uma porta só: `/api/clients/profile`**, com
   `editarCliente` + senha da própria pessoa + motivo, gravando
   `previous_state`/`new_state` em `client_audit`. `/api/clients/[id]` PATCH
@@ -2068,6 +2088,21 @@ middleware.ts        controle de acesso por rota
   quem tem `verTodasFaturas` não deixa linha nenhuma. Também: pelo `?id=`
   a pessoa abre fatura PRÓPRIA de qualquer dia, sem autorização — a lista
   e o id não aplicam o mesmo corte de data.
+  **(d) O gerente é ilimitado na prática** (achado em 12/2026, ao testar a
+  aba Parcelamentos): `padraoDoNivel` dá `verTodasFaturas` ao gerente POR
+  NÍVEL (`lib/permissoes.ts`, desde 09/2026), e `decidirConsulta` deixa
+  passar quem a tem — contra a decisão de 10/2026 de que só o sócio é
+  ilimitado. Cada teste passa sozinho e eles se contradizem:
+  `testes/permissoes.mts` exige "gerente vê todas as faturas";
+  `testes/escopo-faturas.mts` monta o gerente com `verTodas: false` ("tratado
+  como qualquer um"). O commit do escopo não mexeu em `permissoes.ts`.
+  Decidir: o texto segue o código (o gerente vê tudo por nível) ou o código
+  segue o texto (`verTodasFaturas: nivel === 'owner'`, e o gerente abre a
+  janela com a própria senha) — o segundo tira acesso dos gerentes no dia em
+  que subir. **(e)** `concessoesDe` (`lib/staff-perms.ts`) engole o erro da
+  leitura (`if (error || !data) return {}`): uma concessão NEGATIVA (tirar
+  `receber` ou `verTodasFaturas` de um gerente) some quando a consulta falha,
+  e a pessoa volta a ter o que o nível dá.
 
 ## Como trabalhar aqui
 

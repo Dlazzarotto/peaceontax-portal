@@ -1787,12 +1787,21 @@ export default function BillingPage() {
           )}
 
           <div style={{ ...card, overflowX: 'auto' as const }}>
+            {/* A fatura de outro emissor não abre sem a autorização de consulta
+                — a mesma regra da lista de faturas e da impressão. A tela diz
+                como liberar, em vez de um número que não responde ao clique. */}
+            {(pcDados.plans || []).some((pl: any) => pl.invoice_id && !pl.podeAbrirFatura) && (
+              <p style={{ fontSize: 12.5, color: '#6A7A9A', margin: '0 0 10px', lineHeight: 1.5 }}>
+                🔒 Fatura de outro emissor abre com a autorização de consulta (gerente ou sócio, com motivo):
+                peça em <strong>Faturas</strong>, ao buscar outro período ou emissor. Liberada, vale 30 minutos — volte aqui e recarregue.
+              </p>
+            )}
             {(pcDados.plans || []).length === 0 ? (
               <p style={{ fontSize: 15, color: '#4A5A70', margin: 0 }}>Nenhum parcelamento ainda.</p>
             ) : (
-              <table style={{ width: '100%', borderCollapse: 'collapse' as const, minWidth: 760 }}>
+              <table style={{ width: '100%', borderCollapse: 'collapse' as const, minWidth: 880 }}>
                 <thead><tr>
-                  {['Fatura', 'Cliente', 'Total', 'Entrada', 'Parcelas', 'Pagas', 'Próxima', 'Situação', ''].map(h => (
+                  {['Fatura', 'Cliente', 'Total', 'Falta pagar', 'Entrada', 'Parcelas', 'Pagas', 'Próxima', 'Situação', ''].map(h => (
                     <th key={h} style={{ textAlign: 'left', padding: '9px 10px', fontSize: 11, fontWeight: 800,
                       color: '#6A7A9A', textTransform: 'uppercase' as const, borderBottom: '1px solid #E2E8F4', whiteSpace: 'nowrap' as const }}>{h}</th>
                   ))}
@@ -1801,9 +1810,29 @@ export default function BillingPage() {
                   {(pcDados.plans || []).map((pl: any) => (
                     <tr key={pl.id} style={{ borderBottom: '1px solid #F0F4FA',
                       opacity: ['cancelled', 'completed'].includes(pl.status) ? 0.55 : 1 }}>
-                      <td style={{ padding: '10px', fontSize: 14, fontWeight: 700, color: '#0F2340' }}>{pl.numero}</td>
+                      <td style={{ padding: '10px', fontSize: 14, fontWeight: 700, color: '#0F2340', whiteSpace: 'nowrap' as const }}>
+                        {/* Conferir ou imprimir a fatura parcelada: o link só nasce
+                            quando o servidor diz que a impressão abre (podeAbrirFatura). */}
+                        {pl.podeAbrirFatura ? (
+                          <button onClick={() => window.open(`/api/billing/print?id=${pl.invoice_id}&volta=parcelamentos`, '_blank')}
+                            title="Abrir a fatura para conferir ou imprimir"
+                            style={{ background: 'none', border: 'none', padding: 0, cursor: 'pointer', fontSize: 14, fontWeight: 700,
+                              color: '#2D3278', textDecoration: 'underline' }}>
+                            {pl.numero} ↗
+                          </button>
+                        ) : (
+                          <span title={pl.invoice_id ? 'Fatura de outro emissor: abre com a autorização de consulta' : undefined}>
+                            {pl.numero}{pl.invoice_id ? ' 🔒' : ''}
+                          </span>
+                        )}
+                      </td>
                       <td style={{ padding: '10px', fontSize: 14 }}>{pl.cliente}</td>
                       <td style={{ padding: '10px', fontSize: 14, fontWeight: 700, whiteSpace: 'nowrap' as const }}>{money(pl.total)}</td>
+                      {/* O saldo da fatura (total menos o recebido), decidido no servidor. */}
+                      <td style={{ padding: '10px', fontSize: 14, fontWeight: 700, whiteSpace: 'nowrap' as const,
+                        color: pl.faltaPagar == null ? '#9AAAB0' : Number(pl.faltaPagar) > 0 ? '#B02020' : '#1A6B4A' }}>
+                        {pl.faltaPagar == null ? '—' : money(pl.faltaPagar)}
+                      </td>
                       <td style={{ padding: '10px', fontSize: 13.5, whiteSpace: 'nowrap' as const }}>
                         {Number(pl.entry_amount) > 0 ? `${money(pl.entry_amount)} (${pl.entry_pct}%)` : '—'}
                       </td>

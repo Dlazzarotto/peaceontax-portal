@@ -5,7 +5,7 @@
 
 import {
   decidirConsulta, pedidoEhAmplo, statusDaSituacao, ehSituacao,
-  janelaViva, SITUACOES, MINUTOS_DA_JANELA,
+  janelaViva, SITUACOES, MINUTOS_DA_JANELA, podeAbrirFatura,
 } from '../lib/escopo-faturas.ts'
 
 let passou = 0, falhou = 0
@@ -106,6 +106,28 @@ eq('a situacao sobrevive a recusa',
    decidirConsulta({ de: '2026-01-01', situacao: 'paga' }, junior, HOJE).filtro.status, ['paid'])
 eq('a situacao sobrevive ao socio',
    decidirConsulta({ situacao: 'cancelada' }, socio, HOJE).filtro.status, ['void'])
+
+// ── abrir UMA fatura pelo id: editar, imprimir, abrir pela aba Parcelamentos ──
+// A impressão não conferia nada: com o id, a equipe inteira imprimia qualquer
+// fatura da carteira. Agora as três portas perguntam a mesma coisa.
+{
+  const deOutro = { created_by: OUTRO }, minha = { created_by: EU }
+  eq('sócio abre a fatura de qualquer um', podeAbrirFatura(socio, deOutro), true)
+  eq('sócio abre a fatura sem emissor gravado', podeAbrirFatura(socio, { created_by: null }), true)
+  eq('gerente abre a fatura que ele emitiu', podeAbrirFatura(gerente, minha), true)
+  eq('assistente abre a fatura que ele emitiu', podeAbrirFatura(junior, minha), true)
+  eq('gerente NÃO abre a de outro emissor sem autorização', podeAbrirFatura(gerente, deOutro), false)
+  eq('assistente NÃO abre a de outro emissor sem autorização', podeAbrirFatura(junior, deOutro), false)
+  eq('fatura sem emissor gravado NÃO é "minha"', podeAbrirFatura(gerente, { created_by: null }), false)
+  eq('fatura sem o campo do emissor NÃO é "minha"', podeAbrirFatura(junior, {}), false)
+  eq('com a janela de consulta viva, abre a de outro', podeAbrirFatura({ ...gerente, autorizado: true }, deOutro), true)
+  eq('com a concessão verTodasFaturas, abre a de outro', podeAbrirFatura({ ...junior, verTodas: true }, deOutro), true)
+  eq('o id do emissor é comparado como texto (uuid)', podeAbrirFatura({ ...junior, userId: '42' }, { created_by: 42 }), true)
+  // A MESMA resposta da lista: quem não abriria a fatura pela lista do dia
+  // e do emissor (sem janela), também não abre pelo id.
+  const naLista = decidirConsulta({ de: '2026-01-01', ate: HOJE, emissor: OUTRO }, gerente, HOJE)
+  eq('o gerente sem janela: a lista recusa E o id recusa', [naLista.precisaAutorizacao, podeAbrirFatura(gerente, deOutro)], [true, false])
+}
 
 console.log(`escopo-faturas: ${passou} passaram, ${falhou} falharam`)
 if (falhou) process.exit(1)

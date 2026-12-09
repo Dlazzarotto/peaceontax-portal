@@ -1457,15 +1457,23 @@ checar('Enviar tem trava propria', 'app/api/billing/invoices/route.ts',
 }
 // Fechar a lista e deixar o ?id= aberto e fechar a porta e esquecer a
 // janela: bastaria o id para ver a fatura de qualquer um.
+// A regra mora em podeAbrirFatura (lib/escopo-faturas.ts), a MESMA da
+// impressao e da aba Parcelamentos -- conferida por inteiro na secao
+// "FATURA PELO ID"; aqui, que a rota de faturas a chama no ?id= e recusa.
 checar('O ?id= respeita o mesmo escopo', 'app/api/billing/invoices/route.ts',
-       /const minha = doc\.created_by === auth\.userId[\s\S]{0,200}!semLimite[\s\S]{0,120}!autorizado/,
+       /if \(!podeAbrirFatura\(quem, doc\)\) \{[\s\S]{0,260}?status: 403/,
        'filtrar a lista e deixar o id aberto e fechar a porta e esquecer a janela')
 // A janela de consulta e lida do ESTADO gravado, e consulta que falha NAO
 // pode virar "sem janela" -- isso trancaria quem acabou de ser autorizado,
 // e a pessoa concluiria que a senha nao pegou.
+// A leitura mora em lib/escopo-faturas-servidor.ts (a mesma para as tres
+// rotas que abrem fatura): o erro vira `erro`, e a rota de faturas responde 500.
 checar('A janela de consulta nao vira "sem janela" quando a consulta falha',
-       'app/api/billing/invoices/route.ts',
-       /errJanela[\s\S]{0,160}does not exist[\s\S]{0,200}status: 500/,
+       'lib/escopo-faturas-servidor.ts',
+       /if \(error && !\/does not exist\|not find\/i\.test\(error\.message \|\| ''\)\) \{\s*return \{ erro:/,
+       'erro de leitura engolido tranca quem acabou de ser autorizado')
+checar('A rota de faturas recusa quando a janela nao pode ser lida', 'app/api/billing/invoices/route.ts',
+       /if \('erro' in quem\) return NextResponse\.json\(\{ error: quem\.erro \}, \{ status: 500 \}\)/,
        'erro de leitura engolido tranca quem acabou de ser autorizado')
 checar('Cadastro de cliente so muda com autorizacao', 'app/api/clients/profile/route.ts',
        /!perms\.editarCliente/, 'a rota do cadastro precisa exigir editarCliente')
@@ -3459,6 +3467,82 @@ titulo('BALANCO: O MANUAL CONCILIADO ESTA DENTRO DO SALDO CONCILIADO')
     confere('A rota do Balanco le a conciliacao de cada lancamento',
       /\.select\('account_id, tx_date, amount, balance, category, status, source, reconciliation_id'\)/.test(rota),
       'sem reconciliation_id o manual conciliado nunca e reconhecido')
+  }
+}
+
+titulo('FATURA PELO ID: UMA REGRA NAS TRES PORTAS (EDITAR, IMPRIMIR, PARCELAMENTOS)')
+// A lista de faturas e do dia e de quem emitiu (decidirConsulta), e o ?id= da
+// rota de faturas respeitava o mesmo alcance -- mas a IMPRESSAO
+// (/api/billing/print) nao conferia nada alem de "e da equipe": com o id,
+// imprimia-se qualquer fatura da carteira, inclusive a de empresa que o
+// assistente nao pode abrir, e o nome do cliente (digitado por ele no
+// convite) ia cru para o HTML. O pedido do socio -- abrir a fatura parcelada
+// pela aba Parcelamentos -- passa por essa porta; ela tem de ser a mesma.
+{
+  const semComent = t => t.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1')
+  const ler = a => existsSync(join(raiz, a)) ? semComent(readFileSync(join(raiz, a), 'utf8')) : ''
+  const confere = (nome, cond, porque) => cond ? ok(nome) : falta(nome, porque)
+  const regra = ler('lib/escopo-faturas.ts'), servidor = ler('lib/escopo-faturas-servidor.ts')
+  const faturas = ler('app/api/billing/invoices/route.ts'), impr = ler('app/api/billing/print/route.ts')
+  const parc = ler('app/api/billing/installment-plan/route.ts'), tela = ler('app/dashboard/billing/page.tsx')
+  if (!regra || !servidor || !faturas || !impr || !parc || !tela) {
+    falta('Ancoras da fatura pelo id', 'arquivo inexistente -- ancora perdida e FALHA')
+  } else {
+    confere('Abrir uma fatura e UMA regra (socio; a propria; verTodasFaturas; janela viva)',
+      /export function podeAbrirFatura\(quem: QuemConsulta, fatura: \{ created_by\?: unknown \}\): boolean \{\s*if \(quem\.nivel === 'owner'\) return true\s*if \(fatura\.created_by != null && String\(fatura\.created_by\) === quem\.userId\) return true\s*return quem\.verTodas \|\| quem\.autorizado\s*\}/.test(regra),
+      'a regra de abrir a fatura mudou de forma -- confira com a da lista (decidirConsulta)')
+    confere('A rota de faturas usa a regra (sem o if solto)',
+      /if \(!podeAbrirFatura\(quem, doc\)\)/.test(faturas) && !/doc\.created_by === auth\.userId/.test(faturas),
+      'duas definicoes de "pode abrir" divergem na primeira mudanca')
+    // A impressao confere o cliente e a fatura ANTES de ler itens e pagamentos.
+    const iCliente = impr.indexOf('if (!(await canAccessClient(auth, inv.client_id)))')
+    const iQuem = impr.indexOf('const quem = await quemConsulta(db, auth.userId, perms)')
+    const iRegra = impr.indexOf('if (!podeAbrirFatura(quem, inv))')
+    const iLe = impr.indexOf("db.from('invoice_items')")
+    confere('A impressao confere o cliente e o alcance da fatura antes de ler o resto',
+      iCliente > 0 && iQuem > iCliente && iRegra > iQuem && iLe > iRegra,
+      'com o id, a equipe inteira imprimiria qualquer fatura da carteira, com os pagamentos do cliente')
+    confere('A aba Parcelamentos recebe pronto se a fatura abre, pela MESMA regra',
+      /invoices!invoice_id\(number, total, paid_total, status, created_by\)/.test(parc)
+      && /podeAbrirFatura: !!p\.invoice_id && !!p\.invoices && podeAbrirFatura\(quem, \{ created_by: p\.invoices\.created_by \}\)/.test(parc)
+      && /const quem = await quemConsulta\(db, auth\.userId, perms\)/.test(parc),
+      'a tela adivinharia quem abre a fatura -- e erraria para o lado do 403')
+    const links = tela.split('\n').filter(l => /\/api\/billing\/print\?id=\$\{pl\./.test(l))
+    confere('A tela so desenha o link da fatura parcelada para quem a impressao deixa',
+      links.length === 1 && /\{pl\.podeAbrirFatura \? \(\s*<button onClick=\{\(\) => window\.open\(`\/api\/billing\/print\?id=\$\{pl\.invoice_id\}&volta=parcelamentos`/.test(tela),
+      'link para quem a rota recusa e botao que leva a uma pagina de erro')
+    confere('O que falta pagar e o saldo da fatura, decidido no servidor',
+      /faltaPagar: p\.invoice_id && p\.invoices \? round2\(Number\(p\.invoices\.total\) - Number\(p\.invoices\.paid_total\)\) : null/.test(parc)
+      && /\{pl\.faltaPagar == null \? '—' : money\(pl\.faltaPagar\)\}/.test(tela)
+      && /<td colspan="2">Falta pagar<\/td>\s*<td class="num">\$\{money\(Math\.max\(saldo, 0\)\)\}<\/td>/.test(impr),
+      'a tela recalculando o saldo diverge do impresso')
+    // A janela de consulta e lida num lugar so (a rota /consulta e a dona dela).
+    const lemJanela = []
+    for (const dir of ['app', 'lib']) for (const arq of arquivos(join(raiz, dir), ['.ts', '.tsx'])) {
+      const t = semComent(readFileSync(arq, 'utf8'))
+      if (/from\('invoice_query_audit'\)[\s\S]{0,200}?\.gt\('expira_em'/.test(t)) lemJanela.push(rel(arq))
+    }
+    const fora = lemJanela.filter(a => !['lib/escopo-faturas-servidor.ts', 'app/api/billing/consulta/route.ts'].includes(a))
+    confere('A janela de consulta e lida num lugar so',
+      lemJanela.includes('lib/escopo-faturas-servidor.ts') && fora.length === 0
+      && /quemConsulta\(db, auth\.userId, perms\)/.test(faturas),
+      fora.length ? `leitura propria da janela em: ${fora.join(', ')}` : 'ancora perdida: a leitura da janela saiu do helper')
+    // A impressao escapa o que vem do banco: toda interpolacao e de uma lista
+    // FECHADA do que e seguro (escapado, numero formatado, constante, bloco
+    // montado aqui). Interpolacao nova fora da lista FALHA -- e quem a poe
+    // decide se ela e segura, em vez de descobrir no navegador do socio.
+    const SEGURO = [/^escaparHtml\(/, /^money\(/, /^dataUS\(/, /^Number\(/, /^FIRM\.(name|logo|address|phone|email|site)$/,
+      /^(META_RELATORIO|barra\.css|barra\.html|carimbo|blocoParcelas|blocoPagamentos|contato|abertas)$/,
+      /^linhasItens \|\| '/, /^endereco \? endereco \+ '<br>' : ''$/, /^SITUACAO_DA_PARCELA\[String\(p\.status\)\] \|\| 'a vencer'$/,
+      /^\w+( > \d+)? \? '[^'$]*' : '[^'$]*'$/,
+      // as partes da data, dentro do escaparHtml de dataUS; e as mensagens de
+      // erro, que saem como texto puro (nao HTML)
+      /^(m|dia|y|errInv\.message|oque|err\.message)$/]
+    const crus = [...impr.matchAll(/\$\{([^{}]*)\}/g)].map(m => m[1].trim()).filter(e => !SEGURO.some(r => r.test(e)))
+    confere('A impressao da fatura escapa tudo o que vem do banco',
+      crus.length === 0 && /return escaparHtml\(`\$\{m\}\/\$\{dia\}\/\$\{y\}`\)/.test(impr)
+      && /\.filter\(Boolean\)\.map\(escaparHtml\)\.join\('<br>'\)/.test(impr) && /const contato = escaparHtml\(/.test(impr),
+      crus.length ? `interpolacao fora da lista: ${crus.join(' | ')}` : 'a data, o endereco ou o contato deixaram de passar por escaparHtml')
   }
 }
 
