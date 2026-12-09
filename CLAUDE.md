@@ -1528,6 +1528,48 @@ Vêm da seção 2 da especificação. Toda mudança de código precisa respeitá
   `sql/lancamentos-ano-fiscal-v1.sql` preenche o ano que falta e só LISTA o
   ano diferente da data (trocar ano gravado muda onde o Banking mostra —
   decide gente); testada no PG 16 com as colunas inteiras e em texto.
+- **Todo relatório é clicável, e o detalhe é a MESMA conta, lida pelo MESMO
+  leitor** (decisão do sócio, 12/2026: "todos os relatórios, TODOS,
+  clicáveis"; `lib/relatorios-financeiro.ts` + `-servidor.ts`, rota
+  `/api/billing/reports/detalhe`; `lib/relatorio-fornecedores.ts` +
+  `-servidor.ts`, rota `/api/bookkeeping/vendors/detalhe`; `classificar1099`,
+  `lancamentosDo1099` e `valorDaLinha1099` em `lib/relatorio-1099.ts`). O
+  desenho é o do Balanço clicável: relatório e detalhe leem pelo leitor
+  ÚNICO (nenhum `.from(` nas rotas), o detalhe é a agregação do relatório no
+  subconjunto da linha, e a rota recalcula a linha e compara ANTES de
+  desenhar — não bateu, 500 (`naoConfere`); a linha que saiu do relatório,
+  404. A célula só vira link com `href` (`Celula`), escapado; o número da
+  fatura abre `/api/billing/print`, que confere quem pode. **Acesso**: o
+  detalhe do Financeiro é do sócio (`verRelatorios`, conferido antes de
+  ler); o de Fornecedores e 1099, de quem abre o relatório (equipe com
+  `canAccessClient`, cliente empresa pelo portal), na mesma ordem. O
+  contrato não é soma: o detalhe dele mostra o "Mensal" da linha e as
+  faturas que gerou (`plan_id`); o parcelamento abre a FATURA. Quatro
+  defeitos que a leitura única expôs e fechou: **(1)** os seis do
+  Financeiro não paginavam (o PostgREST corta em mil) e três descartavam o
+  erro — `lerTudo` pagina por `id` e, se a tabela do painel não tiver `id`,
+  faz UMA leitura contada e recusa quando vem menos que o contado; por isso
+  o `id` só entra no `select` de tabela que comprovadamente o tem (o de
+  `invoice_items` não pede: com ele, a leitura contada falharia junto);
+  **(2)** o mês do recebimento era `received_at.slice(0, 7)`, UTC —
+  `diaDoRecebimento`/`mesDoRecebimento` usam o dia do escritório, e data só
+  com o dia não passa por fuso; **(3)** "a receber" do parcelamento era
+  `(parcelas − pagas) × valor da parcela`, que ignora entrada não paga e
+  pagamento parcial — `restanteDoParcelamento` é o saldo da fatura
+  (`invoices!invoice_id(total, paid_total)`), no relatório e no painel;
+  **(4)** o 1099 comparava `type === 'credit_card'` e o cartão do QuickBooks
+  (`credit`) entrava no NEC — agora `ehCartao`. Os contratos saem do mais
+  novo ao mais antigo no empate (a ordem de sempre; a paginação lê por
+  `id`). Tabela larga fica em `.rolagem`: rola no celular, `overflow:
+  visible` na impressão (a página não vai para o lado — antes, todo
+  relatório do Financeiro ia). Fornecedores e 1099 formatam por `dinheiro`,
+  o mesmo do detalhe. 64 + 63 + 78 casos em `testes/relatorios-financeiro.mts`,
+  `relatorio-fornecedores.mts` e `relatorio-1099.mts` (varreduras: nenhuma
+  linha abre noutro número); 17 conferências na auditoria, sabotadas de 38
+  jeitos; 70 conferências no build de produção contra o PostgREST simulado
+  (todos os links de todos os relatórios, 1.400 lançamentos, 1.104
+  recebimentos, tabela sem `id`, leitura que falha, HTML do banco e os
+  quatro perfis), mais o PDF e a largura no celular.
 - **Orçamento mora no Financeiro, e quem se paga é a FATURA** (decisão do
   sócio). A aba Quotes da ficha (tabela `quotes`, link de pagamento próprio)
   saiu: o dinheiro dela entrava fora do livro — sem `invoice_payments`, sem
@@ -2123,6 +2165,12 @@ middleware.ts        controle de acesso por rota
   fecha os dois é amarrar pela `plaid_account_id` (coluna nova, migração, a
   sincronização e o caminho de quem já está conectado); a trava provisória é
   recusar renomear conta do Plaid. Decisão do sócio.
+- **Recebimento com data só de dia cairia no dia anterior**
+  (`/api/billing/payments`, POST): `received_at` é
+  `new Date(b.receivedAt).toISOString()`, e `'2026-03-31'` vira meia-noite
+  UTC — 20h do dia 30 em Malden, o mês errado no relatório. Latente: nenhuma
+  tela manda `receivedAt` (conferido em 12/2026). Quem passar a mandar
+  converte pelo dia do escritório (`lib/dia-da-firma.ts`).
 - Avisos de lint `react-hooks/exhaustive-deps` e `no-img-element`: conhecidos,
   não bloqueiam.
 - **Consulta de faturas além do dia** (`lib/escopo-faturas.ts`,

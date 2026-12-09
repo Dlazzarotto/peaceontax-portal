@@ -7,13 +7,11 @@ import { barraDoRelatorio, META_RELATORIO, escaparHtml } from '@/lib/relatorio-b
 import { fmtUS } from '@/lib/format'
 import { porPeriodo } from '@/lib/contrato-unico'
 import { primeiraCobranca, ehIntervalo } from '@/lib/contrato-recorrente'
+import { FIRM } from '@/lib/firma'
 
-export const FIRM = {
-  name: 'Peace on Tax Corp',
-  address: '75 Pleasant St Suite 119, Malden, MA 02148',
-  phone: '(833) 732-2327',
-  email: 'info@peaceontax.com',
-}
+// Os dados da firma moram num módulo puro (lib/firma.ts); reexportados aqui
+// para quem já os lia deste arquivo.
+export { FIRM }
 
 const ORDINAL_PT: Record<number, string> = { 1: 'dia 1º' }
 

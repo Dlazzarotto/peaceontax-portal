@@ -6,7 +6,8 @@
 // conta bancária dentro e grafias juntas são o tipo de regra que se erra lendo.
 
 import { apurar1099, limiteDo1099, formularioDoPedido, ehContaDeDespesa, LIMITES,
-         type Lancamento1099 } from '../lib/relatorio-1099.ts'
+         classificar1099, lancamentosDo1099, valorDaLinha1099,
+         type Lancamento1099, type LinhaDo1099 } from '../lib/relatorio-1099.ts'
 
 let passou = 0, falhou = 0
 const eq = (n: string, a: any, b: any) => {
@@ -121,6 +122,62 @@ eq('300 × 0,10 soma 30,00 em centavos', apura(muitos).abaixoDoLimite[0]?.total,
 eq('ordem: maior total primeiro', apura([tx('Ana', 'Contract Labor', -700), tx('Zed', 'Contract Labor', -900)]).candidatos.map(l => l.prestador), ['Zed', 'Ana'])
 eq('zero e lixo são ignorados', apura([tx('Kim', 'Contract Labor', 0), tx('Kim', 'Contract Labor', 'abc')]).abaixoDoLimite.length, 0)
 eq('limite e ano vêm na apuração', [apura([], 2026).limite, apura([], 2026).ano], [2000, 2026])
+
+// ── O detalhe de cada linha (decisão do sócio, 12/2026: relatórios clicáveis) ──
+// A linha abre os lançamentos escolhidos pela MESMA classificação que somou, e
+// a apuração só deles tem de dar o número da linha.
+const k1 = (l: Lancamento1099) => classificar1099(l, contas, new Set(['cc']))
+eq('classifica: conta não marcada fica fora', k1(tx('Ana', 'Supplies', -100)), null)
+eq('classifica: zero fica fora', k1(tx('Ana', 'Contract Labor', 0)), null)
+eq('classifica: prestador pela chave do nome', (k1(tx('John Smith.', 'Contract Labor', -100)) as any)?.chave, 'NEC|john smith')
+eq('classifica: payee que é a plataforma não é prestador', k1(tx('Venmo', 'Contract Labor', -100))?.tipo, 'sem-prestador')
+eq('classifica: cartão', [k1(tx('Ana', 'Contract Labor', -100, 'cc'))?.viaCartao, k1(tx('Ana', 'Contract Labor', -100, 'cc', 'VENMO'))?.viaPlataforma], [true, false])
+eq('classifica: em centavos, com o sinal do livro', k1(tx('Ana', 'Contract Labor', '-100.10'))?.valor, -10010)
+
+const base = (lancamentos: Lancamento1099[], ano = 2025) => ({ lancamentos, formularioDaConta: contas, contasDeCartao: ['cc'], ano })
+{
+  const livro = [tx('JOHN SMITH', 'Contract Labor', -300), tx('John Smith.', 'Legal & Professional', -400), tx('John Smith', 'Contract Labor', 50),
+                 tx('John Smith', 'Contract Labor', -200, 'cc'), tx('John Smith', 'Rent', -900), tx('Mary', 'Contract Labor', -700), tx(null, 'Contract Labor', -80)]
+  const d = lancamentosDo1099(base(livro), { tipo: 'prestador', formulario: 'NEC', prestador: 'JOHN SMITH' })
+  eq('prestador: abre todas as grafias, o cartão e a devolução — só do formulário dele', d.lancamentos.map(l => l.amount), [-300, -400, 50, -200])
+  eq('prestador: a apuração só deles é a linha', valorDaLinha1099(d.apuracao, { tipo: 'prestador', formulario: 'NEC', prestador: 'JOHN SMITH' }),
+     valorDaLinha1099(apurar1099(base(livro)), { tipo: 'prestador', formulario: 'NEC', prestador: 'John Smith.' }))
+  eq('prestador do MISC é outra linha', lancamentosDo1099(base(livro), { tipo: 'prestador', formulario: 'MISC', prestador: 'john smith' }).lancamentos.map(l => l.amount), [-900])
+  eq('sem prestador: só a saída pela conta bancária', lancamentosDo1099(base([...livro, tx(null, 'Contract Labor', 30), tx('', 'Contract Labor', -5, 'cc')]), { tipo: 'sem-prestador' }).lancamentos.map(l => l.amount), [-80])
+  eq('cartão: todo lançamento no cartão, com e sem prestador', lancamentosDo1099(base([...livro, tx('', 'Contract Labor', -5, 'cc'), tx('Ana', 'Contract Labor', 15, 'cc')]), { tipo: 'cartao' }).lancamentos.map(l => l.amount), [-200, -5, 15])
+  eq('linha que não aparece no relatório: null', valorDaLinha1099(apurar1099(base(livro)), { tipo: 'prestador', formulario: 'NEC', prestador: 'Ninguém' }), null)
+  eq('sem prestador sem nenhum: null', valorDaLinha1099(apurar1099(base([tx('Ana', 'Contract Labor', -1)])), { tipo: 'sem-prestador' }), null)
+  eq('cartão sem nenhum: null', valorDaLinha1099(apurar1099(base([tx('Ana', 'Contract Labor', -1)])), { tipo: 'cartao' }), null)
+  eq('a classe vai junto, para a nota de cada lançamento', d.lancamentos[3].classe.viaCartao, true)
+}
+
+// Varredura: em livros aleatórios, TODA linha do 1099 abre no número dela
+{
+  let s = 99
+  const r = () => { s = (s * 1103515245 + 12345) % 2147483648; return s / 2147483648 }
+  const pick = <T,>(l: T[]) => l[Math.floor(r() * l.length)]
+  const NOMES = ['John Smith', 'JOHN SMITH', 'John Smith.', 'Mary', 'José', 'Jose', 'Venmo', '', null, 'PAYPAL INST XFER', 'Hank LLC']
+  const CONTAS = ['Contract Labor', 'Legal & Professional', 'Rent', 'Supplies']
+  let conferidas = 0, erradas = 0
+  for (let rodada = 0; rodada < 300; rodada++) {
+    const livro = Array.from({ length: Math.floor(r() * 60) }, () => tx(pick(NOMES), pick(CONTAS),
+      Math.round((r() < 0.8 ? -1 : 1) * r() * 300000) / 100, pick(['chk', 'chk', 'cc']), pick(['', 'VENMO PAYMENT', 'CHECK', 'CASH APP'])))
+    const ano = pick([2025, 2026])
+    const a = apurar1099(base(livro, ano))
+    const alvos: LinhaDo1099[] = [
+      ...[...a.candidatos, ...a.abaixoDoLimite].map(l => ({ tipo: 'prestador' as const, formulario: l.formulario, prestador: l.prestador })),
+      ...(a.semPrestador.lancamentos ? [{ tipo: 'sem-prestador' as const }] : []),
+      ...(a.foraDoFormulario.cartao > 0 ? [{ tipo: 'cartao' as const }] : []),
+    ]
+    for (const alvo of alvos) {
+      conferidas++
+      const d = lancamentosDo1099(base(livro, ano), alvo)
+      if (JSON.stringify(valorDaLinha1099(d.apuracao, alvo)) !== JSON.stringify(valorDaLinha1099(a, alvo))) erradas++
+    }
+  }
+  eq('varredura: nenhuma linha do 1099 abre num número diferente', erradas, 0)
+  eq(`varredura: linhas conferidas (${conferidas})`, conferidas > 1000, true)
+}
 
 console.log(`relatorio-1099: ${passou} passaram, ${falhou} falharam`)
 if (falhou) process.exit(1)
