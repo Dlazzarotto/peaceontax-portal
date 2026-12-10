@@ -1171,7 +1171,16 @@ Vêm da seção 2 da especificação. Toda mudança de código precisa respeitá
   `active: true`, quem lê usa `FILTRO_ATIVO` (nulo conta como ativo —
   **desativar é um ATO**, e ele grava `false`), e
   `sql/pricing-items-ativo-v1.sql` acerta as linhas nulas e põe o `default` na
-  coluna. 11 casos em `testes/catalogo-precos.mts`.
+  coluna. **O seletor de serviço mostra só o NOME** (decisão do sócio,
+  12/2026; `rotulosDoCatalogo`, no mesmo módulo): a fatura e o contrato
+  mostravam "Declaração Empresa s/ Contrato · $750.00". O preço segue no
+  fluxo — escolher preenche o campo Preço —, mas era também o que separava
+  dois serviços de MESMO nome (o catálogo não exige nome único): sem ele, as
+  duas opções ficariam iguais. O nome repetido ganha "(1 de 2)" em TODOS os
+  do grupo (repetido é sem diferença de maiúscula, acento e espaço), não só
+  no segundo, senão o primeiro parece único. Os dois seletores passam pela
+  função; a auditoria confere, sabotada de 7 jeitos. 19 casos em
+  `testes/catalogo-precos.mts`, com varredura.
 - **Consulta lado a lado não pode ter erro engolido.** Num `Promise.all`,
   conferir o erro de UMA consulta e ignorar o das outras faz a que falhou
   virar lista vazia — e lista vazia, na tela, é uma afirmação: "não há serviço

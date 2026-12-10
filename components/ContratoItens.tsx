@@ -15,6 +15,7 @@
 
 import { montarContrato, vencimentoDaCobranca, PRAZO_MAXIMO } from '@/lib/contrato-recorrente'
 import { money } from '@/lib/format'
+import { rotulosDoCatalogo } from '@/lib/catalogo-precos'
 
 // `serviceId`: de qual serviço do catálogo a linha veio — informativo, como
 // na fatura (o preço praticado fica na linha; reajustar o catálogo não muda
@@ -76,8 +77,9 @@ export default function ContratoItens({
                       }}
                       style={{ ...inp, fontSize: 12, padding: '4px 8px', cursor: 'pointer' }}>
                       <option value="">— pegar do catálogo —</option>
-                      {(servicos || []).map((sv: any) => (
-                        <option key={sv.id} value={sv.id}>{sv.nome} · {money(sv.preco)}</option>
+                      {/* Só o nome, como na fatura (lib/catalogo-precos.ts). */}
+                      {rotulosDoCatalogo(servicos || []).map(sv => (
+                        <option key={sv.id} value={sv.id}>{sv.rotulo}</option>
                       ))}
                     </select>
                   </div>

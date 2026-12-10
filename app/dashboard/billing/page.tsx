@@ -11,6 +11,7 @@ import SeletorPeriodo from '@/components/SeletorPeriodo'
 import { periodoDoPreset, periodoValido, type Periodo } from '@/lib/periodo-relatorio'
 import { gravarNaUrl } from '@/lib/url-da-tela'
 import { dataDaFirma } from '@/lib/dia-da-firma'
+import { rotulosDoCatalogo } from '@/lib/catalogo-precos'
 import { entradaDoPedido, tetoDaEntrada } from '@/lib/entrada-parcelamento'
 import ContratoItens, { LINHA_VAZIA, type LinhaDoContrato } from '@/components/ContratoItens'
 import { porPeriodo } from '@/lib/contrato-unico'
@@ -1262,8 +1263,10 @@ export default function BillingPage() {
                 }}
                 style={{ ...inp, flex: '2 1 200px', cursor: 'pointer' }}>
                 <option value="">— serviço do catálogo —</option>
-                {(dados.services || []).map((sv: any) => (
-                  <option key={sv.id} value={sv.id}>{sv.nome} · {money(sv.preco)}</option>
+                {/* Só o nome: o preço entra no campo Preço ao escolher
+                    (decisão do sócio, lib/catalogo-precos.ts). */}
+                {rotulosDoCatalogo(dados.services || []).map(sv => (
+                  <option key={sv.id} value={sv.id}>{sv.rotulo}</option>
                 ))}
               </select>
               <input value={it.description} placeholder="Descrição (ajuste se precisar)"

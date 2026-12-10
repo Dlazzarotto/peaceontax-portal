@@ -100,6 +100,28 @@ checar('Link Stripe', 'app/api/billing/stripe-checkout/route.ts', 'permissoesFin
 checar('Estorno com senha do gerente', 'app/api/billing/payments/route.ts', 'signInWithPassword', 'estorno sem confirmacao')
 checar('Fatura nao fica sem itens', 'app/api/billing/invoices/route.ts', 'desfaz para', 'documento vazio (ja aconteceu)')
 checar('Catalogo unico', 'app/api/billing/invoices/route.ts', 'pricing_items', 'duas listas de preco')
+// O seletor de servico mostra so o NOME (decisao do socio, 12/2026): o preco
+// entra no campo Preco ao escolher. Os dois seletores -- fatura e contrato --
+// passam pela MESMA funcao, e ela nao olha preco nenhum. Ancora perdida e
+// FALHA: sem a funcao ou sem os seletores, nada estaria sendo conferido.
+{
+  const semCom = a => existsSync(join(raiz, a))
+    ? readFileSync(join(raiz, a), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '') : ''
+  const fat = semCom('app/dashboard/billing/page.tsx'), con = semCom('components/ContratoItens.tsx')
+  const cat = semCom('lib/catalogo-precos.ts')
+  const i = cat.indexOf('export function rotulosDoCatalogo')
+  const corpo = i >= 0 ? cat.slice(i) : ''
+  const opcao = lista => new RegExp(`rotulosDoCatalogo\\(${lista} \\|\\| \\[\\]\\)\\.map\\(sv => \\(\\s*<option key=\\{sv\\.id\\} value=\\{sv\\.id\\}>\\{sv\\.rotulo\\}<\\/option>`)
+  const nome = 'Seletor de servico (fatura e contrato): so o nome, pela mesma funcao'
+  if (!corpo || !fat || !con) falta(nome, 'ancora perdida: rotulosDoCatalogo ou um dos seletores sumiu -- nada esta sendo conferido')
+  else if (!opcao('dados\\.services').test(fat) || !opcao('servicos').test(con))
+    falta(nome, 'um seletor deixou de usar rotulosDoCatalogo -- o preco volta ao rotulo pelo caminho que nao passa por ela')
+  else if (/(?<!rotulosDoCatalogo)\((dados\.services|servicos) \|\| \[\]\)\.map\(|<option key=\{sv\.id\}[^>]*>[^<]*(preco|money\()/.test(fat + con))
+    falta(nome, 'o catalogo virou <option> por fora da funcao, ou com o preco no texto')
+  else if (/preco|amount|price|money/.test(corpo))
+    falta(nome, 'rotulosDoCatalogo passou a olhar o preco -- o socio nao quer o valor no seletor')
+  else ok(nome)
+}
 checar('Relatorios: so o socio (verRelatorios)', 'app/api/billing/reports/route.ts', 'perms.verRelatorios', 'gerente veria os totais do negocio')
 // A leitura dos relatorios mora no leitor comum (o detalhe de cada linha le
 // por ele): as DUAS leituras de fatura (por mes e por servico) tiram o
