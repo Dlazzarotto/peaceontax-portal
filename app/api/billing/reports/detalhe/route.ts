@@ -17,14 +17,14 @@ import { NextRequest, NextResponse } from 'next/server'
 import { getAuth, serviceDb } from '@/lib/api-auth'
 import { permissoesFinanceiro, RECUSA } from '@/lib/billing-perms'
 import { janelaDaFirma, dataDaFirma } from '@/lib/dia-da-firma'
-import { ROTULO_DO_INTERVALO as INTERVALO } from '@/lib/contrato-recorrente'
+import { rotuloDoIntervalo } from '@/lib/contrato-recorrente'
 import {
   RELATORIOS, agregarFaturamento, agregarRecebimentos, agregarAberto, agregarServicos,
   detalheDoMes, detalheDosRecebimentos, detalheDoAberto, detalheDoServico, pedidoDoDetalhe,
   renderRelatorio, money, fmtUS, rotuloMes, nomeCliente, rotuloForma, diaDoRecebimento, saldoDaFatura, FAIXAS,
   hrefDaFatura, hrefDoRelatorio, round2, type Secao,
 } from '@/lib/relatorios-financeiro'
-import { valorMensalEquivalente } from '@/lib/contrato-unico'
+import { valorMensalEquivalente, quandoCobra } from '@/lib/contrato-unico'
 import { lerFaturamento, lerRecebimentos, lerAberto, lerRecorrente, lerFaturasDoContrato, lerServicos } from '@/lib/relatorios-financeiro-servidor'
 
 export const dynamic = 'force-dynamic'
@@ -130,8 +130,9 @@ export async function GET(req: NextRequest) {
       const faturas = await lerFaturasDoContrato(db, plano.id)
       const emitido = round2(faturas.reduce((s, f) => s + Number(f.total), 0))
       return pagina(nomeCliente(plano.clients), `Posição em ${fmtUS(hoje)}`, [
-        { rotulo: 'Serviço', valor: plano.description || (plano.kind === 'bookkeeping' ? 'Bookkeeping' : 'Serviço mensal') },
-        { rotulo: 'Cobrança', valor: `${INTERVALO[plano.billing_interval as keyof typeof INTERVALO] || 'mensal'} · ${plano.collection_method === 'fatura' ? 'fatura' : 'débito'}` },
+        { rotulo: 'Serviço', valor: plano.description || (plano.kind === 'bookkeeping' ? 'Bookkeeping' : 'Serviço recorrente') },
+        { rotulo: 'Cobrança', valor: `${rotuloDoIntervalo(plano.billing_interval)} · ${plano.collection_method === 'fatura' ? 'fatura' : 'débito'}` },
+        { rotulo: 'Quando', valor: quandoCobra(plano) },
         { rotulo: 'Por cobrança', valor: money(Number(plano.monthly_amount || 0)) },
         { rotulo: 'Mensal (no relatório)', valor: money(valorMensalEquivalente(plano.monthly_amount, plano.billing_interval)) },
         { rotulo: 'Faturas geradas', valor: `${faturas.length} · ${money(emitido)}` },
@@ -142,7 +143,7 @@ export async function GET(req: NextRequest) {
           ({ sent: 'enviada', partial: 'parcial', overdue: 'vencida', paid: 'paga', void: 'cancelada', draft: 'rascunho' } as Record<string, string>)[f.status] || f.status,
           Number(f.total), Number(f.paid_total || 0)]),
         total: ['Total', '', '', '', emitido, round2(faturas.reduce((s, f) => s + Number(f.paid_total || 0), 0))],
-        nota: 'O contrato por débito gera a fatura do mês no pagamento; o por fatura, na rotina diária. O "Mensal" do relatório é o valor de cada cobrança dividido pelo intervalo.',
+        nota: 'O contrato por débito gera a fatura do período no pagamento; o por fatura, na rotina diária. O "Mensal" do relatório é o valor de cada cobrança trazido para o mês (num trimestral, ÷ 3; num semanal, × 52 ÷ 12).',
       }])
     }
 

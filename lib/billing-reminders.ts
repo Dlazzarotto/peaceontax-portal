@@ -16,6 +16,7 @@ import { serviceDb } from '@/lib/api-auth'
 import { enviarSms } from '@/lib/sms'
 import { nextBillingDayET, proximaParcela, dataISOEmDias } from '@/lib/plans'
 import { cobrancaAPartirDe } from '@/lib/contrato-unico'
+import { ehIntervaloEmDias } from '@/lib/contrato-recorrente'
 import { colunaAusente } from '@/lib/caixa-firma'
 import { enviarEmail, avisarNoPortal, emailComMarca } from '@/lib/avisos'
 import { FIRM } from '@/lib/contract-html'
@@ -108,14 +109,18 @@ export async function candidatosDoDia(db: any, alvo: string, agora: Date): Promi
     // assinatura no Stripe (lib/plan-checkout.ts). No mensal, o dia acordado
     // como sempre (respeita o fim de mês igual ao Stripe); no trimestral e no
     // anual, a régua do início — senão o cliente ouviria "vamos debitar" todo mês.
+    // No semanal e no quinzenal, também a régua do início (o dia da semana).
     const iv = p.billing_interval || 'monthly'
     const inicio = p.start_date || p.next_charge_date
+    // Semanal sem âncora não tem dia: pelo dia do MÊS (o caminho abaixo) o
+    // cliente seria avisado de um débito que não vai acontecer.
+    if (ehIntervaloEmDias(iv) && !inicio) continue
     const prox = iv === 'monthly' || !inicio
       ? nextBillingDayET(p.due_day, agora).toISOString().slice(0, 10)
       : cobrancaAPartirDe(p.due_day, inicio, iv, alvo)
     if (prox === alvo) {
       out.push({ ...base, data: alvo, valor: Number(p.monthly_amount || 0),
-        descricao: p.description || (p.kind === 'bookkeeping' ? 'bookkeeping mensal' : 'serviço mensal') })
+        descricao: p.description || (p.kind === 'bookkeeping' ? 'bookkeeping mensal' : 'serviço recorrente') })
     }
   }
   return out

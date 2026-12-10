@@ -225,5 +225,42 @@ const de = (db: any, tabela: string, op: string) => db.ops.filter((o: Op) => o.t
   eq('próxima em janeiro', de(db, 'payment_plans', 'update')[0].dados.next_charge_date, '2027-01-10')
 }
 
+// ── 12. Semanal: a 2ª semana do mês NÃO é "já emitida" ──
+// A primeira sexta de dezembro já tem fatura. Com a chave do mês, a rotina
+// acharia "o período já tem fatura", andaria a régua e a semana de 11/12
+// sumiria sem cobrança — calada, porque "já emitida" não é falha.
+{
+  const semanal = contrato({ billing_interval: 'weekly', start_date: '2026-12-04', next_charge_date: '2026-12-11', due_day: 1 })
+  const db = bancoFalso({ planos: [semanal], itens: linhas, faturasDoPeriodo: [{ plan_id: 'p1', competencia: '2026-12-04' }] })
+  const r = await emitirFaturasDosContratos(db, { hoje: '2026-12-11', avisar })
+  eq('semanal: emite a semana de 11/12', [r.emitidas.map(e => e.competencia), r.jaEmitidas.length], [['2026-12-11'], 0])
+  const fat = de(db, 'invoices', 'insert')[0]?.dados
+  eq('semanal: a competência é a data, e a nota diz as datas da semana',
+     [fat?.competencia, fat?.notes], ['2026-12-11', 'Contrato recorrente — 12/11/2026 – 12/17/2026.'])
+  eq('semanal: conferiu o período pela DATA, não pelo mês',
+     de(db, 'invoices', 'select')[0].filtros.find((f: any) => f[1] === 'competencia')?.[2], '2026-12-11')
+  eq('semanal: a régua anda uma semana', de(db, 'payment_plans', 'update')[0].dados.next_charge_date, '2026-12-18')
+}
+
+// ── 13. Semanal: a MESMA semana já emitida não sai de novo ──
+{
+  const semanal = contrato({ billing_interval: 'weekly', start_date: '2026-12-04', next_charge_date: '2026-12-11', due_day: 1 })
+  const db = bancoFalso({ planos: [semanal], itens: linhas, faturasDoPeriodo: [{ plan_id: 'p1', competencia: '2026-12-11' }] })
+  const r = await emitirFaturasDosContratos(db, { hoje: '2026-12-12', avisar })
+  eq('semanal: a semana já faturada conta como já emitida', [r.emitidas.length, r.jaEmitidas.length], [0, 1])
+  eq('semanal: e a régua vai para a sexta seguinte', de(db, 'payment_plans', 'update')[0].dados.next_charge_date, '2026-12-18')
+}
+
+// ── 14. Quinzenal: o passo de 14 dias ──
+{
+  const quinzenal = contrato({ billing_interval: 'biweekly', start_date: '2026-12-04', next_charge_date: '2026-12-18', due_day: 1 })
+  const db = bancoFalso({ planos: [quinzenal], itens: linhas, faturasDoPeriodo: [{ plan_id: 'p1', competencia: '2026-12-04' }] })
+  await emitirFaturasDosContratos(db, { hoje: '2026-12-18', avisar })
+  const fat = de(db, 'invoices', 'insert')[0]?.dados
+  eq('quinzenal: emite a segunda quinzena de dezembro', [fat?.competencia, fat?.notes],
+     ['2026-12-18', 'Contrato recorrente — 12/18/2026 – 12/31/2026.'])
+  eq('quinzenal: próxima em 01/01', de(db, 'payment_plans', 'update')[0].dados.next_charge_date, '2027-01-01')
+}
+
 console.log(`emissao-contratos: ${passou} passaram, ${falhou} falharam`)
 process.exit(falhou ? 1 : 0)

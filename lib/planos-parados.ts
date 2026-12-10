@@ -24,7 +24,7 @@ export function diasParados(desde: string | null | undefined, hoje = new Date())
 export function avisoDePlanoParado(plano: any, dias: number): string {
   const quem = plano.clients?.business_name || plano.clients?.name || 'O cliente'
   const servico = plano.description
-    || (plano.kind === 'installment' ? `parcelamento em ${plano.installments}×` : 'serviço mensal')
+    || (plano.kind === 'installment' ? `parcelamento em ${plano.installments}×` : 'serviço recorrente')
   // Entrada PAGA e plano parado não é cliente enrolando: é o agendamento das
   // parcelas que travou. Dizer "nada foi cobrado" aqui era falso — e fazia a
   // equipe ligar cobrando quem já tinha pago.

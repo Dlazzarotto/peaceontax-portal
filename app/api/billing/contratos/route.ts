@@ -42,12 +42,18 @@ import {
 } from '@/lib/contrato-recorrente'
 import {
   ehFormaDeCobranca, cobrancaAPartirDe, decidirEdicao, valorMensalEquivalente,
-  recorrenciaDoStripe,
+  recorrenciaDoStripe, dataComDiaDaSemana,
 } from '@/lib/contrato-unico'
 
 export const dynamic = 'force-dynamic'
 
 const MIGRACAO = 'Falta rodar sql/contrato-unico-v1.sql e sql/contrato-unico-funcao-v1.sql no Supabase.'
+// O semanal e o quinzenal precisam do CHECK novo (sql/contrato-semanal-v1.sql).
+// Entre a publicação e a migração, o banco recusa o intervalo: a recusa crua
+// ("violates check constraint") não diz o que fazer, esta diz.
+const MIGRACAO_SEMANAL = 'Falta rodar sql/contrato-semanal-v1.sql no Supabase: o banco ainda não aceita cobrança semanal ou quinzenal.'
+const intervaloRecusadoPeloBanco = (e: any) =>
+  String(e?.code || '') === '23514' && /billing_interval/.test(String(e?.message || ''))
 // Uma linha só, de propósito: concatenada com `+`, a string perde o tipo literal
 // e o supabase-js não consegue mais ler as colunas do `select` (ParserError).
 const COLUNAS = 'id, client_id, kind, status, description, monthly_amount, discount, due_days, billing_interval, collection_method, due_day, start_date, end_date, next_charge_date, stripe_subscription_id, stripe_schedule_id, stripe_session_id, included_transactions, overage_rate, migrated_from, created_by, created_at'
@@ -209,6 +215,11 @@ export async function POST(req: NextRequest) {
 
   const kind = b.kind === 'bookkeeping' ? 'bookkeeping' : 'monthly'
   if (!ehFormaDeCobranca(b.forma)) return NextResponse.json({ error: 'Escolha como cobrar: débito automático ou fatura.' }, { status: 400 })
+  // Intervalo que o servidor não conhece é RECUSADO, não vira mensal: virar
+  // mensal calado criaria um acordo diferente do que a pessoa escolheu.
+  if (b.interval !== undefined && !ehIntervalo(b.interval)) {
+    return NextResponse.json({ error: 'Intervalo de cobrança desconhecido.' }, { status: 400 })
+  }
   const intervalo: Intervalo = ehIntervalo(b.interval) ? b.interval : 'monthly'
   // A franquia do bookkeeping é MENSAL (lib/excedente-transacoes.ts): num
   // trimestral, o excedente não teria com o que comparar.
@@ -257,6 +268,7 @@ export async function POST(req: NextRequest) {
     overage_rate: excedente,
     created_by: auth.userId,
   }).select('id').maybeSingle()
+  if (error && intervaloRecusadoPeloBanco(error)) return NextResponse.json({ error: MIGRACAO_SEMANAL }, { status: 409 })
   if (error) return NextResponse.json({ error: colunaAusente(error) ? MIGRACAO : error.message }, { status: colunaAusente(error) ? 409 : 400 })
   if (!criado?.id) return NextResponse.json({ error: 'O contrato não foi criado.' }, { status: 500 })
 
@@ -275,7 +287,7 @@ export async function POST(req: NextRequest) {
   return NextResponse.json({
     ok: true, id: criado.id,
     message: b.forma === 'fatura'
-      ? `Contrato criado em rascunho. Ative para começar: a primeira fatura sairia em ${primeira}.`
+      ? `Contrato criado em rascunho. Ative para começar: a primeira fatura sairia em ${dataComDiaDaSemana(primeira)}.`
       : 'Contrato criado em rascunho. Mande o contrato (DocuSign) e o link do débito ao cliente.',
   })
 }
@@ -340,7 +352,7 @@ export async function PATCH(req: NextRequest) {
       created_by: plano.created_by || auth.userId, updated_at: new Date().toISOString(),
     }).eq('id', plano.id)
     if (error) return NextResponse.json({ error: error.message }, { status: 500 })
-    return NextResponse.json({ ok: true, message: `Contrato ativo: a primeira fatura sai em ${proxima}, com vencimento ${vencimentoDaCobranca(proxima, plano.due_days)}.` })
+    return NextResponse.json({ ok: true, message: `Contrato ativo: a primeira fatura sai em ${dataComDiaDaSemana(proxima)}, com vencimento ${dataComDiaDaSemana(vencimentoDaCobranca(proxima, plano.due_days))}.` })
   }
 
   // ── Pausar / retomar ──

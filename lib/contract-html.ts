@@ -5,7 +5,7 @@
 import { FREQ_LABEL, type Frequency } from '@/lib/plans'
 import { barraDoRelatorio, META_RELATORIO, escaparHtml } from '@/lib/relatorio-barra'
 import { fmtUS } from '@/lib/format'
-import { porPeriodo } from '@/lib/contrato-unico'
+import { porPeriodo, reguaPorExtenso } from '@/lib/contrato-unico'
 import { primeiraCobranca, ehIntervalo } from '@/lib/contrato-recorrente'
 import { FIRM } from '@/lib/firma'
 
@@ -74,10 +74,15 @@ export function montarContratoHtml(params: {
   const ref = plan.start_date ? primeiraCobranca(diaCobranca, String(plan.start_date).slice(0, 10))
     : plan.next_charge_date ? String(plan.next_charge_date).slice(0, 10) : null
   const mesAnual = ref ? Number(ref.slice(5, 7)) - 1 : null
-  const quandoPt = iv === 'quarterly' ? `no ${diaPorExtenso(diaCobranca, 'pt')}, a cada três meses`
+  // Semanal e quinzenal: o dia do mês não existe neles; a régua é o dia da
+  // semana do início, e o contrato diz a data que a fixa (reguaPorExtenso).
+  const semanalPt = reguaPorExtenso(plan, 'pt'), semanalEn = reguaPorExtenso(plan, 'en')
+  const quandoPt = semanalPt ? semanalPt
+    : iv === 'quarterly' ? `no ${diaPorExtenso(diaCobranca, 'pt')}, a cada três meses`
     : iv === 'annual' ? `uma vez por ano, no ${diaPorExtenso(diaCobranca, 'pt')}${mesAnual !== null ? ` de ${MES_PT[mesAnual]}` : ''}`
     : `todo ${diaPorExtenso(diaCobranca, 'pt')} de cada mês`
-  const quandoEn = iv === 'quarterly' ? `on the ${diaPorExtenso(diaCobranca, 'en')}, every three months`
+  const quandoEn = semanalEn ? semanalEn
+    : iv === 'quarterly' ? `on the ${diaPorExtenso(diaCobranca, 'en')}, every three months`
     : iv === 'annual' ? `once a year, on ${mesAnual !== null ? `${MES_EN[mesAnual]} ` : 'the '}${diaPorExtenso(diaCobranca, 'en')}`
     : `on the ${diaPorExtenso(diaCobranca, 'en')} of every month`
   const cobrancaPt = porFatura

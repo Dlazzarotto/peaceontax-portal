@@ -106,7 +106,9 @@ eq('mensal', valorMensalEquivalente(350, 'monthly'), 350)
 eq('trimestral divide por 3', valorMensalEquivalente(300, 'quarterly'), 100)
 eq('anual divide por 12', valorMensalEquivalente(1200, 'annual'), 100)
 eq('centavo arredondado', valorMensalEquivalente(100, 'quarterly'), 33.33)
-eq('intervalo desconhecido conta como mensal', valorMensalEquivalente(50, 'weekly'), 50)
+// 'weekly' era o exemplo de intervalo desconhecido ate o semanal existir
+// (12/2026); o caso continua com um intervalo que nao existe.
+eq('intervalo desconhecido conta como mensal', valorMensalEquivalente(50, 'daily'), 50)
 
 // ── O Stripe ──
 eq('mensal no Stripe', recorrenciaDoStripe('monthly'), { interval: 'month', interval_count: 1 })

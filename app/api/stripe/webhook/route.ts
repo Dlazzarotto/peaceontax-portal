@@ -53,7 +53,7 @@ import { marcarAchEmTransito, limparAchEmTransito, faturaDaSessaoAch } from '@/l
 import { filtroDeRecebimento, lancarRecebimentoStripe } from '@/lib/recebimento-stripe'
 import { assinaturaDaInvoice, planoDaInvoice, intentDaInvoice, dataDaCompetencia, emissaoDaInvoice, vencimentoDaInvoice, pagaForaDoStripe, motivoDaFalha } from '@/lib/stripe-invoice'
 import { mensagensDaFalha, novaTentativa } from '@/lib/aviso-de-falha'
-import { linhasDaMensalidade, rotuloDoPeriodo } from '@/lib/contrato-unico'
+import { linhasDaMensalidade, rotuloDoPeriodo, competenciaDoPeriodo } from '@/lib/contrato-unico'
 
 export const runtime = 'nodejs'
 
@@ -1260,8 +1260,8 @@ async function cancelarAssinaturaDuplicada(
   await db.from('plan_alerts').insert({
     plan_id: plano.id, client_id: plano.client_id, type: 'assinatura_duplicada',
     message: cancelou
-      ? `O cliente concluiu o cadastro do débito duas vezes em ${plano.description || 'um serviço mensal'}: a segunda assinatura (${duplicada}) foi CANCELADA no Stripe e vale a primeira (${plano.stripe_subscription_id}). Confira se não houve cobrança em dobro.`
-      : `🛑 Duas assinaturas ativas para ${plano.description || 'um serviço mensal'}: ${plano.stripe_subscription_id} e ${duplicada}. NÃO consegui cancelar a segunda — cancele no painel do Stripe, senão o cliente é cobrado em dobro.`,
+      ? `O cliente concluiu o cadastro do débito duas vezes em ${plano.description || 'um serviço recorrente'}: a segunda assinatura (${duplicada}) foi CANCELADA no Stripe e vale a primeira (${plano.stripe_subscription_id}). Confira se não houve cobrança em dobro.`
+      : `🛑 Duas assinaturas ativas para ${plano.description || 'um serviço recorrente'}: ${plano.stripe_subscription_id} e ${duplicada}. NÃO consegui cancelar a segunda — cancele no painel do Stripe, senão o cliente é cobrado em dobro.`,
   }).then(() => null, () => null)
 }
 
@@ -1581,7 +1581,10 @@ async function garantirFaturaDaMensalidade(
   db: ReturnType<typeof adminDb>, plan: any, invoice: Stripe.Invoice,
 ): Promise<{ id: string; number: string; total: number; paid_total: number; mesRef: string; recemCriada: boolean } | null> {
   const d = dataDaCompetencia(invoice)
-  const competencia = `${d.toISOString().slice(0, 7)}-01`
+  // A chave do período, pela MESMA função da rotina diária: no semanal e no
+  // quinzenal é a data do período, senão a segunda cobrança do mês acharia a
+  // fatura da primeira e o dinheiro dela passaria por "já recebido".
+  const competencia = competenciaDoPeriodo(d.toISOString().slice(0, 10), plan.billing_interval)
   // O período que a cobrança cobre: no trimestral, "out a dez de 2026" — só
   // o mês fazia o cliente ler o trimestre como mensalidade.
   const mesRef = rotuloDoPeriodo(competencia, plan.billing_interval)
@@ -1613,7 +1616,7 @@ async function garantirFaturaDaMensalidade(
   const { data: num, error: numErr } = await db.rpc('next_invoice_number', { p_kind: 'invoice' })
   if (numErr || !num) { console.error('Numeração da mensalidade:', numErr); return null }
 
-  const descricao = `${plan.description || 'Serviço mensal'} — ${mesRef}`
+  const descricao = `${plan.description || 'Serviço recorrente'} — ${mesRef}`
   const { data: inv, error: invErr } = await db.from('invoices').insert({
     client_id: plan.client_id,
     doc_type: 'invoice',
