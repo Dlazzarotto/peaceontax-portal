@@ -55,6 +55,8 @@ import { encerrarParcelamento } from '@/lib/parcelamento'
 import { PAGA_ANTES_DO_AGENDAMENTO } from '@/lib/parcela-stripe'
 import { entradaDoPedido } from '@/lib/entrada-parcelamento'
 import { podeReceberNoParcelamento } from '@/lib/recebimento-parcelado'
+import { podeAbrirFatura } from '@/lib/escopo-faturas'
+import { quemConsulta } from '@/lib/escopo-faturas-servidor'
 import { createClient } from '@supabase/supabase-js'
 
 export const dynamic = 'force-dynamic'
@@ -115,7 +117,7 @@ export async function GET() {
       // found", e a aba de Parcelamentos não abria. Aqui a fatura é a de
       // ORIGEM do parcelamento: invoice_id. A chave da resposta continua
       // `invoices` (o hint só desambigua), então o map abaixo não muda.
-      .select('id, client_id, invoice_id, status, total, entry_pct, entry_amount, frequency, installments, installment_amount, paid_installments, next_charge_date, stripe_session_id, created_at, description, clients(name, business_name), invoices!invoice_id(number, total, paid_total, status)')
+      .select('id, client_id, invoice_id, status, total, entry_pct, entry_amount, frequency, installments, installment_amount, paid_installments, next_charge_date, stripe_session_id, created_at, description, clients(name, business_name), invoices!invoice_id(number, total, paid_total, status, created_by)')
       .eq('kind', 'installment')
       // Os SEM fatura também: são os parcelamentos do módulo antigo de
       // orçamentos (Quotes). Com a aba de Planos fora da ficha do cliente,
@@ -137,6 +139,11 @@ export async function GET() {
     clientesOcultos(auth),
   ])
   if (escopo.erro) return NextResponse.json({ error: escopo.erro }, { status: 500 })
+  // Abrir a fatura do parcelamento (conferir, imprimir) tem o MESMO alcance
+  // da lista de faturas e da impressão (`podeAbrirFatura`): a tela recebe a
+  // resposta pronta e só desenha o link para quem a rota de impressão deixa.
+  const quem = await quemConsulta(db, auth.userId, perms)
+  if ('erro' in quem) return NextResponse.json({ error: quem.erro }, { status: 500 })
 
   if (errPlanos) {
     return NextResponse.json({
@@ -191,6 +198,11 @@ export async function GET() {
       // "Receber parcela" na própria linha: a MESMA pergunta que faz o quadro
       // de recebimento tratar a fatura como parcelada (lib/recebimento-parcelado.ts).
       saldo: round2(Number(p.invoices?.total) - Number(p.invoices?.paid_total)),
+      // O que falta pagar é o SALDO da fatura: total menos o recebido, com a
+      // entrada ainda não paga dentro. O parcelamento antigo, sem fatura, não
+      // tem saldo para mostrar (null, e a tela diz "—").
+      faltaPagar: p.invoice_id && p.invoices ? round2(Number(p.invoices.total) - Number(p.invoices.paid_total)) : null,
+      podeAbrirFatura: !!p.invoice_id && !!p.invoices && podeAbrirFatura(quem, { created_by: p.invoices.created_by }),
       podeReceber: podeReceberNoParcelamento({
         status: p.status, temFatura: !!p.invoice_id, statusDaFatura: p.invoices?.status,
         saldo: round2(Number(p.invoices?.total) - Number(p.invoices?.paid_total)),

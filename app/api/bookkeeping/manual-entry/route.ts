@@ -63,6 +63,8 @@ export async function POST(req: NextRequest) {
   if (!(await canAccessClient(auth, clientId))) return NextResponse.json({ error: 'Sem acesso' }, { status: 403 })
   if (!accountId) return NextResponse.json({ error: 'Escolha a conta bancária.' }, { status: 400 })
   if (!date) return NextResponse.json({ error: 'Informe a data.' }, { status: 400 })
+  // O ano do Banking sai daqui (fiscal_year): data em outro formato não teria ano.
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(date))) return NextResponse.json({ error: 'Data inválida (use o calendário).' }, { status: 400 })
   if (!String(description || '').trim()) return NextResponse.json({ error: 'Descreva o lançamento.' }, { status: 400 })
   if (!String(category || '').trim()) return NextResponse.json({ error: 'Escolha a conta contábil.' }, { status: 400 })
 
@@ -97,6 +99,12 @@ export async function POST(req: NextRequest) {
     account_id: accountId,
     source: 'manual',
     tx_date: date,
+    // O seletor de ano do Banking filtra por fiscal_year. Sem ele, o
+    // lançamento manual só aparecia em "Todos os anos" — com o ano escolhido
+    // (a tela abre no ano corrente), sumia de toda aba e dos cartões das
+    // contas, enquanto o P&L e o Balanço (que filtram pela data) o contavam.
+    // Era o único caminho que gravava sem ano; as importações sempre gravaram.
+    fiscal_year: Number(String(date).slice(0, 4)),
     description: String(description).trim().slice(0, 500),
     amount: valor,
     category: String(category).trim(),

@@ -15,23 +15,24 @@
 //
 // Todo texto que vem do banco sai escapado: o payee nasce da descrição do
 // extrato e o nome do cliente é digitado por ele no aceite do convite.
+//
+// CADA LINHA ABRE O QUE A COMPÕE (decisão do sócio, 12/2026: "todos os
+// relatórios clicáveis"): o payee, o cliente, o prestador do 1099 e os avisos
+// com valor (sem payee, cartão) levam a /api/bookkeeping/vendors/detalhe. A
+// conta é de lib/relatorio-fornecedores.ts (e do 1099, lib/relatorio-1099.ts),
+// e a leitura de lib/relatorio-fornecedores-servidor.ts — o detalhe lê e conta
+// pelos mesmos, então a soma dele é o número da linha.
 
 import { NextRequest, NextResponse } from 'next/server'
 import { barraDoRelatorio, escaparHtml, META_RELATORIO, voltarDosRelatoriosContabeis } from '@/lib/relatorio-barra'
 import { idDaFirma } from '@/lib/caixa-firma'
-import { apurar1099, ehContaDeDespesa, formularioDoPedido, FORMULARIOS_1099,
-         type Formulario1099, type Linha1099 } from '@/lib/relatorio-1099'
-import { colunaAusente } from '@/lib/caixa-firma'
-import { periodoDosParametros, periodoDeAno, anoDe, rotuloDoPeriodo } from '@/lib/periodo-relatorio'
-import { todasAsLinhas } from '@/lib/paginar'
+import { apurar1099, FORMULARIOS_1099, type Formulario1099, type Linha1099 } from '@/lib/relatorio-1099'
+import { periodoDosParametros, anoDe, rotuloDoPeriodo } from '@/lib/periodo-relatorio'
+import { agruparFornecedores, periodoDoRelatorio, hrefDoDetalheDeFornecedor, dinheiro, type AlvoDoDetalhe } from '@/lib/relatorio-fornecedores'
+import { lerLancamentosDoRelatorio, lerBaseDo1099 } from '@/lib/relatorio-fornecedores-servidor'
 import { getAuth, canAccessClient, serviceDb } from '@/lib/api-auth'
 import { getUser } from '@/lib/supabase-server'
-
-const FIRM = {
-  name: 'Peace on Tax Corp',
-  address: '75 Pleasant St Suite 119, Malden, MA 02148',
-  phone: '(833) 732-2327',
-}
+import { FIRM } from '@/lib/firma'
 
 export const dynamic = 'force-dynamic'
 
@@ -44,7 +45,7 @@ export async function GET(req: NextRequest) {
   const pedido = periodoDosParametros(k => sp.get(k))
   if (!clientId || !pedido) return NextResponse.json({ error: 'clientId e período (from/to ou year) obrigatórios' }, { status: 400 })
   // 1099 é por ano-calendário (lei): o período livre vira o ano do FIM dele
-  const { de, ate } = report === '1099' ? periodoDeAno(anoDe(pedido.ate)) : pedido
+  const { de, ate } = periodoDoRelatorio(report, pedido)
   const rotulo = rotuloDoPeriodo(de, ate)
   // Acesso: equipe (com permissão neste cliente) OU o próprio cliente business, pelo portal
   let isClient = false
@@ -63,76 +64,38 @@ export async function GET(req: NextRequest) {
   const { data: client } = await db.from('clients')
     .select('name, business_name').eq('id', clientId).single()
 
-  // Por DATA (fiscal_year nasce dela) e em páginas de 1000: `.limit(10000)`
-  // parava em mil sem avisar — e o 1099 saía com fornecedor FALTANDO.
-  const { data: txs, error: errTxs } = await todasAsLinhas<any>(() =>
-    db.from('bank_transactions')
-      .select('payee, category, amount, account_id, description')
-      .eq('client_id', clientId)
-      .gte('tx_date', de).lte('tx_date', ate)
-      .in('status', ['approved', 'reviewed']))
+  // Pelo leitor comum (o detalhe lê por ele): por DATA e em páginas de 1000.
+  const { data: txs, error: errTxs } = await lerLancamentosDoRelatorio(db, clientId, de, ate)
   // Consulta que falha não vira "No categorized payments" — isso é uma afirmação.
   if (errTxs) return NextResponse.json({ error: `Relatório não gerado — falhou ao ler os lançamentos: ${errTxs.message}` }, { status: 500 })
 
-  // Agrega por payee — saídas (vendors) e entradas (customers) separadas
-  const byPayee: Record<string, { total: number; count: number; cats: Set<string> }> = {}
-  const byCustomer: Record<string, { total: number; count: number }> = {}
-  let noPayeeTotal = 0, noPayeeCount = 0
-  for (const t of (txs || [])) {
-    const val = Number(t.amount)
-    const amt = Math.abs(val)
-    if (val > 0) {
-      if (t.payee) {
-        if (!byCustomer[t.payee]) byCustomer[t.payee] = { total: 0, count: 0 }
-        byCustomer[t.payee].total += amt
-        byCustomer[t.payee].count++
-      }
-      continue
-    }
-    if (!t.payee) { noPayeeTotal += amt; noPayeeCount++; continue }
-    if (!byPayee[t.payee]) byPayee[t.payee] = { total: 0, count: 0, cats: new Set() }
-    byPayee[t.payee].total += amt
-    byPayee[t.payee].count++
-    if (t.category) byPayee[t.payee].cats.add(t.category)
-  }
-  const customers = Object.entries(byCustomer)
-    .map(([payee, v]) => ({ payee, total: v.total, count: v.count }))
-    .sort((a, b) => b.total - a.total)
-
-  const vendors = Object.entries(byPayee)
-    .map(([payee, v]) => ({ payee, total: v.total, count: v.count, cats: Array.from(v.cats) }))
-    .sort((a, b) => b.total - a.total)
+  // Saídas por fornecedor, entradas por cliente, saídas sem payee à parte —
+  // a mesma conta que o detalhe de cada linha refaz (lib/relatorio-fornecedores.ts).
+  const { fornecedores: vendors, clientes: customers, semPayee } = agruparFornecedores(txs)
+  const noPayeeTotal = semPayee.total, noPayeeCount = semPayee.count
 
   // ── 1099: as contas marcadas no plano e quais contas do cliente são cartão
   let apuracao: ReturnType<typeof apurar1099> | null = null
-  const contas1099: { name: string; form: Formulario1099 }[] = []
+  let contas1099: { name: string; form: Formulario1099 }[] = []
   if (report === '1099') {
-    const [{ data: cats, error: errCats }, { data: contasBanco, error: errContas }] = await Promise.all([
-      db.from('bookkeeping_categories').select('name, kind, form_1099').not('form_1099', 'is', null),
-      db.from('bank_accounts').select('id, type').eq('client_id', clientId),
-    ])
-    if (errCats) {
-      return colunaAusente(errCats)
-        ? NextResponse.json({ error: 'O 1099 por conta precisa da migração sql/plano-de-contas-1099-v1.sql. Rode no SQL Editor e abra o relatório de novo.' }, { status: 409 })
-        : NextResponse.json({ error: `Relatório não gerado — falhou ao ler o plano de contas: ${errCats.message}` }, { status: 500 })
-    }
-    // Sem as contas do cliente não dá para separar o cartão: o 1099 sairia
-    // com pagamento que não vai nele. Falhar é melhor que errar.
-    if (errContas) return NextResponse.json({ error: `Relatório não gerado — falhou ao ler as contas do cliente: ${errContas.message}` }, { status: 500 })
-    const formularioDaConta: Record<string, Formulario1099> = {}
-    for (const c of (cats || []) as any[]) {
-      const f = formularioDoPedido(c.form_1099)
-      if (f && ehContaDeDespesa(c.kind)) { formularioDaConta[c.name] = f; contas1099.push({ name: c.name, form: f }) }
-    }
-    contas1099.sort((a, b) => a.form.localeCompare(b.form) || a.name.localeCompare(b.name))
+    const base = await lerBaseDo1099(db, clientId)
+    if ('erro' in base) return NextResponse.json({ error: base.erro }, { status: base.status })
+    contas1099 = base.contas1099
     apuracao = apurar1099({
-      lancamentos: txs || [], formularioDaConta, ano: anoDe(ate),
-      contasDeCartao: ((contasBanco || []) as any[]).filter(a => a.type === 'credit_card').map(a => a.id),
+      lancamentos: txs, formularioDaConta: base.formularioDaConta, ano: anoDe(ate),
+      contasDeCartao: base.contasDeCartao,
     })
   }
 
+  // O detalhe de cada linha: o período PEDIDO vai na URL (o 1099 converte de
+  // novo no servidor), para a volta cair no mesmo relatório.
+  const daLinha = (alvo: AlvoDoDetalhe) => escaparHtml(hrefDoDetalheDeFornecedor({ clientId, de: pedido.de, ate: pedido.ate }, alvo))
+  const link = (alvo: AlvoDoDetalhe, texto: string) => `<a class="det" href="${daLinha(alvo)}">${texto}</a>`
+
   const displayName = client?.business_name || client?.name || ''
-  const money = (n: number) => `$${n.toFixed(2)}`
+  // O MESMO formato do detalhe que cada valor abre ($14,000.00): com "$14000.00"
+  // aqui e "$14,000.00" lá, quem confere a linha compara dois textos diferentes.
+  const money = dinheiro
   const dinheiroInteiro = (n: number) => `$${n.toLocaleString('en-US')}`
   const esc = escaparHtml
   // O que a linha precisa dizer para quem prepara decidir: quanto do total
@@ -146,7 +109,7 @@ export async function GET(req: NextRequest) {
     return partes.length ? `<div class="nota">${partes.join(' · ')}</div>` : ''
   }
   const linhas1099 = (lista: Linha1099[], destaque: boolean) => lista.map(l => `<tr${destaque ? ' class="k1099"' : ''}>
-      <td><b>${esc(l.prestador)}</b>${notaDaLinha(l)}</td>
+      <td><b><a class="det" href="${daLinha({ report: '1099', linha: { tipo: 'prestador', formulario: l.formulario, prestador: l.prestador } })}">${esc(l.prestador)}</a>${destaque ? '' : ` · ${l.formulario}`}</b>${notaDaLinha(l)}</td>
       <td>${l.contas.map(c => `<span class="badge">${esc(c)}</span>`).join('')}</td>
       <td class="r" style="font-weight:400">${money(l.pago)}</td>
       <td class="r" style="font-weight:400">${l.devolvido ? `-${money(l.devolvido)}` : '—'}</td>
@@ -163,15 +126,15 @@ export async function GET(req: NextRequest) {
     const lista = apuracao!.candidatos.filter(l => l.formulario === f)
     return lista.length ? `
   <h3>⚠️ Form 1099-${f} candidates</h3>
-  <table>${cabecalho1099}${linhas1099(lista, true)}</table>` : ''
+  <div class="rolagem"><table>${cabecalho1099}${linhas1099(lista, true)}</table></div>` : ''
   }).join('')}
   ${apuracao.candidatos.length ? '' : `<p style="color:#6a7a9a; font-size:13px; margin-top:10px">No payee reached ${dinheiroInteiro(apuracao.limite)} in the accounts marked for 1099.</p>`}
   ${apuracao.abaixoDoLimite.length ? `
   <h3>Below the threshold (no 1099 required)</h3>
-  <table>${cabecalho1099}${linhas1099(apuracao.abaixoDoLimite.map(l => ({ ...l, prestador: `${l.prestador} · ${l.formulario}` })), false)}</table>` : ''}
-  ${apuracao.foraDoFormulario.cartao > 0 ? `<div class="warn">💳 ${money(apuracao.foraDoFormulario.cartao)} was paid by credit card in the 1099 accounts. Card payments are not reported on 1099-NEC/MISC: the card processor reports them on Form 1099-K.</div>` : ''}
+  <div class="rolagem"><table>${cabecalho1099}${linhas1099(apuracao.abaixoDoLimite, false)}</table></div>` : ''}
+  ${apuracao.foraDoFormulario.cartao > 0 ? `<div class="warn">💳 ${link({ report: '1099', linha: { tipo: 'cartao' } }, money(apuracao.foraDoFormulario.cartao))} was paid by credit card in the 1099 accounts. Card payments are not reported on 1099-NEC/MISC: the card processor reports them on Form 1099-K.</div>` : ''}
   ${apuracao.plataformaNoTotal > 0 ? `<div class="warn">📱 ${money(apuracao.plataformaNoTotal)} of the totals above was paid through PayPal, Venmo or Cash App from a bank account, and it is included. A personal transfer (friends &amp; family) gets no Form 1099-K from the platform, so the 1099 is the payer's to file. The exception is a payment to a business profile or marked “goods &amp; services”: the platform reports it on Form 1099-K, and it must not go on the 1099-NEC/MISC. The bank statement does not show which one it was — check the payment type in the app and take those out before filing.</div>` : ''}
-  ${apuracao.semPrestador.lancamentos > 0 ? `<div class="warn">📌 ${apuracao.semPrestador.lancamentos} payment(s) totaling ${money(apuracao.semPrestador.total)} in the 1099 accounts have no payee identified${
+  ${apuracao.semPrestador.lancamentos > 0 ? `<div class="warn">📌 ${apuracao.semPrestador.lancamentos} payment(s) totaling ${link({ report: '1099', linha: { tipo: 'sem-prestador' } }, money(apuracao.semPrestador.total))} in the 1099 accounts have no payee identified${
     apuracao.semPrestador.viaPlataforma ? ` (${apuracao.semPrestador.viaPlataforma} through PayPal, Venmo or Cash App: the bank statement does not name who received the transfer)` : ''}. Identify the payee, or a 1099 may be missed.</div>` : ''}
   ${apuracao.candidatos.length ? '<div class="warn">Collect Form W-9 from these payees and confirm the entity type. Corporations are generally exempt, except for attorney fees and medical payments. Verify amounts before filing.</div>' : ''}`
 
@@ -206,8 +169,14 @@ export async function GET(req: NextRequest) {
   .nota { font-size:11px; font-weight:400; color:#5a4a10; margin-top:2px; }
   .warn { margin-top:14px; background:#fff7e0; border:1px solid #e8c46a; border-radius:8px; padding:10px 14px; font-size:12.5px; color:#7a5a10; }
   .foot { margin-top:32px; padding-top:10px; border-top:1px solid #000; text-align:center; font-size:11px; line-height:1.6; }
+  a.det { color:inherit; text-decoration:none; border-bottom:1px dotted #777; }
+  a.det:hover { border-bottom-style:solid; }
+  .dica { font-size:11.5px; color:#555; text-align:center; margin:-14px 0 14px; }
+  /* No celular a tabela larga rola sozinha; a página não vai para o lado */
+  .rolagem { overflow-x:auto; -webkit-overflow-scrolling:touch; }
+  @media (max-width: 600px) { body { padding:12px; } .sheet { padding:16px 0; } }
   ${barra.css}
-  @media print { body { background:#fff; padding:0; } .sheet { box-shadow:none; } }
+  @media print { body { background:#fff; padding:0; } .sheet { box-shadow:none; } .rolagem { overflow:visible; } .so-tela { display:none !important; } a.det { border:none; } }
 </style></head><body>
   <div class="timbre">
     <img src="https://peaceontax-portal.vercel.app/logo.png" alt="Peace on Tax Corp" />
@@ -221,29 +190,30 @@ ${barra.html}
 <div class="sheet">
   <h1>${esc(displayName)}</h1>
   <h2>${report === '1099' ? '1099 Report' : 'Vendor / Payee Report'} — ${rotulo} (cash basis, payments only)</h2>
+  <p class="dica so-tela">Click a payee or an amount to see the entries behind it.</p>
 
   ${secao1099}
 
   ${report === 'vendors' ? `<h3>All Vendors by Total Paid</h3>
-  <table>
+  <div class="rolagem"><table>
     <tr><th>Payee</th><th>Categories</th><th style="text-align:right">Total Paid</th><th style="text-align:right">Payments</th></tr>
     ${vendors.map(v => `<tr>
-      <td>${esc(v.payee)}</td>
+      <td>${link({ report: 'vendors', linha: { tipo: 'fornecedor', payee: v.payee } }, esc(v.payee))}</td>
       <td>${v.cats.map(c => `<span class="badge">${esc(c)}</span>`).join('')}</td>
       <td class="r">${money(v.total)}</td><td class="r" style="font-weight:400">${v.count}</td>
     </tr>`).join('') || '<tr><td colspan="4" style="color:#9aaab0">No categorized payments with payee yet.</td></tr>'}
-  </table>
+  </table></div>
 
   ` : ''}
 
   ${report === 'vendors' && customers.length ? `
   <h3>💰 Customers by Total Received (money in)</h3>
-  <table>
+  <div class="rolagem"><table>
     <tr><th>Customer</th><th style="text-align:right">Total Received</th><th style="text-align:right">Payments</th></tr>
-    ${customers.map(c => `<tr><td>${esc(c.payee)}</td><td class="r">${money(c.total)}</td><td class="r" style="font-weight:400">${c.count}</td></tr>`).join('')}
-  </table>` : ''}
+    ${customers.map(c => `<tr><td>${link({ report: 'vendors', linha: { tipo: 'cliente', payee: c.payee } }, esc(c.payee))}</td><td class="r">${money(c.total)}</td><td class="r" style="font-weight:400">${c.count}</td></tr>`).join('')}
+  </table></div>` : ''}
 
-  ${report === 'vendors' && noPayeeCount > 0 ? `<div class="warn">📌 ${noPayeeCount} payment(s) totaling ${money(noPayeeTotal)} have no payee identified — run "Categorizar pendentes" to extract payees, or fill manually.</div>` : ''}
+  ${report === 'vendors' && noPayeeCount > 0 ? `<div class="warn">📌 ${noPayeeCount} payment(s) totaling ${link({ report: 'vendors', linha: { tipo: 'sem-payee' } }, money(noPayeeTotal))} have no payee identified — run "Categorizar pendentes" to extract payees, or fill manually.</div>` : ''}
 
   <div class="foot">${FIRM.name} &middot; ${FIRM.address} &middot; ${FIRM.phone}<br>Prepared · Generated ${new Date().toLocaleDateString('en-US',{ timeZone:'America/New_York', month:'long', day:'numeric', year:'numeric' })} · Internal working document — verify before filing</div>
 </div>

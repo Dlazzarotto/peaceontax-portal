@@ -34,7 +34,8 @@ import Stripe from 'stripe'
 import { parcelamentoVivo, encerrarParcelamento } from '@/lib/parcelamento'
 import { achEmTransito, diasEmTransito } from '@/lib/ach-transito'
 import { corteDeHoje, dataDaFirma } from '@/lib/dia-da-firma'
-import { decidirConsulta, janelaViva, statusDaSituacao, ehSituacao, type NivelFinanceiro } from '@/lib/escopo-faturas'
+import { decidirConsulta, podeAbrirFatura, statusDaSituacao, ehSituacao, type NivelFinanceiro } from '@/lib/escopo-faturas'
+import { quemConsulta } from '@/lib/escopo-faturas-servidor'
 
 export const dynamic = 'force-dynamic'
 
@@ -48,21 +49,13 @@ export async function GET(req: NextRequest) {
   const sp = req.nextUrl.searchParams
   const db = serviceDb()
 
-  // Janela de consulta ampliada viva? Lê o ESTADO gravado
-  // (/api/billing/consulta). Consulta que falha NÃO vira "sem janela",
-  // senão quem acabou de ser autorizado seria trancado e concluiria que a
-  // senha não pegou.
-  let autorizado = false
-  {
-    const { data: janela, error: errJanela } = await db.from('invoice_query_audit')
-      .select('expira_em').eq('performed_by', auth.userId)
-      .gt('expira_em', new Date().toISOString())
-      .order('expira_em', { ascending: false }).limit(1).maybeSingle()
-    if (errJanela && !/does not exist|not find/i.test(errJanela.message || '')) {
-      return NextResponse.json({ error: `Não foi possível ler a autorização de consulta: ${errJanela.message}` }, { status: 500 })
-    }
-    autorizado = !!janela && janelaViva(janela.expira_em)
-  }
+  // Quem consulta: o nível, a concessão e a janela de consulta ampliada viva
+  // (/api/billing/consulta). A leitura é a de lib/escopo-faturas-servidor.ts,
+  // a MESMA da impressão e da aba Parcelamentos. Consulta que falha NÃO vira
+  // "sem janela", senão quem acabou de ser autorizado seria trancado.
+  const quem = await quemConsulta(db, auth.userId, perms)
+  if ('erro' in quem) return NextResponse.json({ error: quem.erro }, { status: 500 })
+  const autorizado = quem.autorizado
   // O SÓCIO é o único sem limite — é a regra, e ela vale literalmente.
   const semLimite = perms.nivel === 'owner'
 
@@ -86,8 +79,8 @@ export async function GET(req: NextRequest) {
     // janela: bastaria o id para ver qualquer fatura da carteira. O escopo
     // aqui é o MESMO da lista — sem isso, a tela nova pediria autorização e
     // o id continuaria entregando a fatura de qualquer um.
-    const minha = doc.created_by === auth.userId
-    if (!semLimite && !minha && !perms.verTodasFaturas && !autorizado) {
+    // A regra é UMA (lib/escopo-faturas.ts), a mesma da impressão.
+    if (!podeAbrirFatura(quem, doc)) {
       return NextResponse.json({
         error: 'Esta fatura é de outra pessoa. Ver fatura de outro emissor precisa de autorização de gerente ou sócio, com motivo.',
         precisaAutorizacaoDeConsulta: true,

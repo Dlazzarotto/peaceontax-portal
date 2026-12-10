@@ -238,6 +238,26 @@ Vêm da seção 2 da especificação. Toda mudança de código precisa respeitá
   O `?id=` respeita o MESMO escopo: fechar a lista e deixar o id aberto é
   fechar a porta e esquecer a janela. 40 casos em
   `testes/escopo-faturas.mts`; a auditoria confere os quatro elos.
+  **Abrir UMA fatura é uma regra só, em três portas** (`podeAbrirFatura`;
+  a janela é lida por `quemConsulta` de `lib/escopo-faturas-servidor.ts`):
+  a edição pelo `?id=`, a IMPRESSÃO e a aba Parcelamentos. A impressão
+  (`/api/billing/print`) não conferia nada além de "é da equipe" — com o id,
+  imprimia-se qualquer fatura da carteira, inclusive a de empresa que o
+  assistente não pode abrir — e punha texto do banco cru no HTML (o nome do
+  cliente é digitado por ele no convite). Agora confere `canAccessClient` e
+  `podeAbrirFatura` ANTES de ler itens e pagamentos, e escapa tudo: a
+  auditoria tem uma lista FECHADA do que pode ser interpolado ali, e
+  interpolação nova fora dela falha. A aba Parcelamentos recebe pronto
+  `podeAbrirFatura` (o link do número da fatura só nasce com ele; sem ele, 🔒
+  e a explicação de como liberar) e `faltaPagar` (o saldo da fatura, total
+  menos o recebido — a mesma conta da coluna Saldo e da impressão). Na
+  fatura impressa, o parcelamento termina em "Falta pagar", a parcela
+  `canceled` sai "cancelada" e, com parcela em aberto, o rodapé diz
+  "conforme o parcelamento" — o `due_date` da fatura parcelada é o da 1ª
+  parcela. 52 casos em `testes/escopo-faturas.mts`; oito conferências na
+  auditoria, sabotadas de 16 jeitos; 31 conferências contra o build de
+  produção (sócio, gerente com e sem `verTodasFaturas`, janela viva e
+  vencida, assistente, cliente) e 10 na tela.
 - **Dado de cliente tem uma porta só: `/api/clients/profile`**, com
   `editarCliente` + senha da própria pessoa + motivo, gravando
   `previous_state`/`new_state` em `client_audit`. `/api/clients/[id]` PATCH
@@ -1467,6 +1487,89 @@ Vêm da seção 2 da especificação. Toda mudança de código precisa respeitá
   conta com extrato e Plaid duplicados no mesmo período sai com o caixa
   dobrado (é o caso da sobreposição ainda a conferir). Fornecedores, 1099 e
   Detalhe por conta seguem com o timbre.
+- **O Balanço é clicável por linha — só sócio e gerente, e o detalhe é a
+  MESMA conta** (decisão do sócio, 11/2026; `detalharLinha` em
+  `lib/balanco.ts`, `lib/balanco-detalhe.ts`, `lib/balanco-servidor.ts`, rota
+  `/api/bookkeeping/balance-sheet/detalhe`). Origem: "Transactions Awaiting
+  Review −2,698.18" no Balanço de 12/31/2025 com o Banking dizendo "Para
+  revisar: 0" — as duas telas contam coisas diferentes (o Banking: o ano do
+  seletor, por `fiscal_year`, cartões só das contas ATIVAS, abas
+  `pending`/`auto`; o Balanço: tudo até a data, de qualquer conta e situação)
+  e não havia como ver QUAIS eram. Cada linha (conta bancária e cartão, sem
+  conta, conta do plano, Retained Earnings, fila) abre os lançamentos que a
+  compõem; o Net Income abre o P&L do ano. **Uma definição**: `montarBalanco`
+  e `detalharLinha` saem de `prepararLivro` e de `destinoNoBalanco` (onde a
+  perna do plano cai) — a auditoria recusa `ladoNoBalanco`/`STATUS_DO_LIVRO`
+  dentro das duas. **Um leitor**: as duas rotas leem por `lerLivroDoBalanco`
+  (lido de outro jeito — sem `reconciliation_id`, só as contas ativas —, o
+  detalhe somaria outro número), e a rota ainda confere o detalhe contra o
+  Balanço montado (`valorDaLinhaNoBalanco`, `detalheFecha`): o que não bate
+  não sai. **Quem pode é por NÍVEL** (`podeDetalharBalanco`: owner e manager;
+  não é chave de `perms`, não se concede a uma pessoa): o Balanço só desenha
+  o link para quem pode — o cliente no portal e o assistente veem sem link —
+  e a rota pergunta de novo, ANTES de ler o livro. A conta bancária mostra a
+  referência de saldo, o que veio depois e o que soma por cima (manual não
+  conciliado); o Retained Earnings, as cinco partes — a ponta sem par lista
+  só o que sobra do pareamento (mesmo valor e sinal oposto, até 7 dias; outra
+  conta antes da mesma, o mais próximo antes), e o total é o líquido de TODOS
+  (o pareamento é só para mostrar; é ali que aparece pagamento em dobro); a
+  fila diz, por lançamento, onde ele está no Banking (`ondeEstaNoBanking`).
+  Conta do plano se compara pelo nome SEM espaço nas pontas, como
+  `linhasDasContas` agrupa a linha que se vê. 93 casos em
+  `testes/balanco-detalhe.mts` (varredura: em 300 Balanços aleatórios, toda
+  linha abre no número dela); 12 conferências na auditoria, sabotadas de 18
+  jeitos; 32 conferências no build de produção (sócio, gerente, assistente e
+  cliente). **E o lançamento manual não gravava `fiscal_year`** — o único
+  gravador que não gravava —, e o seletor de ano do Banking filtra por ele:
+  com o ano escolhido, o manual sumia das abas e dos cartões, enquanto o P&L
+  e o Balanço (pela data) o contavam. Agora grava, e recusa data fora de
+  `YYYY-MM-DD`; a auditoria exige `fiscal_year` em todo gravador de
+  `bank_transactions` e recusa gravador novo fora da lista.
+  `sql/lancamentos-ano-fiscal-v1.sql` preenche o ano que falta e só LISTA o
+  ano diferente da data (trocar ano gravado muda onde o Banking mostra —
+  decide gente); testada no PG 16 com as colunas inteiras e em texto.
+- **Todo relatório é clicável, e o detalhe é a MESMA conta, lida pelo MESMO
+  leitor** (decisão do sócio, 12/2026: "todos os relatórios, TODOS,
+  clicáveis"; `lib/relatorios-financeiro.ts` + `-servidor.ts`, rota
+  `/api/billing/reports/detalhe`; `lib/relatorio-fornecedores.ts` +
+  `-servidor.ts`, rota `/api/bookkeeping/vendors/detalhe`; `classificar1099`,
+  `lancamentosDo1099` e `valorDaLinha1099` em `lib/relatorio-1099.ts`). O
+  desenho é o do Balanço clicável: relatório e detalhe leem pelo leitor
+  ÚNICO (nenhum `.from(` nas rotas), o detalhe é a agregação do relatório no
+  subconjunto da linha, e a rota recalcula a linha e compara ANTES de
+  desenhar — não bateu, 500 (`naoConfere`); a linha que saiu do relatório,
+  404. A célula só vira link com `href` (`Celula`), escapado; o número da
+  fatura abre `/api/billing/print`, que confere quem pode. **Acesso**: o
+  detalhe do Financeiro é do sócio (`verRelatorios`, conferido antes de
+  ler); o de Fornecedores e 1099, de quem abre o relatório (equipe com
+  `canAccessClient`, cliente empresa pelo portal), na mesma ordem. O
+  contrato não é soma: o detalhe dele mostra o "Mensal" da linha e as
+  faturas que gerou (`plan_id`); o parcelamento abre a FATURA. Quatro
+  defeitos que a leitura única expôs e fechou: **(1)** os seis do
+  Financeiro não paginavam (o PostgREST corta em mil) e três descartavam o
+  erro — `lerTudo` pagina por `id` e, se a tabela do painel não tiver `id`,
+  faz UMA leitura contada e recusa quando vem menos que o contado; por isso
+  o `id` só entra no `select` de tabela que comprovadamente o tem (o de
+  `invoice_items` não pede: com ele, a leitura contada falharia junto);
+  **(2)** o mês do recebimento era `received_at.slice(0, 7)`, UTC —
+  `diaDoRecebimento`/`mesDoRecebimento` usam o dia do escritório, e data só
+  com o dia não passa por fuso; **(3)** "a receber" do parcelamento era
+  `(parcelas − pagas) × valor da parcela`, que ignora entrada não paga e
+  pagamento parcial — `restanteDoParcelamento` é o saldo da fatura
+  (`invoices!invoice_id(total, paid_total)`), no relatório e no painel;
+  **(4)** o 1099 comparava `type === 'credit_card'` e o cartão do QuickBooks
+  (`credit`) entrava no NEC — agora `ehCartao`. Os contratos saem do mais
+  novo ao mais antigo no empate (a ordem de sempre; a paginação lê por
+  `id`). Tabela larga fica em `.rolagem`: rola no celular, `overflow:
+  visible` na impressão (a página não vai para o lado — antes, todo
+  relatório do Financeiro ia). Fornecedores e 1099 formatam por `dinheiro`,
+  o mesmo do detalhe. 64 + 63 + 78 casos em `testes/relatorios-financeiro.mts`,
+  `relatorio-fornecedores.mts` e `relatorio-1099.mts` (varreduras: nenhuma
+  linha abre noutro número); 17 conferências na auditoria, sabotadas de 38
+  jeitos; 70 conferências no build de produção contra o PostgREST simulado
+  (todos os links de todos os relatórios, 1.400 lançamentos, 1.104
+  recebimentos, tabela sem `id`, leitura que falha, HTML do banco e os
+  quatro perfis), mais o PDF e a largura no celular.
 - **Orçamento mora no Financeiro, e quem se paga é a FATURA** (decisão do
   sócio). A aba Quotes da ficha (tabela `quotes`, link de pagamento próprio)
   saiu: o dinheiro dela entrava fora do livro — sem `invoice_payments`, sem
@@ -2044,6 +2147,14 @@ middleware.ts        controle de acesso por rota
   a segunda compra entra — migração, os três importadores e o Plaid. Decisão
   do sócio. As recusadas até lá voltam com uma sincronização do começo
   (cursor apagado): a gravação é idempotente pelo `plaid_tx_id`.
+- **"Incluir lançamento" da Conciliação nunca funcionou** (achado em
+  11/2026, ao testar o lançamento manual). `components/ReconcileTab.tsx`
+  manda o pedido a `/api/bookkeeping/manual-entry` SEM `password`, e a rota
+  exige a senha (princípio 3): a resposta é sempre "Confirme com a sua senha
+  para lançar manualmente.", e o quadro não tem onde digitá-la. O lançamento
+  manual só funciona pelo Banking, que pede a senha. O conserto é o campo de
+  senha no quadro da conciliação — e decidir se pede também o motivo, como o
+  princípio 3 manda e a rota ainda não pede.
 - **Renomear uma conta que vem do Plaid cria OUTRA na sincronização
   seguinte.** `lib/plaid-sync.ts` acha a conta pelo NOME (`upsert` com
   `onConflict: 'client_id,name'`, o nome sendo "<instituição> <conta>
@@ -2054,6 +2165,12 @@ middleware.ts        controle de acesso por rota
   fecha os dois é amarrar pela `plaid_account_id` (coluna nova, migração, a
   sincronização e o caminho de quem já está conectado); a trava provisória é
   recusar renomear conta do Plaid. Decisão do sócio.
+- **Recebimento com data só de dia cairia no dia anterior**
+  (`/api/billing/payments`, POST): `received_at` é
+  `new Date(b.receivedAt).toISOString()`, e `'2026-03-31'` vira meia-noite
+  UTC — 20h do dia 30 em Malden, o mês errado no relatório. Latente: nenhuma
+  tela manda `receivedAt` (conferido em 12/2026). Quem passar a mandar
+  converte pelo dia do escritório (`lib/dia-da-firma.ts`).
 - Avisos de lint `react-hooks/exhaustive-deps` e `no-img-element`: conhecidos,
   não bloqueiam.
 - **Consulta de faturas além do dia** (`lib/escopo-faturas.ts`,
@@ -2068,6 +2185,21 @@ middleware.ts        controle de acesso por rota
   quem tem `verTodasFaturas` não deixa linha nenhuma. Também: pelo `?id=`
   a pessoa abre fatura PRÓPRIA de qualquer dia, sem autorização — a lista
   e o id não aplicam o mesmo corte de data.
+  **(d) O gerente é ilimitado na prática** (achado em 12/2026, ao testar a
+  aba Parcelamentos): `padraoDoNivel` dá `verTodasFaturas` ao gerente POR
+  NÍVEL (`lib/permissoes.ts`, desde 09/2026), e `decidirConsulta` deixa
+  passar quem a tem — contra a decisão de 10/2026 de que só o sócio é
+  ilimitado. Cada teste passa sozinho e eles se contradizem:
+  `testes/permissoes.mts` exige "gerente vê todas as faturas";
+  `testes/escopo-faturas.mts` monta o gerente com `verTodas: false` ("tratado
+  como qualquer um"). O commit do escopo não mexeu em `permissoes.ts`.
+  Decidir: o texto segue o código (o gerente vê tudo por nível) ou o código
+  segue o texto (`verTodasFaturas: nivel === 'owner'`, e o gerente abre a
+  janela com a própria senha) — o segundo tira acesso dos gerentes no dia em
+  que subir. **(e)** `concessoesDe` (`lib/staff-perms.ts`) engole o erro da
+  leitura (`if (error || !data) return {}`): uma concessão NEGATIVA (tirar
+  `receber` ou `verTodasFaturas` de um gerente) some quando a consulta falha,
+  e a pessoa volta a ter o que o nível dá.
 
 ## Como trabalhar aqui
 

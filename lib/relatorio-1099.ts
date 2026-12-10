@@ -147,6 +147,35 @@ export interface Apuracao1099 {
 const centavos = (v: unknown) => Math.round(Number(v) * 100)
 const dolares = (c: number) => Math.round(c) / 100
 
+/**
+ * Onde um lançamento cai no 1099 — UMA definição, que a apuração usa para
+ * somar e o detalhe de cada linha usa para listar (decisão do sócio, 12/2026:
+ * "todos os relatórios clicáveis"). null quando não entra: conta do plano sem
+ * a marca, ou valor zero. `valor` em centavos, com o sinal do livro.
+ */
+export type Classe1099 =
+  | { tipo: 'prestador'; chave: string; formulario: Formulario1099; nome: string; valor: number; viaCartao: boolean; viaPlataforma: boolean }
+  | { tipo: 'sem-prestador'; formulario: Formulario1099; valor: number; viaCartao: boolean; viaPlataforma: boolean }
+
+export function classificar1099(
+  l: Lancamento1099, formularioDaConta: Record<string, Formulario1099>, cartoes: Set<string>,
+): Classe1099 | null {
+  const formulario = l.category ? formularioDaConta[l.category] : undefined
+  if (!formulario) return null
+  const valor = centavos(l.amount)
+  if (!Number.isFinite(valor) || valor === 0) return null
+  const viaCartao = !!l.account_id && cartoes.has(l.account_id)
+  const nome = String(l.payee || '').trim()
+  const viaPlataforma = !viaCartao &&
+    (PLATAFORMA.test(String(l.description || '')) || PLATAFORMA.test(nome))
+  // Payee vazio, ou que é a própria plataforma: ninguém identificado.
+  if (!nome || PLATAFORMA.test(nome)) return { tipo: 'sem-prestador', formulario, valor, viaCartao, viaPlataforma }
+  return { tipo: 'prestador', chave: chaveDoPrestador(formulario, nome), formulario, nome, valor, viaCartao, viaPlataforma }
+}
+
+/** A chave do agrupamento: o formulário e o nome sem maiúscula, acento nem pontuação. */
+export const chaveDoPrestador = (formulario: Formulario1099, nome: string) => `${formulario}|${chaveDoNome(nome)}`
+
 export function apurar1099(p: {
   lancamentos: Lancamento1099[]
   /** Nome da conta do plano → formulário. Conta ausente não entra. */
@@ -167,43 +196,36 @@ export function apurar1099(p: {
   let semTotal = 0, semLancamentos = 0, semPlataforma = 0, foraCartao = 0
 
   for (const l of p.lancamentos || []) {
-    const formulario = l.category ? p.formularioDaConta[l.category] : undefined
-    if (!formulario) continue
-    const valor = centavos(l.amount)
-    if (!Number.isFinite(valor) || valor === 0) continue
-    const viaCartao = !!l.account_id && cartoes.has(l.account_id)
-    const nome = String(l.payee || '').trim()
-    const viaPlataforma = !viaCartao &&
-      (PLATAFORMA.test(String(l.description || '')) || PLATAFORMA.test(nome))
+    const k = classificar1099(l, p.formularioDaConta, cartoes)
+    if (!k) continue
 
-    // Payee vazio, ou que é a própria plataforma: ninguém identificado.
-    if (!nome || PLATAFORMA.test(nome)) {
-      if (viaCartao) foraCartao -= valor
-      else if (valor < 0) {
-        semTotal -= valor; semLancamentos++
-        if (viaPlataforma) semPlataforma++
+    if (k.tipo === 'sem-prestador') {
+      if (k.viaCartao) foraCartao -= k.valor
+      else if (k.valor < 0) {
+        semTotal -= k.valor; semLancamentos++
+        if (k.viaPlataforma) semPlataforma++
       }
       continue
     }
 
-    const chave = `${formulario}|${chaveDoNome(nome)}`
-    let g = grupos.get(chave)
+    let g = grupos.get(k.chave)
     if (!g) {
-      g = { formulario, pago: 0, devolvido: 0, porCartao: 0, platPago: 0, platDevolvido: 0,
+      g = { formulario: k.formulario, pago: 0, devolvido: 0, porCartao: 0, platPago: 0, platDevolvido: 0,
             pagamentos: 0, contas: new Set(), grafias: new Map() }
-      grupos.set(chave, g)
+      grupos.set(k.chave, g)
     }
-    g.grafias.set(nome, (g.grafias.get(nome) || 0) + 1)
+    g.grafias.set(k.nome, (g.grafias.get(k.nome) || 0) + 1)
     g.contas.add(l.category as string)
 
-    if (viaCartao) { g.porCartao -= valor; foraCartao -= valor; continue }
+    if (k.viaCartao) { g.porCartao -= k.valor; foraCartao -= k.valor; continue }
     // Saiu (ou voltou) pela conta bancária: entra, seja cheque, Zelle ou plataforma.
-    if (valor < 0) {
-      g.pago -= valor; g.pagamentos++
-      if (viaPlataforma) g.platPago -= valor
+    if (k.valor < 0) {
+      g.pagamentos++
+      g.pago -= k.valor
+      if (k.viaPlataforma) g.platPago -= k.valor
     } else {
-      g.devolvido += valor
-      if (viaPlataforma) g.platDevolvido += valor
+      g.devolvido += k.valor
+      if (k.viaPlataforma) g.platDevolvido += k.valor
     }
   }
 
@@ -238,4 +260,59 @@ export function apurar1099(p: {
     foraDoFormulario: { cartao: dolares(Math.max(0, foraCartao)) },
     plataformaNoTotal: dolares(listadas.reduce((s, l) => s + Math.round(l.porPlataforma * 100), 0)),
   }
+}
+
+// ── O detalhe de uma linha ───────────────────────────────────
+
+/** A linha do 1099 que se abre: um prestador num formulário, os pagamentos sem prestador, ou o cartão (fora). */
+export type LinhaDo1099 =
+  | { tipo: 'prestador'; formulario: Formulario1099; prestador: string }
+  | { tipo: 'sem-prestador' }
+  | { tipo: 'cartao' }
+
+/**
+ * Os lançamentos que compõem UMA linha do 1099, escolhidos pela MESMA
+ * classificação que somou (`classificar1099`), e a apuração só deles — que
+ * tem de dar o mesmo número que a linha (`valorDaLinha1099`). O prestador se
+ * acha pela chave (formulário e nome normalizado), então a linha abre com
+ * todas as grafias que ela soma.
+ */
+export function lancamentosDo1099<T extends Lancamento1099>(p: {
+  lancamentos: T[]
+  formularioDaConta: Record<string, Formulario1099>
+  contasDeCartao: Iterable<string>
+  ano: number
+}, alvo: LinhaDo1099): { lancamentos: (T & { classe: Classe1099 })[]; apuracao: Apuracao1099 } {
+  const cartoes = new Set(p.contasDeCartao)
+  const chave = alvo.tipo === 'prestador' ? chaveDoPrestador(alvo.formulario, alvo.prestador) : ''
+  const escolhidos: (T & { classe: Classe1099 })[] = []
+  for (const l of p.lancamentos || []) {
+    const k = classificar1099(l, p.formularioDaConta, cartoes)
+    if (!k) continue
+    // O que cada linha SOMA na apuração, e nada além: sem prestador conta só
+    // a saída pela conta bancária; o cartão, toda linha paga no cartão.
+    const entra = alvo.tipo === 'prestador' ? k.tipo === 'prestador' && k.chave === chave
+      : alvo.tipo === 'cartao' ? k.viaCartao
+      : k.tipo === 'sem-prestador' && !k.viaCartao && k.valor < 0
+    if (entra) escolhidos.push({ ...l, classe: k })
+  }
+  return {
+    lancamentos: escolhidos,
+    apuracao: apurar1099({ lancamentos: escolhidos, formularioDaConta: p.formularioDaConta, contasDeCartao: cartoes, ano: p.ano }),
+  }
+}
+
+/** O que o relatório mostra para a linha — null quando ela não aparece nele. */
+export function valorDaLinha1099(a: Apuracao1099, alvo: LinhaDo1099):
+  | { tipo: 'prestador'; linha: Linha1099 }
+  | { tipo: 'sem-prestador'; total: number; lancamentos: number; viaPlataforma: number }
+  | { tipo: 'cartao'; total: number }
+  | null {
+  if (alvo.tipo === 'prestador') {
+    const chave = chaveDoPrestador(alvo.formulario, alvo.prestador)
+    const linha = [...a.candidatos, ...a.abaixoDoLimite].find(l => chaveDoPrestador(l.formulario, l.prestador) === chave)
+    return linha ? { tipo: 'prestador', linha } : null
+  }
+  if (alvo.tipo === 'cartao') return a.foraDoFormulario.cartao > 0 ? { tipo: 'cartao', total: a.foraDoFormulario.cartao } : null
+  return a.semPrestador.lancamentos > 0 ? { tipo: 'sem-prestador', ...a.semPrestador } : null
 }
