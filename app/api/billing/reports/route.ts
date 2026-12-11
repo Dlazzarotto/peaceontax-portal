@@ -16,7 +16,8 @@
 // de fora do faturamento.
 
 import { janelaDaFirma, dataDaFirma } from '@/lib/dia-da-firma'
-import { ROTULO_DO_INTERVALO as INTERVALO } from '@/lib/contrato-recorrente'
+import { rotuloDoIntervalo } from '@/lib/contrato-recorrente'
+import { quandoCobra } from '@/lib/contrato-unico'
 import { NextRequest, NextResponse } from 'next/server'
 import { getAuth, serviceDb } from '@/lib/api-auth'
 import { permissoesFinanceiro, RECUSA } from '@/lib/billing-perms'
@@ -126,17 +127,17 @@ export async function GET(req: NextRequest) {
       const ST: Record<string, string> = { active: 'Ativo', paused: 'Pausado', payment_failed: 'Débito falhou', awaiting_entry: 'Aguardando entrada', awaiting_setup: 'Aguardando cadastro' }
       resumo = [
         { rotulo: 'Receita recorrente mensal (contratos ativos)', valor: money(dados.mrr) },
-        { rotulo: 'Contratos mensais ativos', valor: String(dados.ativosMensais) },
+        { rotulo: 'Contratos recorrentes ativos', valor: String(dados.ativosMensais) },
         { rotulo: 'Parcelas a receber', valor: money(dados.aReceber) },
       ]
       secoes = [
-        { titulo: 'Contratos recorrentes', colunas: [{ titulo: 'Cliente' }, { titulo: 'Serviço' }, { titulo: 'Situação' }, { titulo: 'Cobrança' }, { titulo: 'Dia', direita: true }, { titulo: 'Por cobrança', direita: true }, { titulo: 'Mensal', direita: true }],
+        { titulo: 'Contratos recorrentes', colunas: [{ titulo: 'Cliente' }, { titulo: 'Serviço' }, { titulo: 'Situação' }, { titulo: 'Cobrança' }, { titulo: 'Quando' }, { titulo: 'Por cobrança', direita: true }, { titulo: 'Mensal', direita: true }],
           linhas: dados.mensais.map((p: any) => [{ valor: p.cliente, href: hrefDoDetalhe(per, { report: 'recorrente', contrato: p.id }) },
-            p.description || (p.kind === 'bookkeeping' ? 'Bookkeeping' : 'Serviço mensal'), ST[p.status] || p.status,
-            `${INTERVALO[p.billing_interval as keyof typeof INTERVALO] || 'mensal'} · ${p.collection_method === 'fatura' ? 'fatura' : 'débito'}`,
-            String(p.due_day ?? 5), Number(p.monthly_amount || 0), p.mensal]),
+            p.description || (p.kind === 'bookkeeping' ? 'Bookkeeping' : 'Serviço recorrente'), ST[p.status] || p.status,
+            `${rotuloDoIntervalo(p.billing_interval)} · ${p.collection_method === 'fatura' ? 'fatura' : 'débito'}`,
+            quandoCobra(p), Number(p.monthly_amount || 0), p.mensal]),
           total: ['Total ativos', '', '', '', '', '', dados.mrr],
-          nota: '"Mensal" é o valor de cada cobrança dividido pelo intervalo: num trimestral, o do trimestre dividido por 3. É ele que soma a receita recorrente. O cliente abre as faturas que o contrato gerou.' },
+          nota: '"Mensal" é o valor de cada cobrança trazido para o mês: num trimestral, o do trimestre dividido por 3; num semanal, × 52 ÷ 12; num quinzenal, × 26 ÷ 12 (um mês não tem 4 semanas exatas). É ele que soma a receita recorrente. O cliente abre as faturas que o contrato gerou.' },
         { titulo: 'Parcelamentos', colunas: [{ titulo: 'Cliente' }, { titulo: 'Descrição' }, { titulo: 'Situação' }, { titulo: 'Parcelas', direita: true }, { titulo: 'Próxima', direita: true }, { titulo: 'A receber', direita: true }],
           linhas: dados.parcelados.map((p: any) => [{ valor: p.cliente, href: hrefDaFatura(p.invoice_id) }, p.description || '—', ST[p.status] || p.status,
             `${p.paid_installments || 0}/${p.installments}`, fmtUS(p.next_charge_date) || '—', p.restante]),

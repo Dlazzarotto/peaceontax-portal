@@ -149,7 +149,7 @@ export async function criarSessaoDoPlano(db: any, stripe: Stripe, plan: any, opt
           currency: 'usd',
           product_data: {
             name: plan.description || (plan.kind === 'monthly'
-              ? (lang === 'pt' ? 'Serviço mensal — Peace on Tax' : 'Monthly service — Peace on Tax')
+              ? (lang === 'pt' ? 'Serviço recorrente — Peace on Tax' : 'Recurring service — Peace on Tax')
               : (lang === 'pt' ? 'Bookkeeping mensal — Peace on Tax' : 'Monthly bookkeeping — Peace on Tax')),
           },
           unit_amount: Math.round(Number(plan.monthly_amount) * 100),

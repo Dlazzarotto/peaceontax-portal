@@ -15,7 +15,7 @@
 
 import { useEffect, useState } from 'react'
 import { money, fmtUS } from '@/lib/format'
-import { porPeriodo } from '@/lib/contrato-unico'
+import { porPeriodo, quandoCobra } from '@/lib/contrato-unico'
 
 export default function ContratosDoCliente({ clientId }: { clientId: string }) {
   const [contratos, setContratos] = useState<any[] | null>(null)
@@ -44,7 +44,7 @@ export default function ContratosDoCliente({ clientId }: { clientId: string }) {
       </h3>
       <p style={{ fontSize: 13.5, color: '#4a5a70', margin: '0 0 14px', lineHeight: 1.55 }}>
         Ficam num lugar só: o Financeiro → Contratos. Lá se cria, edita, ativa, pausa e encerra — por
-        fatura do sistema ou débito automático, mensal, trimestral ou anual. Parcelamento de fatura fica
+        fatura do sistema ou débito automático, semanal, quinzenal, mensal, trimestral ou anual. Parcelamento de fatura fica
         em Financeiro → Parcelamentos.
       </p>
       <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: 16 }}>
@@ -76,7 +76,7 @@ export default function ContratosDoCliente({ clientId }: { clientId: string }) {
               <div>
                 <div style={{ fontSize: 14, fontWeight: 700, color: '#0f2340' }}>{c.description}</div>
                 <div style={{ fontSize: 12.5, color: '#6a7a9a' }}>
-                  {c.collection_method === 'fatura' ? 'fatura' : 'débito'} · dia {c.due_day}
+                  {c.collection_method === 'fatura' ? 'fatura' : 'débito'} · {quandoCobra(c)}
                   {c.next_charge_date && !['concluído', 'encerrado'].includes(c.situacao) ? ` · próxima ${fmtUS(c.next_charge_date)}` : ''}
                 </div>
               </div>

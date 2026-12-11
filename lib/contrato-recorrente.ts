@@ -23,20 +23,49 @@
 
 import { dataDaFirma } from './dia-da-firma.ts'
 
-export const INTERVALOS = ['monthly', 'quarterly', 'annual'] as const
+// A lista vive AQUI e no CHECK `payment_plans_billing_interval_check` do
+// banco (sql/contrato-semanal-v1.sql); a auditoria confere que as duas batem.
+// Intervalo que a tela oferece e o banco recusa é contrato que não nasce.
+export const INTERVALOS = ['weekly', 'biweekly', 'monthly', 'quarterly', 'annual'] as const
 export type Intervalo = (typeof INTERVALOS)[number]
 
-/** Quantos meses cada intervalo anda. */
-export const MESES_DO_INTERVALO: Record<Intervalo, number> = {
+// SEMANAL E QUINZENAL ANDAM EM DIAS, não em meses (pedido do sócio, 12/2026).
+// Quinzenal é A CADA DUAS SEMANAS (14 dias), o mesmo `biweekly` do
+// parcelamento (lib/plans.ts) e o `week × 2` do Stripe — não "dia 1 e dia
+// 15", que o Stripe não repete sozinho e que muda de dia da semana a cada
+// cobrança. A régua é o DIA DA SEMANA do início: começou numa sexta, cobra
+// toda sexta (ou sexta sim, sexta não). O dia do mês não vale aqui.
+export const DIAS_DO_INTERVALO = { weekly: 7, biweekly: 14 } as const
+export type IntervaloEmDias = keyof typeof DIAS_DO_INTERVALO
+export type IntervaloEmMeses = Exclude<Intervalo, IntervaloEmDias>
+
+export function ehIntervaloEmDias(v: unknown): v is IntervaloEmDias {
+  return v === 'weekly' || v === 'biweekly'
+}
+
+/** Quantos meses cada intervalo MENSAL anda. */
+export const MESES_DO_INTERVALO: Record<IntervaloEmMeses, number> = {
   monthly: 1, quarterly: 3, annual: 12,
 }
 
+/** Cobranças num ano: é o que converte o valor de cada cobrança em receita
+ *  MENSAL (valor × cobranças por ano ÷ 12). 52 e 26, a convenção: o ano tem
+ *  52 semanas e um dia, e a 53ª cobrança de alguns anos não entra na média. */
+export const COBRANCAS_POR_ANO: Record<Intervalo, number> = {
+  weekly: 52, biweekly: 26, monthly: 12, quarterly: 4, annual: 1,
+}
+
 export const ROTULO_DO_INTERVALO: Record<Intervalo, string> = {
-  monthly: 'mensal', quarterly: 'trimestral', annual: 'anual',
+  weekly: 'semanal', biweekly: 'quinzenal', monthly: 'mensal', quarterly: 'trimestral', annual: 'anual',
 }
 
 export function ehIntervalo(v: unknown): v is Intervalo {
   return typeof v === 'string' && (INTERVALOS as readonly string[]).includes(v)
+}
+
+/** O rótulo para a tela; intervalo desconhecido é mensal, como em toda a régua. */
+export function rotuloDoIntervalo(v: unknown): string {
+  return ROTULO_DO_INTERVALO[ehIntervalo(v) ? v : 'monthly']
 }
 
 // O dia vai só até 28 de propósito: 29, 30 e 31 não existem em todo mês, e
@@ -67,9 +96,38 @@ function partes(data: string): { ano: number; mes: number; dia: number } | null 
   return { ano: Number(m[1]), mes: Number(m[2]), dia: Number(m[3]) }
 }
 
+/** Dias desde 1970-01-01. Conta em UTC, sobre a DATA: sem hora, não há
+ *  horário de verão para escorregar um dia. */
+function numeroDoDia(data: string): number | null {
+  const p = partes(data)
+  if (!p) return null
+  const t = Date.UTC(p.ano, p.mes - 1, p.dia)
+  // 2026-02-31 viraria 03/03 em silêncio: data que não existe não é régua.
+  return new Date(t).getUTCDate() === p.dia ? Math.round(t / 86400000) : null
+}
+const dataDoNumero = (n: number) => new Date(n * 86400000).toISOString().slice(0, 10)
+
+/**
+ * A régua em DIAS (semanal, quinzenal): o início e cada `passo` dias depois.
+ * A primeira ocorrência DEPOIS de hoje — a mesma pergunta de `proximaCobranca`.
+ * Conta direta, sem laço: contrato antigo não vira laço longo na requisição.
+ */
+function proximaNaReguaEmDias(inicio: string, passo: number, hoje: string): string {
+  const h = numeroDoDia(hoje)
+  // Início ilegível não tem dia da semana para seguir: a régua parte de hoje.
+  const a = numeroDoDia(inicio) ?? h
+  if (a === null) return String(hoje || '').slice(0, 10)
+  if (h === null || a > h) return dataDoNumero(a)
+  return dataDoNumero(a + (Math.floor((h - a) / passo) + 1) * passo)
+}
+
 /**
  * A PRIMEIRA ocorrência do contrato: o dia escolhido, no mês do início —
  * ou no mês seguinte, se o início já passou desse dia.
+ *
+ * Só nos intervalos em MESES. No semanal e no quinzenal a primeira é o
+ * próprio início (a régua é o dia da semana dele) — quem precisa da data
+ * pergunta a `proximaCobranca`, que sabe os dois.
  */
 export function primeiraCobranca(dia: number, inicio: string): string {
   const d = diaValido(dia)
@@ -85,6 +143,9 @@ export function primeiraCobranca(dia: number, inicio: string): string {
  *
  * Hoje é o dia do ESCRITÓRIO. "Depois", e não "a partir de": se a data de
  * hoje é o dia da cobrança, ela já é de hoje — a próxima é a seguinte.
+ *
+ * No semanal e no quinzenal o `dia` (do mês) não vale: a régua é o início e
+ * cada 7 ou 14 dias depois.
  */
 export function proximaCobranca(
   dia: number,
@@ -92,6 +153,7 @@ export function proximaCobranca(
   intervalo: Intervalo = 'monthly',
   hoje: string = dataDaFirma(),
 ): string {
+  if (ehIntervaloEmDias(intervalo)) return proximaNaReguaEmDias(inicio, DIAS_DO_INTERVALO[intervalo], hoje)
   const n = MESES_DO_INTERVALO[ehIntervalo(intervalo) ? intervalo : 'monthly']
   const d = diaValido(dia)
   const primeira = primeiraCobranca(d, inicio)

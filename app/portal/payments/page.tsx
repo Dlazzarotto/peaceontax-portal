@@ -10,7 +10,7 @@
 import { useState, useEffect } from 'react'
 import { useSearchParams } from 'next/navigation'
 import { fmtUS, money } from '@/lib/format'
-import { porPeriodo } from '@/lib/contrato-unico'
+import { porPeriodo, quandoCobra } from '@/lib/contrato-unico'
 
 const T: Record<string, any> = {
   en: {
@@ -27,7 +27,7 @@ const T: Record<string, any> = {
     msgCancelled: 'Payment was not completed. You can try again whenever you want.',
     msgEntry: 'Down payment received. The installments will be debited automatically on the agreed dates.',
     msgSetup: 'Payment method saved. Nothing was charged now; debits start on the agreed date.',
-    msgSub: 'Automatic monthly payment set up. The first charge is on the agreed day.',
+    msgSub: 'Automatic payment set up. The first charge is on the agreed date.',
     planOn: 'Automatic debit is set up — the installments are charged on the scheduled dates.',
     planWait: 'Sign the agreement above to set up the automatic debit.',
     signByEmail: 'Sign using the DocuSign e-mail you received.',
@@ -56,7 +56,7 @@ const T: Record<string, any> = {
     msgCancelled: 'O pagamento não foi concluído. Você pode tentar de novo quando quiser.',
     msgEntry: 'Entrada recebida. As parcelas serão debitadas automaticamente nas datas combinadas.',
     msgSetup: 'Forma de pagamento cadastrada. Nada foi cobrado agora; os débitos começam na data combinada.',
-    msgSub: 'Débito mensal cadastrado. A primeira cobrança é no dia combinado.',
+    msgSub: 'Débito automático cadastrado. A primeira cobrança é na data combinada.',
     planOn: 'Débito automático cadastrado — as parcelas são cobradas nas datas do cronograma.',
     planWait: 'Assine o contrato acima para cadastrar o débito automático.',
     signByEmail: 'Assine pelo e-mail do DocuSign que você recebeu.',
@@ -85,7 +85,7 @@ const T: Record<string, any> = {
     msgCancelled: 'El pago no se completó. Puede intentar de nuevo cuando quiera.',
     msgEntry: 'Anticipo recibido. Las cuotas se debitarán automáticamente en las fechas acordadas.',
     msgSetup: 'Forma de pago registrada. No se cobró nada ahora; los débitos empiezan en la fecha acordada.',
-    msgSub: 'Débito mensual registrado. El primer cobro es el día acordado.',
+    msgSub: 'Débito automático registrado. El primer cobro es en la fecha acordada.',
     planOn: 'Débito automático registrado — las cuotas se cobran en las fechas del cronograma.',
     planWait: 'Firme el contrato de arriba para registrar el débito automático.',
     signByEmail: 'Firme con el correo de DocuSign que recibió.',
@@ -176,7 +176,7 @@ export default function PaymentsPage() {
   const linha = { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' as const, padding: '12px 14px', borderRadius: 10, background: '#f8faff', border: '1px solid #e2e8f4', marginBottom: 8 }
   const rotuloPlano = (p: any) => p.kind === 'installment'
     ? `${p.description || 'Installments'} — ${p.installments}× ${money(p.installment_amount)}`
-    : `${p.description || 'Recurring service'} — ${money(p.monthly_amount)}${porPeriodo(p.billing_interval, 'en')}, day ${p.due_day ?? 5}`
+    : `${p.description || 'Recurring service'} — ${money(p.monthly_amount)}${porPeriodo(p.billing_interval, 'en')}, ${quandoCobra(p, 'en')}`
 
   return (
     <div>

@@ -14,7 +14,8 @@ import { dataDaFirma } from '@/lib/dia-da-firma'
 import { rotulosDoCatalogo } from '@/lib/catalogo-precos'
 import { entradaDoPedido, tetoDaEntrada } from '@/lib/entrada-parcelamento'
 import ContratoItens, { LINHA_VAZIA, type LinhaDoContrato } from '@/components/ContratoItens'
-import { porPeriodo } from '@/lib/contrato-unico'
+import { porPeriodo, quandoCobra } from '@/lib/contrato-unico'
+import { ehIntervaloEmDias, rotuloDoIntervalo, type Intervalo } from '@/lib/contrato-recorrente'
 import { ROTULO_DA_SITUACAO, type SituacaoFiltro } from '@/lib/escopo-faturas'
 import { formatar as formatarCodigo, formatoValido as codigoBemFormado,
          relogio, segundosRestantes, MINUTOS_DE_VIDA } from '@/lib/codigo-autorizacao'
@@ -168,7 +169,7 @@ export default function BillingPage() {
   // cliente, e um padrão errado passaria calado.
   const [cForma, setCForma] = useState<'' | 'fatura' | 'debito'>('')
   const [cKind, setCKind] = useState<'monthly' | 'bookkeeping'>('monthly')
-  const [cIntervalo, setCIntervalo] = useState<'monthly' | 'quarterly' | 'annual'>('monthly')
+  const [cIntervalo, setCIntervalo] = useState<Intervalo>('monthly')
   const [cInicio, setCInicio] = useState('')
   const [cTx, setCTx] = useState('100'); const [cExcedente, setCExcedente] = useState('1.25')
   // O contrato é o molde de uma fatura: linhas, desconto e prazo.
@@ -1513,17 +1514,28 @@ export default function BillingPage() {
                 <select value={cKind === 'bookkeeping' ? 'monthly' : cIntervalo} disabled={cKind === 'bookkeeping'}
                   onChange={e => setCIntervalo(e.target.value as any)}
                   title={cKind === 'bookkeeping' ? 'Bookkeeping é mensal: a franquia de transações é por mês.' : ''}
-                  style={{ ...inp, width: 140, cursor: 'pointer' }}>
+                  style={{ ...inp, width: 230, cursor: 'pointer' }}>
+                  <option value="weekly">semanal</option>
+                  <option value="biweekly">quinzenal (a cada 2 semanas)</option>
                   <option value="monthly">mensal</option>
                   <option value="quarterly">trimestral</option>
                   <option value="annual">anual</option>
                 </select>
-                <label style={{ fontSize: 13.5, color: '#4A5A70' }}>
-                  Dia{' '}
-                  {/* Até 28 de propósito: 29, 30 e 31 não existem em todo mês. */}
-                  <input type="number" min={1} max={28} value={cDia} onChange={e => setCDia(e.target.value)}
-                    style={{ ...inp, width: 80 }} />
-                </label>
+                {/* No semanal e no quinzenal o dia do MÊS não existe: a régua é o
+                    dia da semana do início (lib/contrato-recorrente.ts). Mostrar o
+                    campo ali seria pedir um número que nada usa. */}
+                {cKind !== 'bookkeeping' && ehIntervaloEmDias(cIntervalo) ? (
+                  <span style={{ fontSize: 13.5, color: '#2D3278', fontWeight: 700 }}>
+                    {quandoCobra({ billing_interval: cIntervalo, start_date: cInicio || dataDaFirma() })}
+                  </span>
+                ) : (
+                  <label style={{ fontSize: 13.5, color: '#4A5A70' }}>
+                    Dia{' '}
+                    {/* Até 28 de propósito: 29, 30 e 31 não existem em todo mês. */}
+                    <input type="number" min={1} max={28} value={cDia} onChange={e => setCDia(e.target.value)}
+                      style={{ ...inp, width: 80 }} />
+                  </label>
+                )}
                 <label style={{ fontSize: 13.5, color: '#4A5A70' }}>
                   Início{' '}
                   <input type="date" value={cInicio} onChange={e => setCInicio(e.target.value)}
@@ -1545,7 +1557,8 @@ export default function BillingPage() {
                 )}
               </div>
               <div style={{ fontSize: 11.5, color: '#9AAAB0', marginTop: 6 }}>
-                A régua é ancorada no início: um trimestral que começa em 10/jan cobra jan · abr · jul · out.
+                A régua é ancorada no início: um trimestral que começa em 10/jan cobra jan · abr · jul · out;
+                {' '}um semanal que começa numa sexta cobra toda sexta, e o quinzenal, sexta sim, sexta não.
               </div>
 
               {/* As linhas do acordo. O total é a soma menos o desconto — um
@@ -1586,7 +1599,7 @@ export default function BillingPage() {
               return (
               <table style={{ width: '100%', borderCollapse: 'collapse' as const, minWidth: 820 }}>
                 <thead><tr>
-                  {['Cliente', 'Serviço', 'Valor', 'Cobrança', 'Dia', 'Próxima', 'Situação', ''].map(h => (
+                  {['Cliente', 'Serviço', 'Valor', 'Cobrança', 'Quando', 'Próxima', 'Situação', ''].map(h => (
                     <th key={h} style={{ textAlign: 'left', padding: '9px 10px', fontSize: 11, fontWeight: 800,
                       color: '#6A7A9A', textTransform: 'uppercase' as const, borderBottom: '1px solid #E2E8F4', whiteSpace: 'nowrap' as const }}>{h}</th>
                   ))}
@@ -1627,11 +1640,11 @@ export default function BillingPage() {
                           ? <span style={{ color: '#2D3278', fontWeight: 700 }}>fatura</span>
                           : <span style={{ color: '#1A6B4A', fontWeight: 700 }}>débito</span>}
                         <div style={{ fontSize: 11.5, color: '#9AAAB0' }}>
-                          {pl.billing_interval === 'quarterly' ? 'trimestral' : pl.billing_interval === 'annual' ? 'anual' : 'mensal'}
+                          {rotuloDoIntervalo(pl.billing_interval)}
                           {pl.collection_method === 'fatura' ? ` · vence em ${Number(pl.due_days) || 0} dia(s)` : ''}
                         </div>
                       </td>
-                      <td style={{ padding: '10px', fontSize: 13.5 }}>{pl.due_day ?? '—'}</td>
+                      <td style={{ padding: '10px', fontSize: 13.5 }}>{quandoCobra(pl)}</td>
                       <td style={{ padding: '10px', fontSize: 13.5, whiteSpace: 'nowrap' as const }}>
                         {pl.next_charge_date && vivo ? dataUS(pl.next_charge_date) : '—'}
                         {pl.vencimento && vivo && (
@@ -2458,8 +2471,8 @@ export default function BillingPage() {
             <div style={{ fontWeight: 800, color: '#0f2340', fontSize: 17 }}>Editar contrato</div>
             <div style={{ fontSize: 13.5, color: '#6A7A9A', margin: '2px 0 10px' }}>
               {editando.cliente} · {editando.collection_method === 'fatura' ? 'fatura' : 'débito'}
-              {' · '}{editando.billing_interval === 'quarterly' ? 'trimestral' : editando.billing_interval === 'annual' ? 'anual' : 'mensal'}
-              {' · dia '}{editando.due_day}
+              {' · '}{rotuloDoIntervalo(editando.billing_interval)}
+              {' · '}{quandoCobra(editando)}
             </div>
             {/* O que acontece depende de onde o contrato está: dizer ANTES de
                 salvar é o que evita a surpresa depois. */}

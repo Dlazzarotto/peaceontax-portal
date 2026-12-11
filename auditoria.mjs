@@ -3107,6 +3107,85 @@ titulo('CONTRATO RECORRENTE NUM LUGAR SO (payment_plans)')
             'a entrada paga no Stripe nao e conferida (ou nao fica registrada) antes de desistir: o cliente ouviria que nada foi cobrado')
     else ok('Proposta antiga so se desiste depois de perguntar ao Stripe')
   }
+
+  // 11. SEMANAL e QUINZENAL (decisao do socio, 12/2026). A regua anda em
+  //     DIAS a partir do inicio, o periodo da fatura e a DATA (nao o mes) e
+  //     a tela diz "toda sexta-feira", nao "dia 5". Cada elo abaixo e um
+  //     defeito que acontece calado se ele se perder.
+  {
+    const problemas = []
+    // a) A lista do modulo e a do CHECK do banco sao a MESMA. Vale a migracao
+    //    mais recente que recria o CHECK; sem nenhuma, a conferencia perdeu a
+    //    ancora -- FALHA, nao "lista vazia confere".
+    const modIv = ler('lib/contrato-recorrente.ts')
+    const noModulo = ((modIv.match(/export const INTERVALOS = \[([^\]]*)\]/) || [])[1] || '')
+      .match(/'[a-z]+'/g)?.map(s => s.slice(1, -1)).sort() || []
+    const dirSqlC = join(raiz, 'sql')
+    const versoesC = existsSync(dirSqlC)
+      ? readdirSync(dirSqlC).filter(f => /^contrato-semanal-v\d+\.sql$/.test(f))
+          .sort((a, b) => Number(a.match(/v(\d+)/)[1]) - Number(b.match(/v(\d+)/)[1]))
+          .filter(f => /add constraint payment_plans_billing_interval_check\s+check \(billing_interval in \(/.test(readFileSync(join(dirSqlC, f), 'utf8')))
+      : []
+    const sqlIv = versoesC.length ? readFileSync(join(dirSqlC, versoesC[versoesC.length - 1]), 'utf8') : ''
+    const blocoIv = (sqlIv.match(/add constraint payment_plans_billing_interval_check\s+check \(billing_interval in \(([^)]*)\)\)/) || [])[1]
+    const noSqlIv = blocoIv ? (blocoIv.match(/'[a-z]+'/g) || []).map(s => s.slice(1, -1)).sort() : null
+    if (!noModulo.length) problemas.push('INTERVALOS nao encontrado em lib/contrato-recorrente.ts -- ancora perdida')
+    else if (noSqlIv === null) problemas.push('o CHECK de billing_interval nao foi achado em sql/contrato-semanal-v*.sql -- ancora perdida')
+    else if (JSON.stringify(noModulo) !== JSON.stringify(noSqlIv))
+      problemas.push(`INTERVALOS (${noModulo.join(',')}) e o CHECK (${noSqlIv.join(',')}) divergem -- a tela ofereceria o que o banco recusa`)
+    if (!noModulo.includes('weekly') || !noModulo.includes('biweekly')) problemas.push('semanal ou quinzenal saiu da lista')
+
+    // b) A regua do semanal e em DIAS, antes de qualquer conta de mes.
+    if (!/if \(ehIntervaloEmDias\(intervalo\)\) return proximaNaReguaEmDias\(inicio, DIAS_DO_INTERVALO\[intervalo\], hoje\)/.test(modIv))
+      problemas.push('proximaCobranca nao desvia o semanal/quinzenal para a regua em dias')
+
+    // c) O PERIODO da fatura tem UMA definicao: competenciaDoPeriodo. Com o
+    //    mes como chave, a 2a sexta do mes bateria na 1a: a rotina contaria
+    //    "ja emitida" e pularia a semana; o webhook acharia a fatura da 1a
+    //    semana e trataria o debito da 2a como ja recebido.
+    const cu = ler('lib/contrato-unico.ts')
+    if (!/export function competenciaDoPeriodo\(/.test(cu)) problemas.push('competenciaDoPeriodo sumiu de lib/contrato-unico.ts')
+    if (!/competencia: competenciaDoPeriodo\(data, plano\.billing_interval\)/.test(cu)) problemas.push('decidirEmissao nao usa competenciaDoPeriodo')
+    if (!/const competencia = competenciaDoPeriodo\(d\.toISOString\(\)\.slice\(0, 10\), plan\.billing_interval\)/.test(ler('app/api/stripe/webhook/route.ts')))
+      problemas.push('o webhook monta a competencia da mensalidade por conta propria')
+    const chaveDoMes = []
+    for (const arq of [...arquivos(join(raiz, 'app'), ['.ts', '.tsx']), ...arquivos(join(raiz, 'lib'), ['.ts'])]) {
+      const n = (semComent(readFileSync(arq, 'utf8')).match(/slice\(0, ?7\)\}-01`/g) || []).length
+      const permitido = rel(arq) === 'lib/contrato-unico.ts' ? 1 : 0
+      if (n > permitido) chaveDoMes.push(rel(arq))
+    }
+    if (chaveDoMes.length) problemas.push(`competencia pelo mes montada fora de competenciaDoPeriodo: ${chaveDoMes.join(', ')}`)
+
+    // d) "Quando cobra" sai de quandoCobra em toda tela e relatorio; o dia do
+    //    mes cru diria "dia 5" de um contrato que cobra toda sexta.
+    const telasIv = ['app/dashboard/billing/page.tsx', 'components/ContratosDoCliente.tsx', 'app/portal/payments/page.tsx',
+                     'app/api/billing/reports/route.ts', 'app/api/billing/reports/detalhe/route.ts']
+    for (const a of telasIv) {
+      const t = ler(a)
+      if (!t) problemas.push(`${a} nao encontrado -- ancora perdida`)
+      else if (!/quandoCobra\(/.test(t)) problemas.push(`${a} nao usa quandoCobra`)
+      else if (/\.due_day\b/.test(t)) problemas.push(`${a} mostra o dia do mes cru (due_day)`)
+    }
+    if (!/const semanalPt = reguaPorExtenso\(plan, 'pt'\), semanalEn = reguaPorExtenso\(plan, 'en'\)/.test(ler('lib/contract-html.ts')))
+      problemas.push('o contrato do DocuSign nao diz a regua do semanal (diria "todo dia N")')
+
+    // e) O aviso de debito do semanal sem ancora nao cai no dia do MES.
+    if (!/if \(ehIntervaloEmDias\(iv\) && !inicio\) continue\s*\n\s*const prox = iv === 'monthly' \|\| !inicio/.test(ler('lib/billing-reminders.ts')))
+      problemas.push('o aviso de debito do semanal sem inicio cairia no dia do mes')
+
+    // f) A rota recusa intervalo desconhecido (nao vira mensal calado), traduz
+    //    a recusa do banco antes da migracao e mantem o bookkeeping mensal (a
+    //    franquia de transacoes e por mes).
+    const rotaC = ler('app/api/billing/contratos/route.ts')
+    if (!/if \(b\.interval !== undefined && !ehIntervalo\(b\.interval\)\)/.test(rotaC)) problemas.push('intervalo desconhecido vira mensal calado')
+    if (!/if \(error && intervaloRecusadoPeloBanco\(error\)\) return NextResponse\.json\(\{ error: MIGRACAO_SEMANAL \}/.test(rotaC))
+      problemas.push('a recusa do banco antes da migracao nao aponta sql/contrato-semanal-v1.sql')
+    if (!/if \(kind === 'bookkeeping' && intervalo !== 'monthly'\)/.test(rotaC)) problemas.push('bookkeeping deixou de ser so mensal')
+
+    problemas.length
+      ? falta('Contrato semanal e quinzenal: regua em dias, uma fatura por semana, "quando" por extenso', problemas.join(' · '))
+      : ok('Contrato semanal e quinzenal: regua em dias, uma fatura por semana, "quando" por extenso')
+  }
 }
 
 titulo('RELATORIOS: O P&L SO COM RESULTADO E O VOLTAR PARA A TELA DE ORIGEM')

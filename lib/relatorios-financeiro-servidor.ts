@@ -78,14 +78,14 @@ export async function lerRecorrente(db: Db) {
     // Do mais novo ao mais antigo, como o relatório sempre listou: a agregação
     // ordena pelo valor e a ordenação é estável — no empate vale esta ordem.
     const planos = await lerTudo('Contratos', c => db.from('payment_plans')
-      .select('id, kind, status, description, monthly_amount, billing_interval, collection_method, due_day, total, entry_amount, installments, installment_amount, paid_installments, next_charge_date, created_at, invoice_id, clients(name, business_name), invoices!invoice_id(total, paid_total)', c ? { count: 'exact' } : undefined)
+      .select('id, kind, status, description, monthly_amount, billing_interval, collection_method, due_day, start_date, total, entry_amount, installments, installment_amount, paid_installments, next_charge_date, created_at, invoice_id, clients(name, business_name), invoices!invoice_id(total, paid_total)', c ? { count: 'exact' } : undefined)
       .in('status', ['active', 'paused', 'payment_failed', 'awaiting_entry', 'awaiting_setup']))
     return planos.sort((a: any, b: any) => String(b.created_at ?? '').localeCompare(String(a.created_at ?? '')))
   } catch (e) {
     // Coluna do contrato único que falta: a migração não rodou. Consulta que
     // falha não é "receita recorrente zero".
     const msg = (e as Error).message
-    if (/billing_interval|collection_method|due_day/.test(msg) && /does not exist|Could not find/i.test(msg)) {
+    if (/billing_interval|collection_method|due_day|start_date/.test(msg) && /does not exist|Could not find/i.test(msg)) {
       throw new Error('Falta rodar sql/contrato-unico-v1.sql no Supabase: o relatório divide cada contrato pelo intervalo dele.')
     }
     throw e

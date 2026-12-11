@@ -609,6 +609,36 @@ Vêm da seção 2 da especificação. Toda mudança de código precisa respeitá
   servidor, dia só até 28. **Não testado daqui**: as chamadas ao Stripe
   (preço, pausa, cancelamento) — o container não tem chave; a lógica em volta
   tem teste.
+  **Semanal e quinzenal** (decisão do sócio, 12/2026; `INTERVALOS` e a
+  régua em dias em `lib/contrato-recorrente.ts`; migração
+  `sql/contrato-semanal-v1.sql`, que só troca o CHECK de `billing_interval` —
+  antes dela o banco recusa o semanal com 23514 e a rota aponta o arquivo).
+  Quinzenal é a cada DUAS SEMANAS, o mesmo dia da semana (como o `biweekly`
+  do parcelamento), não "dia 1 e dia 15". A régua anda em DIAS a partir do
+  início, e o dia da semana do início é o da cobrança; `due_day` não se usa
+  ali. **O período da fatura é a DATA, não o mês** (`competenciaDoPeriodo`,
+  a MESMA na rotina e no webhook): com o dia 1 do mês como chave, a 2ª sexta
+  bateria na 1ª — a rotina contaria "já emitida" e pularia a semana calada
+  (13 de 17 semanas, na simulação), e no débito o pagamento da 2ª semana
+  acharia a fatura da 1ª e passaria por já recebido. O índice
+  `invoices_plano_competencia_key` não muda: já é por data. No Stripe,
+  `week` × 1 ou × 2, com a âncora na régua e as 48 h de sempre. A receita
+  mensal é × 52 ÷ 12 e × 26 ÷ 12 (um mês não tem quatro semanas exatas).
+  "Quando cobra" é UMA função, `quandoCobra` ("toda sexta-feira", "sexta-feira,
+  a cada 2 semanas", "dia 5"), na lista, na ficha, no relatório e no portal —
+  `due_day` cru numa tela diria "dia 5" de um contrato que cobra toda sexta;
+  o contrato do DocuSign diz a régua com a data que a fixa (`reguaPorExtenso`),
+  e as mensagens da tela dizem a data com o dia da semana
+  (`dataComDiaDaSemana`). **Bookkeeping segue só mensal** (a franquia de
+  transações é por mês). O aviso de débito sai a cada cobrança, 3 dias antes —
+  no semanal, toda semana. 72 casos em `testes/contrato-semanal.mts` (a
+  simulação de quatro meses da rotina, a competência do webhook em 110
+  períodos, a régua em 600) e 8 em `emissao-contratos`; uma conferência na
+  auditoria com seis elos, sabotada de 20 jeitos; 43 conferências no build de
+  produção (formulário, lista, criação, as três recusas, relatório e detalhe,
+  prévia do DocuSign, portal). A migração foi testada no PG 16 numa
+  transação, duas vezes, com contrato de intervalo inventado e com o CHECK
+  sabotado. **Não testado daqui**: a assinatura semanal no Stripe de verdade.
 - **O contrato recorrente é o MOLDE DE UMA FATURA: itens, desconto, prazo**
   (`lib/contrato-recorrente.ts`, `components/ContratoItens.tsx`; as linhas
   moram em `payment_plan_items` e se trocam por `salvar_itens_do_plano`,
