@@ -1959,10 +1959,13 @@ titulo('TABELA NOVA NASCE FECHADA PARA O NAVEGADOR')
     if (!existsSync(dir)) continue
     for (const nome of readdirSync(dir)) if (nome.endsWith('.sql')) sqls.push(join(dir, nome))
   }
-  const tudo = sqls.map(f => readFileSync(f, 'utf8')).join('\n').toLowerCase()
+  // So o CODIGO: comentario que explica `create table if not exists` virava
+  // a tabela "if", e um `enable row level security` citado em comentario
+  // passaria por RLS ligada.
+  const tudo = sqls.map(f => semComentSql(readFileSync(f, 'utf8'))).join('\n').toLowerCase()
   const criadas = new Map()
   for (const f of sqls) {
-    const txt = readFileSync(f, 'utf8')
+    const txt = semComentSql(readFileSync(f, 'utf8'))
     for (const m of txt.matchAll(/create\s+table\s+(?:if\s+not\s+exists\s+)?(?:public\.)?"?([a-z_][a-z0-9_]*)"?/gi))
       if (!criadas.has(m[1].toLowerCase())) criadas.set(m[1].toLowerCase(), rel(f))
   }
@@ -1972,6 +1975,66 @@ titulo('TABELA NOVA NASCE FECHADA PARA O NAVEGADOR')
     if (!temRls) { abertas++; falta(`${tabela} sem RLS (${arq})`, 'tabela em public sem RLS responde ao PostgREST com a anon key') }
   }
   if (!abertas) ok(`as ${criadas.size} tabelas ligam RLS na propria migracao`)
+}
+
+titulo('TABELA QUE JA EXISTE NO BANCO NAO SE CRIA DE NOVO CALADA')
+// `create table if not exists` com um nome que ja existe NAO cria nada:
+// adota a tabela que esta la, com a forma que ela tiver, e o erro aparece
+// depois, numa linha sem defeito. Foi o que derrubou a primeira versao de
+// sql/aceite-por-clique-v1.sql: client_payment_methods ja existia em
+// producao (nascida no painel, outra forma) e o indice unico parou em
+// "column stripe_payment_method does not exist".
+// O que se sabe que ja existe no banco sem ter nascido em sql/: a lista do
+// painel (sql/rls-tabelas-expostas-v3.sql) e as tabelas dos scripts antigos
+// da raiz. Migracao em sql/ que "cria" uma delas esta ADOTANDO -- e quem
+// adota diz o que espera: acrescenta as colunas (`add column if not
+// exists`) ou confere a forma (information_schema.columns + raise).
+function semComentSql(s) { return s.split('\n').filter(l => !/^\s*--/.test(l)).join('\n') }
+function tabelasCriadasEm(txt) {
+  return [...semComentSql(txt).matchAll(/create\s+table\s+(if\s+not\s+exists\s+)?(?:public\.)?"?([a-z_][a-z0-9_]*)"?/gi)]
+    .map(m => ({ tabela: m[2].toLowerCase(), seNaoExiste: !!m[1] }))
+}
+function tabelasQueJaExistemNoBanco() {
+  const v3 = existsSync(join(raiz, 'sql/rls-tabelas-expostas-v3.sql'))
+    ? readFileSync(join(raiz, 'sql/rls-tabelas-expostas-v3.sql'), 'utf8') : ''
+  const lista = v3.match(/tabelas\s+text\[\]\s*:=\s*array\[([\s\S]*?)\]/)
+  const painel = new Set(lista ? [...lista[1].matchAll(/'([a-z_][a-z0-9_]*)'/g)].map(m => m[1]) : [])
+  const daRaiz = new Map()
+  for (const nome of readdirSync(raiz)) {
+    if (!nome.endsWith('.sql')) continue
+    for (const c of tabelasCriadasEm(readFileSync(join(raiz, nome), 'utf8'))) if (!daRaiz.has(c.tabela)) daRaiz.set(c.tabela, nome)
+  }
+  return { painel, daRaiz, todas: new Set([...painel, ...daRaiz.keys()]) }
+}
+{
+  const { painel, daRaiz } = tabelasQueJaExistemNoBanco()
+  const criadasEm = tabelasCriadasEm
+  if (painel.size < 30) {
+    falta('Tabelas que ja existem no banco: a lista do painel', 'a lista de sql/rls-tabelas-expostas-v3.sql nao foi lida -- ancora perdida e FALHA')
+  } else {
+    const jaExiste = new Set([...painel, ...daRaiz.keys()])
+    const adotadasCaladas = [], recriadas = []
+    let adocoes = 0
+    for (const nome of readdirSync(join(raiz, 'sql')).sort()) {
+      if (!nome.endsWith('.sql')) continue
+      const txt = readFileSync(join(raiz, 'sql', nome), 'utf8'), codigo = semComentSql(txt)
+      for (const c of criadasEm(txt)) {
+        if (!jaExiste.has(c.tabela)) continue
+        if (!c.seNaoExiste) { recriadas.push(`sql/${nome} -> ${c.tabela}`); continue }
+        adocoes++
+        const acrescenta = new RegExp(`alter\\s+table\\s+(?:if\\s+exists\\s+)?(?:only\\s+)?(?:public\\.)?${c.tabela}\\s+add\\s+column\\s+if\\s+not\\s+exists`, 'i').test(codigo)
+        const confereForma = new RegExp(`information_schema\\.columns[\\s\\S]{0,400}?table_name\\s*=\\s*'${c.tabela}'[\\s\\S]{0,600}?raise\\s+exception`, 'i').test(codigo)
+        if (!acrescenta && !confereForma) adotadasCaladas.push(`sql/${nome} -> ${c.tabela}`)
+      }
+    }
+    recriadas.length
+      ? falta('Migracao nao recria tabela que ja existe no banco', `parariam em "already exists": ${recriadas.join(', ')}`)
+      : ok('Migracao nao recria tabela que ja existe no banco')
+    adotadasCaladas.length
+      ? falta('Tabela que ja existe no banco: quem adota diz o que espera',
+              `create table if not exists adotaria a tabela velha calada, com outra forma: ${adotadasCaladas.join(', ')}`)
+      : ok(`Tabela que ja existe no banco: quem adota diz o que espera (${adocoes} adocoes, ${painel.size} do painel, ${daRaiz.size} dos scripts da raiz)`)
+  }
 }
 
 titulo('VIEW NOVA TAMBEM NASCE FECHADA')
@@ -4124,10 +4187,70 @@ titulo('ACEITE POR CLIQUE E CARTAO SALVO')
     // 5. O banco guarda a prova sem deixar reescrever.
     confere('Banco: o aceite e append-only e o cartao so muda as colunas da remocao',
       /revoke update, delete, truncate on public\.client_acceptances from service_role/.test(sql)
-      && /revoke update, delete, truncate on public\.client_payment_methods from service_role/.test(sql)
-      && /grant update \(removido_em, removido_por, motivo_remocao\) on public\.client_payment_methods to service_role/.test(sql)
+      && /revoke update, delete, truncate on public\.client_authorized_methods from service_role/.test(sql)
+      && /grant update \(removido_em, removido_por, motivo_remocao\) on public\.client_authorized_methods to service_role/.test(sql)
       && /aceite_id\s+uuid not null references public\.client_acceptances\(id\)/.test(sql),
       'prova que se reescreve nao prova nada (principio 6)')
+    // As tabelas do aceite sao NOVAS. A primeira versao criava
+    // client_payment_methods, que ja existia em producao (nascida no painel,
+    // outra forma): `create table if not exists` adotou a velha calado e a
+    // migracao parou numa coluna que a velha nao tinha.
+    const jaNoBanco = tabelasQueJaExistemNoBanco()
+    const doAceite = tabelasCriadasEm(sqlBruto).map(c => c.tabela)
+    confere('Banco: as tabelas do aceite sao novas -- nenhuma ja existe no banco',
+      jaNoBanco.painel.size >= 30 && doAceite.length === 2 && doAceite.every(tb => !jaNoBanco.todas.has(tb)),
+      `create table if not exists adotaria a tabela velha, com outra forma: ${doAceite.filter(tb => jaNoBanco.todas.has(tb)).join(', ') || '(lista do painel ou tabelas do aceite nao lidas)'}`)
+    // E se ainda assim o nome existir (tabela que nenhum arquivo conhece), a
+    // migracao para dizendo qual tabela e quais colunas faltam -- com a lista
+    // INTEIRA das colunas do create, conferida aqui, antes de qualquer indice.
+    const colunasDoCreate = tb => {
+      const m = new RegExp(`create\\s+table\\s+if\\s+not\\s+exists\\s+public\\.${tb}\\s*\\(`, 'i').exec(sql)
+      if (!m) return null
+      let corpo = '', prof = 1
+      for (let i = m.index + m[0].length; i < sql.length; i++) {
+        const ch = sql[i]
+        if (ch === '(') prof++
+        if (ch === ')' && --prof === 0) break
+        corpo += ch
+      }
+      const itens = []
+      let d = 0, atual = ''
+      for (const ch of corpo) {
+        if (ch === '(') d++
+        if (ch === ')') d--
+        if (ch === ',' && d === 0) { itens.push(atual); atual = '' } else atual += ch
+      }
+      itens.push(atual)
+      return itens.map(s => s.trim()).filter(Boolean)
+        .filter(s => !/^(constraint|primary\s+key|unique|check|foreign\s+key|exclude)\b/i.test(s))
+        .map(s => s.split(/\s+/)[0].replace(/"/g, '').toLowerCase())
+    }
+    const semGuarda = []
+    for (const tb of doAceite) {
+      const cols = colunasDoCreate(tb)
+      const iCria = sql.search(new RegExp(`create\\s+table\\s+if\\s+not\\s+exists\\s+public\\.${tb}\\s*\\(`, 'i'))
+      const iIndice = sql.search(new RegExp(`create\\s+(?:unique\\s+)?index\\s+if\\s+not\\s+exists\\s+\\w+\\s+on\\s+public\\.${tb}\\b`, 'i'))
+      const g = new RegExp(`unnest\\(array\\[([^\\]]*)\\]\\)[^;]{0,400}?information_schema\\.columns[^;]{0,200}?table_name\\s*=\\s*'${tb}'[\\s\\S]{0,800}?raise\\s+exception`, 'i').exec(sql)
+      const naGuarda = g ? [...g[1].matchAll(/'([a-z_][a-z0-9_]*)'/g)].map(x => x[1]) : []
+      const mesmaLista = cols && cols.length > 0 && naGuarda.length === cols.length && cols.every(c => naGuarda.includes(c))
+      if (!g || !mesmaLista || !(g.index > iCria && iIndice > g.index)) semGuarda.push(tb)
+    }
+    confere('Banco: a migracao do aceite confere a forma de cada tabela antes dos indices',
+      doAceite.length === 2 && semGuarda.length === 0,
+      `nome que ja existe com outra forma voltaria a parar numa linha sem defeito: ${semGuarda.join(', ') || '(tabelas do aceite nao lidas)'}`)
+    // O codigo le as tabelas que a migracao cria, e a "falta de migracao" e
+    // reconhecida por ELAS -- um 42P01 da tabela antiga do painel nao pode
+    // virar "falta rodar a migracao do aceite".
+    const fnFalta = srv.match(/export function semTabelaDoAceite[\s\S]{0,300}?\/([a-z_|]+)\/\.test\(m\)/)
+    const reconhecidas = fnFalta ? fnFalta[1].split('|') : []
+    const leVelha = []
+    for (const arq of [...arquivos(join(raiz, 'app'), ['.ts', '.tsx']), ...arquivos(join(raiz, 'lib'), ['.ts'])]) {
+      if (/from\('client_payment_methods'\)/.test(semComent(readFileSync(arq, 'utf8')))) leVelha.push(rel(arq))
+    }
+    confere('Codigo: le as tabelas que a migracao do aceite cria, e so elas contam como "falta a migracao"',
+      doAceite.length === 2 && reconhecidas.length === doAceite.length && doAceite.every(tb => reconhecidas.includes(tb))
+      && doAceite.every(tb => srv.includes(`from('${tb}')`)) && leVelha.length === 0,
+      `o codigo leria tabela que a migracao nao cria, ou a falta da migracao seria confundida com outro defeito${leVelha.length ? ': ' + leVelha.join(', ') : ''}`)
     // 6. Tela de cliente nao importa modulo de servidor.
     const proibidos = /from '@\/lib\/(aceite-por-clique|aceite-servidor|cartao-salvo-servidor|contrato-ativacao)'/
     const fora = []
