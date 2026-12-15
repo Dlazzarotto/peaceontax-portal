@@ -39,7 +39,7 @@ export class FaltaMigracaoDoAceite extends Error {
  */
 export function semTabelaDoAceite(e: any): boolean {
   const code = String(e?.code || ''), m = String(e?.message || '')
-  if (!/client_acceptances|client_payment_methods/.test(m)) return false
+  if (!/client_acceptances|client_authorized_methods/.test(m)) return false
   return code === '42P01' || code === 'PGRST205' || /does not exist|could not find the table/i.test(m)
 }
 
@@ -202,7 +202,7 @@ export async function registrarAceite(db: any, pedido: PedidoDeLinha): Promise<{
 const COLUNAS_FORMA = 'id, criado_em, client_id, aceite_id, stripe_customer, stripe_payment_method, tipo, marca, final, validade_mes, validade_ano, origem, removido_em'
 
 export async function formasDoCliente(db: any, clientId: string): Promise<FormaSalva[]> {
-  const { data, error } = await db.from('client_payment_methods').select(COLUNAS_FORMA)
+  const { data, error } = await db.from('client_authorized_methods').select(COLUNAS_FORMA)
     .eq('client_id', clientId).order('criado_em', { ascending: false })
   if (error) throw falhou(error, 'Cartão do cliente')
   return data || []
@@ -222,7 +222,7 @@ export async function clienteDoStripe(db: any, stripe: Stripe, cliente: { id: st
     .eq('client_id', cliente.id).not('stripe_customer_id', 'is', null).limit(1)
   if (e1) throw new Error(`Cliente no Stripe: ${e1.message}`)
   if (plano?.[0]?.stripe_customer_id) return plano[0].stripe_customer_id
-  const { data: forma, error: e2 } = await db.from('client_payment_methods').select('stripe_customer')
+  const { data: forma, error: e2 } = await db.from('client_authorized_methods').select('stripe_customer')
     .eq('client_id', cliente.id).order('criado_em', { ascending: false }).limit(1)
   if (e2 && !semTabelaDoAceite(e2)) throw new Error(`Cliente no Stripe: ${e2.message}`)
   if (forma?.[0]?.stripe_customer) return forma[0].stripe_customer
@@ -289,7 +289,7 @@ export async function gravarFormaSalva(db: any, p: {
   const detalhes = tipo === 'card'
     ? { marca: pm.card?.brand || null, final: pm.card?.last4 || null, validade_mes: pm.card?.exp_month || null, validade_ano: pm.card?.exp_year || null }
     : { marca: pm.us_bank_account?.bank_name || null, final: pm.us_bank_account?.last4 || null, validade_mes: null, validade_ano: null }
-  const { data, error } = await db.from('client_payment_methods').insert({
+  const { data, error } = await db.from('client_authorized_methods').insert({
     client_id: p.clientId, aceite_id: p.aceiteId, stripe_customer: p.customer,
     stripe_payment_method: pm.id, tipo, ...detalhes, origem: p.origem,
   }).select('id').single()
@@ -297,7 +297,7 @@ export async function gravarFormaSalva(db: any, p: {
     if (String(error.code) === '23505') return 'ja_gravada'
     throw falhou(error, 'O cartão NÃO foi guardado')
   }
-  const { error: errTroca } = await db.from('client_payment_methods').update({
+  const { error: errTroca } = await db.from('client_authorized_methods').update({
     removido_em: new Date().toISOString(), motivo_remocao: 'substituído por outro cartão autorizado',
   }).eq('client_id', p.clientId).is('removido_em', null).neq('id', data.id)
   // A troca não é a prova: o novo já é o mais recente e é ele que vale
@@ -314,7 +314,7 @@ export async function gravarFormaSalva(db: any, p: {
 export async function removerFormas(db: any, p: { clientId: string; por: string | null; motivo: string }): Promise<number> {
   const motivo = String(p.motivo || '').trim()
   if (!motivo) throw new Error('Remover a autorização pede o motivo.')
-  const { data, error } = await db.from('client_payment_methods').update({
+  const { data, error } = await db.from('client_authorized_methods').update({
     removido_em: new Date().toISOString(), removido_por: p.por, motivo_remocao: motivo,
   }).eq('client_id', p.clientId).is('removido_em', null).select('id')
   if (error) throw falhou(error, 'A autorização NÃO foi removida')

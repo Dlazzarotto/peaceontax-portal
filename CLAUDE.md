@@ -727,7 +727,10 @@ Vêm da seção 2 da especificação. Toda mudança de código precisa respeitá
   `lib/cartao-salvo.ts`, puro; `lib/cartao-salvo-servidor.ts`; rotas
   `/api/billing/cobranca-salva`, `/api/billing/cartao-balcao`,
   `/api/portal/cartao`; quadro `components/CartaoSalvoNoReceber.tsx`; tabela
-  `client_payment_methods`, em que só as colunas da remoção se alteram).
+  `client_authorized_methods`, em que só as colunas da remoção se alteram —
+  **não** `client_payment_methods`, que já existe em produção, nascida no
+  painel, e não é lida pelo código: entrada "Tabela nova não reusa nome que
+  já existe no banco", abaixo).
   O cliente autoriza no aceite do contrato (caixa a mais), no portal ou no
   balcão; a autorização (`textoDaAutorizacao`, versionada) entra em
   `client_acceptances` como `cobranca_avulsa`, e o cartão só é guardado pelo
@@ -844,6 +847,48 @@ Vêm da seção 2 da especificação. Toda mudança de código precisa respeitá
   cliente de navegador (`Array.from`, `storage.from` e `Buffer.from` ficam
   fora), e **âncora perdida é FALHA**. **A v3 roda DEPOIS do deploy deste
   código**, nunca antes.
+- **Tabela nova não reusa nome que já existe no banco — `create table if not
+  exists` ADOTA a velha, calado.** A primeira `sql/aceite-por-clique-v1.sql`
+  criava `client_payment_methods`, e em produção já havia uma tabela com esse
+  nome, nascida no PAINEL e com outra forma (está na lista da
+  `sql/rls-tabelas-expostas-v3.sql`). `if not exists` não criou nada e não
+  disse nada; o erro saiu duas linhas depois, no índice único — `column
+  "stripe_payment_method" does not exist`, numa linha sem defeito. O SQL
+  Editor roda o script numa transação só, então nada ficou aplicado
+  (reproduzido no PG 16, com a mesma mensagem), e o código no ar cai na
+  reserva de "falta a migração": ele só LÊ a tabela antiga, recebe o 42703 da
+  coluna, que casa com `semTabelaDoAceite`, e segue pelo DocuSign — conferido
+  com o build da `main` contra o PostgREST simulado nesse estado (11
+  conferências, nenhuma gravação na antiga). A tabela do cartão passou a ser
+  `client_authorized_methods`; a antiga não é lida nem alterada por nada —
+  o que há nela é decisão do sócio. **Duas travas, e as duas precisam
+  existir:** a migração **confere a forma** logo depois de cada `create table
+  if not exists`, antes de qualquer índice (um `for … in select string_agg(…)
+  … having count(*) > 0 loop raise exception …` que diz a tabela e as colunas
+  que faltam — sem `select … into`, que o SQL Editor confunde com criar
+  tabela), porque o repositório não conhece toda tabela do banco; e a
+  **auditoria** recusa, em `sql/`, `create table` de tabela que já se sabe
+  existir (a lista do painel e as dos scripts antigos da raiz) sem dizer o
+  que espera dela — `add column if not exists` ou a conferência da forma com
+  `raise` (é o que `conciliacao-bancaria-v1`, `equipe-unica-v1` e
+  `juntar-contas-v1` já faziam ao adotar tabela do painel) — e recusa
+  recriá-la sem `if not exists` ("already exists" em produção). Para o
+  aceite, três conferências a mais: as duas tabelas são novas, a guarda tem a
+  lista INTEIRA das colunas do `create` e vem antes dos índices, e o código lê
+  exatamente as tabelas que a migração cria (só elas contam como "falta a
+  migração"; ninguém lê `client_payment_methods`). Restrição e índice se
+  conferem pela TABELA (`conrelid`, `tablename`), não só pelo nome: índice de
+  mesmo nome noutra tabela faz `create index if not exists` pular calado. De
+  passagem, a conferência de RLS lia COMENTÁRIO como código: o cabeçalho que
+  explica `create table if not exists` virou a tabela "if", e um `enable row
+  level security` citado em comentário passaria por RLS ligada. A
+  conferência das tabelas que já existem foi sabotada de 6 jeitos — um deles,
+  tirar os `add column` da `juntar-contas-v1`, passa de propósito: a
+  conferência dela confere as dez colunas com `raise` —, as do aceite de 9 e
+  a de RLS em comentário de 1. Testado no PG 16: o estado real (a antiga com
+  outra forma e linhas dentro) aplica e fica idêntica, a segunda rodada não
+  muda nada, os dois nomes ocupados recusam dizendo as colunas e nada fica,
+  e o arquivo inteiro numa consulta só (como o SQL Editor manda) também.
 - **Webhooks validam assinatura**: Stripe com `constructEvent`, Twilio com
   `X-Twilio-Signature` (WhatsApp em `app/api/whatsapp/webhook`, SMS em
   `app/api/sms/webhook`). Webhook nunca devolve erro à Twilio (reenvio duplica).
