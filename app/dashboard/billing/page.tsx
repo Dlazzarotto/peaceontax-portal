@@ -14,6 +14,8 @@ import { dataDaFirma } from '@/lib/dia-da-firma'
 import { rotulosDoCatalogo } from '@/lib/catalogo-precos'
 import { entradaDoPedido, tetoDaEntrada } from '@/lib/entrada-parcelamento'
 import ContratoItens, { LINHA_VAZIA, type LinhaDoContrato } from '@/components/ContratoItens'
+import AceiteNoBalcao from '@/components/AceiteNoBalcao'
+import CartaoSalvoNoReceber from '@/components/CartaoSalvoNoReceber'
 import { porPeriodo, quandoCobra } from '@/lib/contrato-unico'
 import { ehIntervaloEmDias, rotuloDoIntervalo, type Intervalo } from '@/lib/contrato-recorrente'
 import { ROTULO_DA_SITUACAO, type SituacaoFiltro } from '@/lib/escopo-faturas'
@@ -196,6 +198,11 @@ export default function BillingPage() {
   const [edDesconto, setEdDesconto] = useState('0'); const [edPrazo, setEdPrazo] = useState('0')
   const [encerrando, setEncerrando] = useState<any>(null)
   const [encMotivo, setEncMotivo] = useState(''); const [encSenha, setEncSenha] = useState('')
+  // Aceite por clique (decisão do sócio, 12/2026): o aceite no balcão abre
+  // num quadro, e o QR que sai dele (cadastro do débito, ou do cartão dos
+  // serviços avulsos) noutro.
+  const [aceiteBalcao, setAceiteBalcao] = useState<any>(null)
+  const [qrAceite, setQrAceite] = useState<{ url: string; qr: string; cliente: string } | null>(null)
 
   // formulário
   const [abrirNovo, setAbrirNovo] = useState(false)
@@ -236,6 +243,9 @@ export default function BillingPage() {
   } | null>(null)
   // A parcela clicada no recebimento de uma fatura parcelada.
   const [rParcela, setRParcela] = useState<number | null>(null)
+  // O cartão guardado do cliente: vem PRONTO do GET de pagamentos, pela
+  // mesma função da rota que cobra (lib/cartao-salvo-servidor.ts).
+  const [cartaoSalvo, setCartaoSalvo] = useState<any>(null)
   const [rValor, setRValor] = useState('')
   const [rForma, setRForma] = useState('zelle')
   const [rRef, setRRef] = useState('')
@@ -590,6 +600,21 @@ export default function BillingPage() {
     loadPlanos()
   }
 
+  // Aceite por clique: o contrato aparece ao cliente em Pagamentos, no
+  // portal; ele lê, marca e aceita (e, no débito, segue direto para o
+  // cadastro no Stripe). O DocuSign fica para o 8879.
+  const enviarParaAceite = async (pl: any) => {
+    setBusy(true); setMsg('')
+    const d = await fetch('/api/billing/contratos', {
+      method: 'PATCH', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: pl.id, action: 'enviar_aceite' }),
+    }).then(jsonSeguro).catch(e => ({ error: String(e) }))
+    setBusy(false)
+    if (!d?.ok) { setMsg(`⚠️ ${d?.error}`); return }
+    setMsg(`✓ ${d.message}`)
+    loadPlanos()
+  }
+
   // Abrir a edição é só carregar o que está gravado: o formulário começa
   // igual ao acordo atual, e a rota recusa se nada mudar.
   const abrirEdicaoContrato = (pl: any) => {
@@ -808,10 +833,11 @@ export default function BillingPage() {
   }
 
   const abrirRecebimento = async (inv: Inv) => {
-    setReceber(inv); setRValor(String(inv.saldo)); setPagamentos([]); setCobranca(null); setRParcela(null)
+    setReceber(inv); setRValor(String(inv.saldo)); setPagamentos([]); setCobranca(null); setRParcela(null); setCartaoSalvo(null)
     setEstPass(''); setEstMotivo('')
     const d = await jsonSeguro(await fetch(`/api/billing/payments?invoiceId=${inv.id}`))
     if (d?.payments) setPagamentos(d.payments)
+    setCartaoSalvo(d?.cartaoSalvo || null)
     if (d?.cobranca) {
       setCobranca(d.cobranca)
       // Fatura parcelada: já abre com a próxima parcela em aberto escolhida e
@@ -1508,6 +1534,11 @@ export default function BillingPage() {
 
       {aba === 'contratos' && (
         <>
+          {podeContrato && planosDados.aceiteIndisponivel && (
+            <div style={{ background: '#FFF7E6', border: '1px solid #E0A860', borderRadius: 10, padding: '10px 13px', marginBottom: 12, fontSize: 12.5, color: '#5A3A00' }}>
+              <b>Aceite por clique ainda indisponível.</b> {planosDados.aceiteIndisponivel} Enquanto isso, os contratos seguem pelo DocuSign.
+            </div>
+          )}
           {podeContrato && (
             <section style={card}>
               <h2 style={{ fontFamily: 'Georgia,serif', fontSize: 18, color: '#0F2340', margin: '0 0 4px', fontWeight: 400 }}>
@@ -1516,9 +1547,10 @@ export default function BillingPage() {
               <p style={{ fontSize: 13, color: '#6A7A9A', margin: '0 0 12px' }}>
                 O acordo com o cliente: o quê, quanto, com que frequência, em que dia e <strong>como cobrar</strong>.
                 {' '}<strong>Fatura</strong>: a rotina diária emite a fatura do período no dia, com vencimento em N dias,
-                e o cliente paga pelo portal. <strong>Débito</strong>: o cliente assina e cadastra o débito pelo link,
-                e o Stripe cobra no dia. Nasce em rascunho: nada é cobrado até você ativar (fatura) ou o
-                cliente cadastrar o débito. Intervalo e forma não mudam depois — mudar é encerrar e criar outro.
+                e o cliente paga pelo portal. <strong>Débito</strong>: o cliente aceita o contrato (no portal ou no
+                balcão) e cadastra o débito, e o Stripe cobra no dia. Nasce em rascunho: nada é cobrado até ativar
+                (fatura — você, ou o aceite do cliente) ou o cliente cadastrar o débito. Intervalo e forma não mudam
+                depois — mudar é encerrar e criar outro.
               </p>
               <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
                 <select value={cCliente} onChange={e => setCCliente(e.target.value)} style={{ ...inp, flex: '2 1 220px', cursor: 'pointer' }}>
@@ -1689,6 +1721,21 @@ export default function BillingPage() {
                       <td style={{ padding: '10px', fontSize: 13, fontWeight: 700, whiteSpace: 'nowrap' as const,
                         color: pl.situacao === 'ativo' ? '#1A6B4A' : !vivo ? '#B02020' : '#C06010' }}>
                         {pl.situacao}
+                        {/* O aceite, pronto do servidor (estadoDoAceite). Contrato que já cobra
+                            não pede aceite de novo: a edição vale da próxima cobrança, com senha
+                            e motivo (decisão do sócio) — ali o aviso é só informação. */}
+                        {pl.aceite && (() => {
+                          const a = pl.aceite
+                          const aberto = ['draft', 'awaiting_setup'].includes(pl.status)
+                          const linha = (texto: string, cor: string) => (
+                            <div style={{ fontSize: 11, fontWeight: 400, color: cor, marginTop: 2 }}>{texto}</div>)
+                          if (a.valido) return linha(`✓ aceito em ${dataUS(a.em ? dataDaFirma(new Date(a.em)) : null)} ${a.origem === 'balcao' ? '(no balcão)' : '(no portal)'}`, '#1A6B4A')
+                          if (a.legado) return linha('✓ assinado no DocuSign', '#1A6B4A')
+                          if (!aberto) return a.velho ? linha('aceite anterior à última edição', '#9AAAB0') : null
+                          if (a.velho) return linha('⚠ o contrato mudou depois do aceite: aceitar de novo', '#B02020')
+                          if (a.pedidoEm) return linha(`enviado p/ aceite em ${dataUS(dataDaFirma(new Date(a.pedidoEm)))}`, '#C06010')
+                          return linha(pl.temPortal ? 'sem aceite' : 'sem aceite · sem login no portal', '#9AAAB0')
+                        })()}
                         {!vivo && pl.end_date && (
                           <div style={{ fontSize: 11, fontWeight: 400, color: '#9AAAB0' }}>em {dataUS(pl.end_date)}</div>
                         )}
@@ -1703,9 +1750,27 @@ export default function BillingPage() {
                               <>
                                 <button onClick={() => window.open(`/api/signatures/contract?planId=${pl.id}&preview=1`, '_blank')}
                                   style={acaoBtn('#5A1A8A')}>Ver contrato</button>
-                                <button onClick={() => enviarContratoParaAssinar(pl)} disabled={busy} style={acaoBtn('#5A1A8A')}>
-                                  Enviar p/ assinar
-                                </button>
+                                {planosDados.aceiteIndisponivel ? (
+                                  // Antes da migração do aceite: o fluxo antigo, pelo DocuSign.
+                                  <button onClick={() => enviarContratoParaAssinar(pl)} disabled={busy} style={acaoBtn('#5A1A8A')}>
+                                    Enviar p/ assinar
+                                  </button>
+                                ) : (
+                                  <>
+                                    {/* Já aceito (ou assinado no DocuSign) não se envia de novo: o
+                                        portal não teria nada para mostrar. Sem login no portal, a
+                                        rota explica o caminho (convite ou balcão). */}
+                                    {!pl.aceite?.valido && !pl.aceite?.legado && (
+                                      <button onClick={() => enviarParaAceite(pl)} disabled={busy} style={acaoBtn('#5A1A8A')}>
+                                        {/* Débito aguardando o cadastro já aparece ao cliente: aqui é lembrete. */}
+                                        {pl.aceite?.pedidoEm || pl.status === 'awaiting_setup' ? 'Reenviar p/ aceite' : 'Enviar p/ aceite'}
+                                      </button>
+                                    )}
+                                    <button onClick={() => { setAceiteBalcao(pl); setMsg('') }} disabled={busy} style={acaoBtn('#5A1A8A')}>
+                                      Aceite no balcão
+                                    </button>
+                                  </>
+                                )}
                               </>
                             )}
                             {pl.status === 'draft' && pl.collection_method === 'fatura' && (
@@ -2222,6 +2287,14 @@ export default function BillingPage() {
             <input type="number" step="0.01" value={rValor} onChange={e => setRValor(e.target.value)}
               style={{ ...inp, width: '100%', marginBottom: 10, boxSizing: 'border-box' as const }} />
 
+            {/* O cartão guardado: cobrar com um clique, ou cadastrar com o cliente na mesa.
+                Quem pode vem do servidor; a baixa vem do webhook, nunca desta tela. */}
+            {perms?.receber && cartaoSalvo && (
+              <CartaoSalvoNoReceber invoiceId={receber.id} saldo={receber.saldo} pedido={rValor} cartaoSalvo={cartaoSalvo}
+                onFeito={m => { setMsg(m); setReceber(null); setTimeout(() => load(), 4000) }}
+                onMsg={m => setMsg(m)} />
+            )}
+
             <label style={{ display: 'block', fontSize: 12, fontWeight: 800, color: '#6A7A9A', marginBottom: 3 }}>Forma</label>
             <select value={rForma} onChange={e => setRForma(e.target.value)}
               style={{ ...inp, width: '100%', marginBottom: 10, cursor: 'pointer' }}>
@@ -2649,6 +2722,45 @@ export default function BillingPage() {
                        background: qrBalcao.pago ? '#1A6B4A' : '#6a7a9a', cursor: 'pointer' }}>
               {qrBalcao.pago ? 'Pronto' : 'Fechar'}
             </button>
+          </div>
+        </div>
+      )}
+
+      {aceiteBalcao && (
+        <AceiteNoBalcao pl={aceiteBalcao} onFechar={() => setAceiteBalcao(null)}
+          onFeito={(m, qr) => {
+            const cliente = aceiteBalcao.cliente
+            setAceiteBalcao(null); setMsg(`✓ ${m}`); loadPlanos()
+            if (qr) setQrAceite({ ...qr, cliente })
+          }} />
+      )}
+
+      {/* O QR que sai do aceite no balcão: o cliente cadastra o pagamento no
+          PRÓPRIO telefone. Quem ativa o débito é o webhook do Stripe. */}
+      {qrAceite && (
+        <div onClick={() => { setQrAceite(null); loadPlanos() }}
+          style={{ position: 'fixed', inset: 0, background: 'rgba(15,35,64,0.6)', zIndex: 400,
+                   display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
+          <div onClick={e => e.stopPropagation()}
+            style={{ background: '#fff', borderRadius: 16, padding: '22px 24px', maxWidth: 420,
+                     width: '100%', textAlign: 'center' }}>
+            <div style={{ fontWeight: 800, color: '#0f2340', fontSize: 17 }}>Cadastro no Stripe — {qrAceite.cliente}</div>
+            <p style={{ fontSize: 13, color: '#6a7a9a', margin: '6px 0 12px' }}>
+              O cliente aponta a câmera do telefone para o QR e cadastra o pagamento. O link vale 24 horas.
+            </p>
+            {/* QR em data URL: o otimizador de imagem do Next não tem o que fazer */}
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src={qrAceite.qr} alt="QR do cadastro no Stripe" style={{ width: 240, height: 240 }} />
+            <div style={{ display: 'flex', gap: 8, justifyContent: 'center', marginTop: 10 }}>
+              <button onClick={() => { navigator.clipboard?.writeText(qrAceite.url); setMsg('✓ Link copiado.') }}
+                style={{ background: '#fff', border: '1px solid #C9D3E3', borderRadius: 10, padding: '9px 14px', fontSize: 13.5, cursor: 'pointer' }}>
+                Copiar o link
+              </button>
+              <button onClick={() => { setQrAceite(null); loadPlanos() }}
+                style={{ padding: '9px 18px', borderRadius: 10, border: 'none', fontSize: 14, fontWeight: 800, color: '#fff', background: '#6a7a9a', cursor: 'pointer' }}>
+                Fechar
+              </button>
+            </div>
           </div>
         </div>
       )}

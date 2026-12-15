@@ -6,11 +6,15 @@
 // escolhe na página do Stripe e a Klarna aprova (ou não) ali mesmo.
 // Fatura parcelada não paga à vista: cadastra o débito pelo plano.
 // Contrato: assina aqui (DocuSign embutido) e cai direto no cadastro do débito.
+// Contrato RECORRENTE (desde 12/2026): aceito por clique, aqui mesmo, e o
+// cliente vai direto ao Stripe — e o cartão para serviços avulsos se
+// autoriza (ou cancela) aqui (components/AceiteDoPortal.tsx).
 
 import { useState, useEffect } from 'react'
 import { useSearchParams } from 'next/navigation'
 import { fmtUS, money } from '@/lib/format'
 import { porPeriodo, quandoCobra } from '@/lib/contrato-unico'
+import AceiteDoPortal from '@/components/AceiteDoPortal'
 
 const T: Record<string, any> = {
   en: {
@@ -184,6 +188,9 @@ export default function PaymentsPage() {
 
       {banner && <div style={{ background: banner.fundo, color: banner.cor, borderRadius: 10, padding: '12px 16px', fontSize: 14, fontWeight: 600, marginBottom: 18 }}>{banner.txt}</div>}
       {erro && <div style={{ background: '#fdecec', color: '#b02020', borderRadius: 10, padding: '12px 16px', fontSize: 14, fontWeight: 600, marginBottom: 18 }}>{erro}</div>}
+
+      {/* 0. Contratos para aceitar (por clique) e o cartão para serviços avulsos */}
+      <AceiteDoPortal lang={lang} onMudou={load} />
 
       {/* 1. Contratos para assinar */}
       {contratos.length > 0 && (

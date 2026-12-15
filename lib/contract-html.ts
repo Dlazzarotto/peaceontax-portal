@@ -1,6 +1,13 @@
 // lib/contract-html.ts — texto do contrato em um lugar só.
-// Usado pela prévia (👁 Ver contrato) e pelo envio via DocuSign,
-// para que o que você confere seja exatamente o que o cliente assina.
+// Usado pela prévia (👁 Ver contrato), pelo aceite por clique (portal e
+// balcão) e pelo envio via DocuSign (o parcelamento), para que o que você
+// confere seja exatamente o que o cliente aceita.
+//
+// Dois modos de fechar o documento:
+//   'clique'   (o contrato recorrente, desde 12/2026) — a cláusula do aceite
+//              eletrônico (lib/texto-de-aceite.ts) no lugar das assinaturas.
+//              É ESTE html, byte a byte, que o aceite grava com o sha256.
+//   'docusign' (o padrão, o parcelamento) — as âncoras /sig1/ e /date1/.
 
 import { FREQ_LABEL, type Frequency } from '@/lib/plans'
 import { barraDoRelatorio, META_RELATORIO, escaparHtml } from '@/lib/relatorio-barra'
@@ -8,6 +15,7 @@ import { fmtUS } from '@/lib/format'
 import { porPeriodo, reguaPorExtenso } from '@/lib/contrato-unico'
 import { primeiraCobranca, ehIntervalo } from '@/lib/contrato-recorrente'
 import { FIRM } from '@/lib/firma'
+import { clausulaDoAceite } from '@/lib/texto-de-aceite'
 
 // Os dados da firma moram num módulo puro (lib/firma.ts); reexportados aqui
 // para quem já os lia deste arquivo.
@@ -34,6 +42,8 @@ export function montarContratoHtml(params: {
   previa?: boolean          // marca d'água e aviso, sem áreas de assinatura reais
   /** As linhas do contrato recorrente (payment_plan_items): o que compõe o valor de cada cobrança. */
   itens?: LinhaDoContratoHtml[]
+  /** 'clique': aceite eletrônico no lugar das assinaturas do DocuSign. */
+  modo?: 'docusign' | 'clique'
 }): string {
   const { plan, client, previa } = params
   // Tudo o que vem do banco ou da URL entra ESCAPADO: o `title` da prévia vem
@@ -198,7 +208,15 @@ export function montarContratoHtml(params: {
     <ul>${lang === 'pt' ? termsPt : termsEn}</ul>
     <h2>${t.pay}</h2>
     <p>${t.payText}</p>
-    <h2>${t.sign}</h2>
+    ${params.modo === 'clique' ? (() => {
+      // O aceite eletrônico: sem âncora de assinatura (não há DocuSign) e sem
+      // data — a data, a hora, o IP e quem aceitou ficam no REGISTRO do aceite.
+      const c = clausulaDoAceite(lang)
+      return `<h2>${c.titulo}</h2>
+    ${c.paragrafos.map(x => `<p>${esc(x)}</p>`).join('\n    ')}
+    <p class="siglabel">${t.clientLbl}: ${displayName}${client.business_name ? ` — ${nomeAssinante}` : ''}</p>
+    <p class="siglabel">${t.contractor}: ${FIRM.name}</p>`
+    })() : `<h2>${t.sign}</h2>
     <div class="sigline">
       <p class="siglabel">${t.clientLbl}: ${nomeAssinante}${signerTitle ? ` — ${signerTitle}` : ''}</p>
       <p>/sig1/ &nbsp;&nbsp;&nbsp; /date1/</p>
@@ -206,6 +224,6 @@ export function montarContratoHtml(params: {
     <div class="sigline">
       <p class="siglabel">${t.contractor}: David Lazzarotto — Peace on Tax Corp</p>
       <p>/sig2/ &nbsp;&nbsp;&nbsp; /date2/</p>
-    </div>
+    </div>`}
   </body></html>`
 }

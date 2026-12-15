@@ -9,9 +9,17 @@
 //              só para ler: aprovado, a equipe o transforma em fatura, e é a
 //              fatura que se paga. O aviso do envio manda o cliente para cá.
 // Rascunhos nunca aparecem: enviar é ato consciente da equipe (especificação 4.3).
+//
+// Contrato RECORRENTE (desde 12/2026): o aceite por clique substitui a
+// assinatura do DocuSign. Sem aceite, o débito não se oferece — o contrato
+// aparece em "Contratos para aceitar" (/api/portal/aceite) — e o envelope
+// antigo do DocuSign sai desta lista. Antes da migração do aceite, vale o
+// fluxo antigo.
 
 import { NextResponse } from 'next/server'
 import { getAuth, serviceDb } from '@/lib/api-auth'
+import { ehContratoRecorrente } from '@/lib/aceite-por-clique'
+import { contratosAceitos } from '@/lib/aceite-servidor'
 
 export const dynamic = 'force-dynamic'
 
@@ -132,8 +140,23 @@ export async function GET() {
     ? await db.from('plan_audit').select('plan_id').in('plan_id', planIds).eq('action', 'contract_signed_by_client')
     : { data: [] as any[] }
   const jaAssinou = new Set((assinados || []).map((a: any) => a.plan_id))
-  const contratosPendentes = (contratos || []).filter((s: any) => !s.plan_id || !jaAssinou.has(s.plan_id))
+
+  // O aceite por clique do contrato recorrente: quem já aceitou cadastra o
+  // débito; quem não aceitou aceita primeiro, em "Contratos para aceitar".
+  // Consulta que falha recusa, como as outras — "não aceitou" seria falso.
+  const kindDoPlano = new Map<string, string>([...(planos || []), ...(planosDosContratos || [])].map((p: any) => [p.id, p.kind]))
+  const recorrentesEsperando = (planos || []).filter((p: any) => ehContratoRecorrente(p.kind) && p.status === 'awaiting_setup').map((p: any) => p.id)
+  let aceite: { disponivel: boolean; aceitos: Set<string> }
+  try {
+    aceite = await contratosAceitos(db, c.id, recorrentesEsperando)
+  } catch (e) {
+    console.error('[portal/billing] aceites', (e as Error).message)
+    return NextResponse.json({ error: 'Não foi possível carregar os contratos agora. Tente de novo em instantes — se continuar, fale com a nossa equipe.' }, { status: 500 })
+  }
+  const porClique = (planId: string | null | undefined) => aceite.disponivel && !!planId && ehContratoRecorrente(kindDoPlano.get(planId))
+  const contratosPendentes = (contratos || []).filter((s: any) => (!s.plan_id || !jaAssinou.has(s.plan_id)) && !porClique(s.plan_id))
   const planosBloqueados = new Set(contratosPendentes.map((s: any) => s.plan_id).filter(Boolean))
+  for (const id of recorrentesEsperando) if (porClique(id) && !aceite.aceitos.has(id)) planosBloqueados.add(id)
 
   // Situação de cada plano para o cliente, com o MESMO critério da rota que cria
   // a sessão (/api/portal/plan-checkout): aguardando cadastro e contrato assinado.

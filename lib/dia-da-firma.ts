@@ -81,3 +81,29 @@ export function janelaDaFirma(de: string, ate: string, fuso = FUSO_DA_FIRMA): {
     fimExclusivo: inicioDoDia(diaSeguinte, fuso).toISOString(),
   }
 }
+
+// ─── Ordem de instantes gravados pelo banco ────────────────────────────────
+//
+// "Qual é o mais recente" decide qual aceite vale e qual cartão está ativo,
+// e NUNCA se responde comparando o texto. O Postgres corta os zeros da
+// fração ("…:47.5+00:00", "…:47+00:00"), e `localeCompare` põe o segundo
+// inteiro DEPOIS da fração do mesmo segundo (pela colação, o "." vem antes
+// do "+"); e o mesmo instante tem textos diferentes conforme o deslocamento
+// do fuso ("Z", "+00:00", "-04:00") — na virada do horário de verão, 01:30
+// EDT vem antes de 01:10 EST. Comparar o NÚMERO resolve os três.
+
+/** O instante em milissegundos; data que não se lê vale −∞ (nunca é "a mais recente"). */
+export function instante(iso: string | null | undefined): number {
+  const t = Date.parse(String(iso ?? ''))
+  return Number.isFinite(t) ? t : Number.NEGATIVE_INFINITY
+}
+
+/**
+ * Para `sort`: do mais novo para o mais antigo, pelo instante. Empate fica
+ * na ordem em que veio (o `sort` é estável): a leitura já vem ordenada pelo
+ * banco, que distingue o microssegundo que o `Date.parse` não vê.
+ */
+export function maisNovoPrimeiro(a: { criado_em?: string | null }, b: { criado_em?: string | null }): number {
+  const x = instante(a.criado_em), y = instante(b.criado_em)
+  return x === y ? 0 : (y > x ? 1 : -1)
+}

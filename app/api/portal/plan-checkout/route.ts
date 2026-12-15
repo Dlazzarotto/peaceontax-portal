@@ -13,6 +13,8 @@ import { NextRequest, NextResponse } from 'next/server'
 import { getAuth, serviceDb } from '@/lib/api-auth'
 import { criarSessaoDoPlano, stripeClient, contratoPendenteDoPlano } from '@/lib/plan-checkout'
 import { nomeDaForma } from '@/lib/stripe-formas'
+import { ehContratoRecorrente } from '@/lib/aceite-por-clique'
+import { contratosAceitos } from '@/lib/aceite-servidor'
 
 export const dynamic = 'force-dynamic'
 export const maxDuration = 60
@@ -42,13 +44,24 @@ export async function POST(req: NextRequest) {
   if (plan.kind === 'installment' && plan.entry_paid_at && Number(plan.entry_amount || 0) > 0) {
     return NextResponse.json({ error: 'A entrada já foi recebida. Nossa equipe está concluindo o agendamento das parcelas — nada mais é preciso da sua parte.' }, { status: 409 })
   }
-  // Primeiro a assinatura (autorização do débito), depois a conta
-  if (await contratoPendenteDoPlano(db, plan.id)) {
+  // Primeiro o contrato (autorização do débito), depois a conta. No contrato
+  // recorrente é o ACEITE POR CLIQUE (lib/aceite-por-clique.ts) — a mesma
+  // pergunta que o portal faz para mostrar o botão (contratosAceitos). Antes
+  // da migração do aceite, e no parcelamento, vale a assinatura do DocuSign.
+  let aceiteAvulsoId: string | null = null
+  const aceite = ehContratoRecorrente(plan.kind)
+    ? await contratosAceitos(db, c.id, [plan.id]).catch((e: Error) => e)
+    : null
+  if (aceite instanceof Error) return NextResponse.json({ error: `Não foi possível conferir o aceite do contrato: ${aceite.message}` }, { status: 500 })
+  if (aceite?.disponivel) {
+    if (!aceite.aceitos.has(plan.id)) return NextResponse.json({ error: 'Aceite o contrato antes de cadastrar o débito automático.' }, { status: 409 })
+    aceiteAvulsoId = aceite.avulsoPorPlano.get(plan.id) || null
+  } else if (await contratoPendenteDoPlano(db, plan.id)) {
     return NextResponse.json({ error: 'Assine o contrato antes de cadastrar o débito automático.' }, { status: 409 })
   }
 
   try {
-    const { url, recusadas } = await criarSessaoDoPlano(db, stripeClient(), plan, { origem: 'cliente', performedBy: auth.userId })
+    const { url, recusadas } = await criarSessaoDoPlano(db, stripeClient(), plan, { origem: 'cliente', performedBy: auth.userId, aceiteAvulsoId })
     // A conta do Stripe recusou alguma forma: o cliente segue com o que sobrou,
     // mas a equipe precisa saber — senão ninguém descobre que o ACH caiu.
     if (recusadas.length) await alertarFormas(db, plan, recusadas)

@@ -3,7 +3,7 @@
 // Decide o que o assistente VÊ. Com a data do servidor (UTC), a lista dele
 // zerava às 20h de Malden — no meio do expediente da temporada.
 
-import { dataDaFirma, inicioDoDia, corteDeHoje, janelaDaFirma, FUSO_DA_FIRMA } from '../lib/dia-da-firma.ts'
+import { dataDaFirma, inicioDoDia, corteDeHoje, janelaDaFirma, FUSO_DA_FIRMA, instante, maisNovoPrimeiro } from '../lib/dia-da-firma.ts'
 
 let passou = 0, falhou = 0
 const eq = (n: string, a: any, b: any) => {
@@ -107,6 +107,47 @@ eq('ultimo dia de fevereiro em ano comum', dataDaFirma(new Date('2026-03-01T04:3
   const set = janelaDaFirma('2026-09-01', '2026-09-30')
   const out = janelaDaFirma('2026-10-01', '2026-10-31')
   eq('o fim de setembro e o comeco de outubro', set.fimExclusivo, out.inicio)
+}
+
+// ── A ordem de instantes gravados pelo banco (o "mais recente") ──
+// O texto não serve: o Postgres corta os zeros da fração e o deslocamento
+// do fuso muda o texto sem mudar o instante.
+eq('instante: o que o PostgREST devolve (fração cortada)', instante('2026-12-15T20:14:47.2233+00:00'), Date.UTC(2026, 11, 15, 20, 14, 47, 223))
+eq('instante: seis casas de fração', instante('2026-12-15T20:14:47.224334+00:00'), Date.UTC(2026, 11, 15, 20, 14, 47, 224))
+eq('instante: segundo inteiro', instante('2026-12-15T20:14:47+00:00'), Date.UTC(2026, 11, 15, 20, 14, 47, 0))
+eq('instante: Z e +00:00 são o mesmo instante', instante('2026-12-15T20:14:47.5Z') === instante('2026-12-15T20:14:47.5+00:00'), true)
+eq('instante: -04:00 é quatro horas depois do mesmo relógio em UTC', instante('2026-12-15T07:00:00-04:00') - instante('2026-12-15T07:00:00+00:00'), 4 * 3600 * 1000)
+eq('instante: o que não se lê vale -infinito', [instante('ontem'), instante(''), instante(null), instante(undefined)].every(v => v === Number.NEGATIVE_INFINITY), true)
+{
+  const ordem = (xs: string[]) => xs.map(c => ({ criado_em: c })).sort(maisNovoPrimeiro).map(x => x.criado_em)
+  eq('mais novo primeiro: o segundo inteiro vem DEPOIS da fração (na lista do mais novo ao mais antigo)',
+    ordem(['2026-12-05T10:00:00+00:00', '2026-12-05T10:00:00.5+00:00']), ['2026-12-05T10:00:00.5+00:00', '2026-12-05T10:00:00+00:00'])
+  eq('mais novo primeiro: na virada do horário de verão, pelo instante',
+    ordem(['2026-11-01T01:30:00-04:00', '2026-11-01T01:10:00-05:00']), ['2026-11-01T01:10:00-05:00', '2026-11-01T01:30:00-04:00'])
+  eq('mais novo primeiro: data ruim vai para o fim', ordem(['xx', '2026-01-01T00:00:00+00:00', '2027-01-01T00:00:00+00:00']), ['2027-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', 'xx'])
+  // Empate no milissegundo: fica a ordem em que veio (a do banco, que vê o microssegundo)
+  eq('mais novo primeiro: empate no milissegundo mantém a ordem da leitura',
+    [{ id: 'b', criado_em: '2026-12-05T10:00:00.123999+00:00' }, { id: 'a', criado_em: '2026-12-05T10:00:00.123001+00:00' }].sort(maisNovoPrimeiro).map(x => x.id), ['b', 'a'])
+  // Varredura: em 2.000 pares de instantes aleatórios, com a fração cortada
+  // como o Postgres corta e deslocamentos de fuso variados, a ordem é a do número.
+  let erradas = 0
+  const fmt = (ms: number, desloc: number) => {
+    const d = new Date(ms + desloc * 3600 * 1000)
+    const p2 = (n: number) => String(n).padStart(2, '0')
+    let frac = String(d.getUTCMilliseconds()).padStart(3, '0').replace(/0+$/, '')
+    const sinal = desloc < 0 ? '-' : '+'
+    return `${d.getUTCFullYear()}-${p2(d.getUTCMonth() + 1)}-${p2(d.getUTCDate())}T${p2(d.getUTCHours())}:${p2(d.getUTCMinutes())}:${p2(d.getUTCSeconds())}${frac ? '.' + frac : ''}${sinal}${p2(Math.abs(desloc))}:00`
+  }
+  let semente = 7
+  const aleatorio = () => (semente = (semente * 1103515245 + 12345) % 2147483648) / 2147483648
+  for (let k = 0; k < 2000; k++) {
+    const base = Date.UTC(2026, 10, 1, 5, 0, 0)
+    const x = base + Math.floor(aleatorio() * 4000) * 250, y = base + Math.floor(aleatorio() * 4000) * 250
+    const dx = [0, -4, -5][Math.floor(aleatorio() * 3)], dy = [0, -4, -5][Math.floor(aleatorio() * 3)]
+    const r = maisNovoPrimeiro({ criado_em: fmt(x, dx) }, { criado_em: fmt(y, dy) })
+    if (Math.sign(r) !== Math.sign(y - x)) erradas++
+  }
+  eq('mais novo primeiro: varredura de 2.000 pares (fração cortada, fusos variados) sem nenhuma errada', erradas, 0)
 }
 
 console.log(`dia-da-firma: ${passou} passaram, ${falhou} falharam`)

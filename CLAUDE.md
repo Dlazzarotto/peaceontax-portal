@@ -684,6 +684,75 @@ Vêm da seção 2 da especificação. Toda mudança de código precisa respeitá
   Autorização, que lê o nível por motivo próprio: ela olha a ATRIBUIÇÃO de
   `podeContrato`, não qualquer menção a nível na tela — invariante que
   reprova código certo ensina a cadastrar exceção.
+- **O contrato recorrente se aceita por CLIQUE, e o aceite é prova**
+  (decisão do sócio, 12/2026: "mudar a aceitação do contrato sem precisar do
+  DocuSign"; `lib/aceite-por-clique.ts` e `lib/texto-de-aceite.ts`, puros;
+  `lib/aceite-servidor.ts`, `lib/contrato-ativacao.ts`; rotas
+  `/api/portal/aceite`, `PATCH /api/billing/contratos` `enviar_aceite` e
+  `aceite_balcao`; telas `components/AceiteDoPortal.tsx` e
+  `components/AceiteNoBalcao.tsx`; migração `sql/aceite-por-clique-v1.sql`).
+  O DocuSign fica para o 8879 e o parcelamento — o POST de
+  `/api/signatures/contract` recusa o recorrente quando a tabela existe.
+  O cliente lê o contrato (o MESMO html, `modo: 'clique'`, sem `/sig1/`, com
+  a cláusula do E-SIGN e da M.G.L. c. 110G), marca e clica: no débito vai ao
+  Stripe; no contrato por fatura o aceite ATIVA (`ativarContratoPorFatura`,
+  a mesma da equipe, que emite na hora a cobrança de hoje com
+  `origem: 'ativacao'` na trilha). No balcão, a equipe mostra a tela, o
+  cliente marca e digita o nome, e sai o QR. **A equipe também ativa e manda
+  o link sem aceite** (decisão do sócio): a lista mostra a situação do aceite
+  e o link avisa; o PORTAL é que exige o aceite antes do cadastro do débito.
+  **A prova** (`client_acceptances`, append-only no banco: a service role
+  perdeu update/delete): texto exato, sha256, versão, quem (`user_id` no
+  portal; `staff_id` + `nome_digitado` no balcão — `linhaDoAceite` recusa a
+  combinação que o banco recusaria), quando, IP, navegador e os TERMOS
+  (`termosDoContrato`, centavos, chaves comparadas em ordem canônica — o
+  jsonb não guarda a ordem). **Três regras**: o sha do que a tela mostrou tem
+  de ser o do texto de agora (contrato editado entre abrir e aceitar → 409,
+  "leia de novo"); o aceite vale só para AQUELE contrato e só o ÚLTIMO conta
+  (`aceiteValido(aceites, planId, termos)` — valor A → B → A pede aceite de
+  novo); e a assinatura antiga do DocuSign só vale se não houve `edited`
+  DEPOIS dela (`assinaturasQueValem`). No contrato que já cobra, a edição
+  continua valendo da próxima cobrança (decisão do sócio) — a lista só
+  informa "aceite anterior à última edição". **Antes da migração** tudo
+  segue pelo DocuSign: `FaltaMigracaoDoAceite` derruba só o aceite, a lista
+  diz por quê (`aceiteIndisponivel`) e nunca mostra "sem aceite" falso.
+  **O "mais recente" é pelo INSTANTE, nunca pelo texto** (`instante` e
+  `maisNovoPrimeiro` de `lib/dia-da-firma.ts`; `autorizacaoVigente` no
+  webhook): o Postgres grava `10:00:00+00:00` quando o microssegundo é zero, e
+  `localeCompare` punha esse segundo inteiro DEPOIS de `10:00:00.5+00:00` —
+  valeria o aceite errado, a revogação não contaria, ficaria ativo o cartão
+  antigo. 133 casos em `testes/aceite-por-clique.mts`.
+- **O cartão autorizado fica guardado e se cobra no Receber — só cartão, só
+  o que a autorização promete** (decisão do sócio, 12/2026;
+  `lib/cartao-salvo.ts`, puro; `lib/cartao-salvo-servidor.ts`; rotas
+  `/api/billing/cobranca-salva`, `/api/billing/cartao-balcao`,
+  `/api/portal/cartao`; quadro `components/CartaoSalvoNoReceber.tsx`; tabela
+  `client_payment_methods`, em que só as colunas da remoção se alteram).
+  O cliente autoriza no aceite do contrato (caixa a mais), no portal ou no
+  balcão; a autorização (`textoDaAutorizacao`, versionada) entra em
+  `client_acceptances` como `cobranca_avulsa`, e o cartão só é guardado pelo
+  webhook com essa autorização (`meta.kind === 'cartao_avulso'` com
+  `aceiteId`, ou `aceiteAvulsoId` no débito do contrato). Revogar também é
+  linha (`revogacao_avulsa`). **Quem decide é `decidirCobrancaSalva`, na
+  ORDEM das respostas úteis** — sem cartão, conta bancária
+  (`pedir_aprovacao`: a cobrança avulsa em conta pede a aprovação do cliente
+  a cada vez; a aprovação por clique no e-mail é a fase 2), cartão vencido,
+  orçamento, não pagável, fatura do débito automático, parcelada, ACH a
+  caminho, e-mail da fatura que não saiu (a autorização promete a fatura por
+  e-mail ANTES da cobrança; sem registro é "não se sabe" e também não cobra)
+  — e o valor pela MESMA `decidirValorDaCobranca` do "Cobrar no cartão". A
+  tela e a rota chamam a mesma `cartaoNaFatura`. **A trilha
+  (`saved_card_charge_requested`) vem ANTES do `paymentIntents.create`**
+  (`off_session`, só `card`), com `idempotencyKey` derivada do que já entrou,
+  do valor, do cartão e das falhas registradas (`chaveDaCobrancaSalva`): dois
+  cliques ou duas pessoas não cobram duas vezes. **A baixa é do webhook**
+  (`payment_intent.succeeded` com `metadata.invoice_id`), nunca da rota.
+  Exige `receber` e `canAccessClient`. Remover a autorização NÃO desliga o
+  método no Stripe (pode ser o do débito do contrato). 65 casos em
+  `testes/cartao-salvo.mts`. **Não testado daqui**: o Stripe de verdade
+  (cobrança fora de sessão, 3D Secure, `setup` do cartão) — o container não
+  tem chave; o resto foi exercitado no build de produção contra o PostgREST
+  simulado (52 conferências nas rotas, 25 nas telas, 11 antes da migração).
 - **Cobrar pelo Stripe cobra o valor DIGITADO, pela mesma regra na tela e
   na rota** (`decidirValorDaCobranca` em `lib/cobranca-balcao.ts`,
   `/api/billing/stripe-checkout`, modal de Receber). O botão "Cobrar no
@@ -2224,6 +2293,15 @@ middleware.ts        controle de acesso por rota
   com a firma: aí a desistência segue — o agendar recusa entrada devolvida, e
   recusar aqui também deixaria o plano sem saída —, mas o aviso ao cliente não
   diz que "nada foi cobrado".
+- **Aceite por clique, o que ficou para depois** (decisão do sócio): a
+  aprovação por UM clique no e-mail da cobrança avulsa em conta bancária
+  (hoje a conta guardada é recusada no Receber com o caminho do link de
+  pagamento); um link de aceite sem login para quem não tem portal (hoje é o
+  convite ou o balcão); e a redação dos textos de `lib/texto-de-aceite.ts`,
+  que precisa da revisão jurídica do sócio — mudou a redação, muda a VERSÃO.
+  Envelope do DocuSign de contrato recorrente que já estava pendente segue
+  válido lá: anular no DocuSign, senão o cliente assina um documento que o
+  sistema não lê mais.
 - **A trava de duplicidade do livro não aceita duas transações iguais no
   mesmo dia** (`bank_tx_dedupe_idx`: mesmo cliente, data, descrição e valor)
   — e duas compras iguais no mesmo dia EXISTEM (pedágio, café, duas cobranças
