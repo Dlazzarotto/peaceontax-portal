@@ -4,8 +4,9 @@
 // (lib/aceite-por-clique.ts), o texto aceito (lib/texto-de-aceite.ts) e
 // quando o cartão guardado se cobra (lib/cartao-salvo.ts). Aqui fica só o
 // que fala com o banco, o Stripe e o e-mail — e é por aqui que passam as
-// três portas: o portal do cliente, o balcão (a equipe com o cliente na
-// mesa) e o webhook do Stripe.
+// quatro portas: o portal do cliente, o link pessoal mandado por e-mail
+// (lib/aceite-link-servidor.ts), o balcão (a equipe com o cliente na mesa) e
+// o webhook do Stripe.
 //
 // Antes da migração (sql/aceite-por-clique-v1.sql) as tabelas não existem:
 // quem lê recebe `FaltaMigracaoDoAceite` e decide — a lista de contratos
@@ -241,8 +242,8 @@ export async function clienteDoStripe(db: any, stripe: Stripe, cliente: { id: st
 export async function criarSessaoDoCartao(db: any, stripe: Stripe, p: {
   cliente: { id: string; name?: string | null; email?: string | null; language?: string | null }
   aceiteId: string
-  origem: 'portal' | 'balcao'
-  /** a tela para onde o cliente volta: o portal, ou a página de "pronto" do balcão */
+  origem: 'portal' | 'balcao' | 'email'
+  /** a tela para onde o cliente volta: o portal, a página do link, ou a de "pronto" do balcão */
   voltarPara: string
   baseUrl?: string
 }): Promise<{ url: string; sessionId: string }> {
@@ -281,7 +282,7 @@ export async function gravarFormaSalva(db: any, p: {
   aceiteId: string
   customer: string
   pm: Stripe.PaymentMethod
-  origem: 'portal' | 'balcao' | 'contrato'
+  origem: 'portal' | 'balcao' | 'contrato' | 'email'
 }): Promise<GravacaoDaForma> {
   const pm = p.pm
   const tipo = pm.type === 'card' ? 'card' : pm.type === 'us_bank_account' ? 'us_bank_account' : null
@@ -343,23 +344,25 @@ const QUANDO = (iso: string) => new Intl.DateTimeFormat('en-US', {
 export async function enviarCopiaDoAceite(p: {
   cliente: { name?: string | null; email?: string | null; language?: string | null }
   quando: string
-  origem: 'portal' | 'balcao'
+  origem: 'portal' | 'balcao' | 'email'
   nome: string
+  /** origem 'email': o endereço para onde o link foi — é parte de "quem" */
+  emailDestino?: string | null
   ip: string | null
   contrato?: { html: string; sha: string } | null
   autorizacao?: { texto: string; sha: string } | null
 }): Promise<{ ok: boolean; motivo?: string }> {
   const lang = idiomaDoAceite(p.cliente.language)
   const T = lang === 'pt'
-    ? { assunto: `Cópia do seu aceite — ${FIRM.name}`, intro: 'Segue a cópia do que você aceitou eletronicamente. Guarde este e-mail.', quando: 'Data e hora', quem: 'Aceito por', onde: 'Onde', portal: 'portal do cliente', balcao: 'no escritório, com a nossa equipe', ip: 'Endereço IP', codigo: 'Código de verificação (SHA-256)', aut: 'Autorização de cobrança de serviços avulsos' }
+    ? { assunto: `Cópia do seu aceite — ${FIRM.name}`, intro: 'Segue a cópia do que você aceitou eletronicamente. Guarde este e-mail.', quando: 'Data e hora', quem: 'Aceito por', onde: 'Onde', portal: 'portal do cliente', balcao: 'no escritório, com a nossa equipe', email: 'link pessoal enviado por e-mail a', ip: 'Endereço IP', codigo: 'Código de verificação (SHA-256)', aut: 'Autorização de cobrança de serviços avulsos' }
     : lang === 'es'
-      ? { assunto: `Copia de su aceptación — ${FIRM.name}`, intro: 'Esta es la copia de lo que usted aceptó electrónicamente. Guarde este correo.', quando: 'Fecha y hora', quem: 'Aceptado por', onde: 'Dónde', portal: 'portal del cliente', balcao: 'en la oficina, con nuestro equipo', ip: 'Dirección IP', codigo: 'Código de verificación (SHA-256)', aut: 'Autorización de cobro de servicios adicionales' }
-      : { assunto: `Copy of your acceptance — ${FIRM.name}`, intro: 'Here is a copy of what you accepted electronically. Please keep this e-mail.', quando: 'Date and time', quem: 'Accepted by', onde: 'Where', portal: 'client portal', balcao: 'at our office, with our staff', ip: 'IP address', codigo: 'Verification code (SHA-256)', aut: 'Authorization to charge additional services' }
+      ? { assunto: `Copia de su aceptación — ${FIRM.name}`, intro: 'Esta es la copia de lo que usted aceptó electrónicamente. Guarde este correo.', quando: 'Fecha y hora', quem: 'Aceptado por', onde: 'Dónde', portal: 'portal del cliente', balcao: 'en la oficina, con nuestro equipo', email: 'enlace personal enviado por correo a', ip: 'Dirección IP', codigo: 'Código de verificación (SHA-256)', aut: 'Autorización de cobro de servicios adicionales' }
+      : { assunto: `Copy of your acceptance — ${FIRM.name}`, intro: 'Here is a copy of what you accepted electronically. Please keep this e-mail.', quando: 'Date and time', quem: 'Accepted by', onde: 'Where', portal: 'client portal', balcao: 'at our office, with our staff', email: 'personal link e-mailed to', ip: 'IP address', codigo: 'Verification code (SHA-256)', aut: 'Authorization to charge additional services' }
   const linha = (rotulo: string, valor: string) => `<tr><td style="padding:2px 12px 2px 0;color:#6a7a9a">${escaparHtml(rotulo)}</td><td>${escaparHtml(valor)}</td></tr>`
   const registro = `<table style="font-size:13px;border-collapse:collapse;margin:12px 0">
     ${linha(T.quando, QUANDO(p.quando))}
     ${linha(T.quem, p.nome)}
-    ${linha(T.onde, p.origem === 'portal' ? T.portal : T.balcao)}
+    ${linha(T.onde, p.origem === 'portal' ? T.portal : p.origem === 'email' ? `${T.email} ${p.emailDestino || ''}`.trim() : T.balcao)}
     ${p.ip ? linha(T.ip, p.ip) : ''}
   </table>`
   const contrato = p.contrato

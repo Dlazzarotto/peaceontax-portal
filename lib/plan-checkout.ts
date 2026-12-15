@@ -60,6 +60,13 @@ export async function criarSessaoDoPlano(db: any, stripe: Stripe, plan: any, opt
    * o cartão autorizado — o mesmo que ele acabou de cadastrar.
    */
   aceiteAvulsoId?: string | null
+  /**
+   * Para onde o cliente volta do Stripe, no contrato recorrente. O padrão é
+   * o portal; quem aceitou pelo LINK do e-mail pode não ter login, e voltar
+   * ao portal o mandaria à tela de login — volta à página do link
+   * (/aceite/concluido), que não pede nada.
+   */
+  voltarPara?: string
 }): Promise<{ url: string; sessionId: string; recusadas: string[] }> {
   if (!STATUS_QUE_GERAM_LINK.includes(plan.status)) {
     throw new Error(`Plano em status '${plan.status}' não gera novo link`)
@@ -146,6 +153,8 @@ export async function criarSessaoDoPlano(db: any, stripe: Stripe, plan: any, opt
     // mensal no Stripe, cobrando o valor do trimestre TODO MÊS.
     const primeira = ancoraDoDebito(normalizarDiaCobranca(plan.due_day), plan.start_date, plan.billing_interval, dataDaFirma())
     const anchor = new Date(`${primeira}T12:00:00Z`)
+    const destino = opts.voltarPara || '/portal/payments'
+    const volta = (q: string) => `${base}${destino}${destino.includes('?') ? '&' : '?'}${q}`
     const metadata: Record<string, string> = {
       planId, planKind: 'bookkeeping', clientId: plan.client_id,
       ...(opts.aceiteAvulsoId ? { aceiteAvulsoId: opts.aceiteAvulsoId } : {}),
@@ -169,8 +178,8 @@ export async function criarSessaoDoPlano(db: any, stripe: Stripe, plan: any, opt
       }],
       subscription_data: { trial_end: Math.floor(anchor.getTime() / 1000), metadata },
       metadata,
-      success_url: `${base}/portal/payments?plan=subscription_success`,
-      cancel_url: `${base}/portal/payments?plan=cancelled`,
+      success_url: volta('plan=subscription_success'),
+      cancel_url: volta('plan=cancelled'),
       locale,
     }))
     session = r.session

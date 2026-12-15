@@ -1392,8 +1392,12 @@ titulo('TODA ROTA DE API CONFERE QUEM CHAMA')
   ]
   // getAuth() (equipe x cliente), getUser() + filtro por user_id (rotas do
   // portal), nivel da equipe (WhatsApp), CRON_SECRET, assinatura do Stripe
-  // e assinatura da Twilio (o header chega em minusculo).
-  const CONFERE = /getAuth\(|getUser\(|autorDaRequisicao\(|CRON_SECRET|constructEvent|twilio-signature/i
+  // e assinatura da Twilio (o header chega em minusculo). E linkDoAceite: a
+  // rota publica do aceite por e-mail nao tem sessao -- quem identifica e o
+  // LINK (impressao digital, prazo, e-mail do cadastro). Vale como
+  // conferencia SO porque a secao do aceite por link (abaixo) confere o que
+  // ele faz, onde mora e que so a rota dele o chama.
+  const CONFERE = /getAuth\(|getUser\(|autorDaRequisicao\(|CRON_SECRET|constructEvent|twilio-signature|linkDoAceite\(/i
   const soltas = []
   for (const arq of arquivos(join(raiz, 'app', 'api'), ['route.ts'])) {
     const nome = rel(arq)
@@ -1445,6 +1449,35 @@ titulo('TODA ROTA DE API CONFERE QUEM CHAMA')
     falta('Cada verbo de cada rota confere quem chama', `sem conferencia no proprio verbo: ${verbosSoltos.join(', ')}`)
   else
     ok(`Cada verbo de cada rota confere quem chama (${verbosVistos} verbos)`)
+
+  // As listas PUBLICAS do middleware sao FECHADAS, e quem as abre muda esta
+  // conferencia junto. Uma entrada em PUBLIC ou API_PUBLIC tira a rota do
+  // portao de login -- e ate o aceite por link nenhuma conferencia dizia
+  // que lista era essa: o comentario de ABERTAS ("a mesma lista de
+  // API_PUBLIC") era so comentario. Rota nova que precise ser publica entra
+  // aqui, com o motivo.
+  const mw = semComentario(existsSync(join(raiz, 'middleware.ts')) ? readFileSync(join(raiz, 'middleware.ts'), 'utf8') : '')
+  const listaDoMiddleware = nome => {
+    const m = new RegExp(`const ${nome}\\s*=\\s*\\[([\\s\\S]*?)\\]`).exec(mw)
+    return m ? [...m[1].matchAll(/'([^']+)'/g)].map(x => x[1]).sort() : null
+  }
+  const PUBLICAS_ESPERADAS = {
+    PUBLIC: ['/login', '/invite', '/reset-password', '/auth/callback', '/api/invite', '/agendar', '/privacy',
+      '/terms', '/privacidade', '/staff-setup',
+      '/aceite'], // a pagina do aceite pelo link do e-mail: o cliente nao tem login
+    API_PUBLIC: ['/api/invite', '/api/agenda/slots', '/api/agenda/bookings', '/api/agenda/tipos',
+      '/api/stripe/webhook', '/api/sms/webhook', '/api/cron', '/api/firm/setup', '/api/portal/contract-return',
+      '/api/aceite/link'], // confere o LINK (linkDoAceite)
+  }
+  for (const [nome, esperada] of Object.entries(PUBLICAS_ESPERADAS)) {
+    const lida = listaDoMiddleware(nome)
+    const ordenada = [...esperada].sort()
+    if (!lida) falta(`Lista ${nome} do middleware e a declarada`, 'lista nao encontrada no middleware -- ancora perdida e FALHA')
+    else if (JSON.stringify(lida) !== JSON.stringify(ordenada)) {
+      const sobra = lida.filter(x => !ordenada.includes(x)), some = ordenada.filter(x => !lida.includes(x))
+      falta(`Lista ${nome} do middleware e a declarada`, `${sobra.length ? 'abertas sem declarar: ' + sobra.join(', ') : ''}${sobra.length && some.length ? ' · ' : ''}${some.length ? 'declaradas e fora do middleware: ' + some.join(', ') : ''}`)
+    } else ok(`Lista ${nome} do middleware e a declarada (${lida.length})`)
+  }
 }
 
 titulo('O NAVEGADOR NAO LE TABELA DIRETO')
@@ -2005,6 +2038,43 @@ function tabelasQueJaExistemNoBanco() {
     for (const c of tabelasCriadasEm(readFileSync(join(raiz, nome), 'utf8'))) if (!daRaiz.has(c.tabela)) daRaiz.set(c.tabela, nome)
   }
   return { painel, daRaiz, todas: new Set([...painel, ...daRaiz.keys()]) }
+}
+// As colunas de um `create table if not exists public.<tb> (...)` (sem as
+// restricoes de tabela), lidas do SQL SEM comentario. null = create nao achado.
+function colunasDoCreateEm(sql, tb) {
+  const m = new RegExp(`create\\s+table\\s+if\\s+not\\s+exists\\s+public\\.${tb}\\s*\\(`, 'i').exec(sql)
+  if (!m) return null
+  let corpo = '', prof = 1
+  for (let i = m.index + m[0].length; i < sql.length; i++) {
+    const ch = sql[i]
+    if (ch === '(') prof++
+    if (ch === ')' && --prof === 0) break
+    corpo += ch
+  }
+  const itens = []
+  let d = 0, atual = ''
+  for (const ch of corpo) {
+    if (ch === '(') d++
+    if (ch === ')') d--
+    if (ch === ',' && d === 0) { itens.push(atual); atual = '' } else atual += ch
+  }
+  itens.push(atual)
+  return itens.map(s => s.trim()).filter(Boolean)
+    .filter(s => !/^(constraint|primary\s+key|unique|check|foreign\s+key|exclude)\b/i.test(s))
+    .map(s => s.split(/\s+/)[0].replace(/"/g, '').toLowerCase())
+}
+// A migracao que cria tabela NOVA confere a forma logo depois do create e
+// ANTES de qualquer indice dela, com a lista INTEIRA das colunas do create
+// (o nome pode existir no banco com outra forma: `if not exists` adotaria a
+// velha calado). true = a guarda esta la, completa e no lugar.
+function guardaDaFormaEm(sql, tb) {
+  const cols = colunasDoCreateEm(sql, tb)
+  const iCria = sql.search(new RegExp(`create\\s+table\\s+if\\s+not\\s+exists\\s+public\\.${tb}\\s*\\(`, 'i'))
+  const iIndice = sql.search(new RegExp(`create\\s+(?:unique\\s+)?index\\s+if\\s+not\\s+exists\\s+\\w+\\s+on\\s+public\\.${tb}\\b`, 'i'))
+  const g = new RegExp(`unnest\\(array\\[([^\\]]*)\\]\\)[^;]{0,400}?information_schema\\.columns[^;]{0,200}?table_name\\s*=\\s*'${tb}'[\\s\\S]{0,800}?raise\\s+exception`, 'i').exec(sql)
+  const naGuarda = g ? [...g[1].matchAll(/'([a-z_][a-z0-9_]*)'/g)].map(x => x[1]) : []
+  const mesmaLista = !!cols && cols.length > 0 && naGuarda.length === cols.length && cols.every(c => naGuarda.includes(c))
+  return !!g && mesmaLista && g.index > iCria && iIndice > g.index
 }
 {
   const { painel, daRaiz } = tabelasQueJaExistemNoBanco()
@@ -4203,38 +4273,7 @@ titulo('ACEITE POR CLIQUE E CARTAO SALVO')
     // E se ainda assim o nome existir (tabela que nenhum arquivo conhece), a
     // migracao para dizendo qual tabela e quais colunas faltam -- com a lista
     // INTEIRA das colunas do create, conferida aqui, antes de qualquer indice.
-    const colunasDoCreate = tb => {
-      const m = new RegExp(`create\\s+table\\s+if\\s+not\\s+exists\\s+public\\.${tb}\\s*\\(`, 'i').exec(sql)
-      if (!m) return null
-      let corpo = '', prof = 1
-      for (let i = m.index + m[0].length; i < sql.length; i++) {
-        const ch = sql[i]
-        if (ch === '(') prof++
-        if (ch === ')' && --prof === 0) break
-        corpo += ch
-      }
-      const itens = []
-      let d = 0, atual = ''
-      for (const ch of corpo) {
-        if (ch === '(') d++
-        if (ch === ')') d--
-        if (ch === ',' && d === 0) { itens.push(atual); atual = '' } else atual += ch
-      }
-      itens.push(atual)
-      return itens.map(s => s.trim()).filter(Boolean)
-        .filter(s => !/^(constraint|primary\s+key|unique|check|foreign\s+key|exclude)\b/i.test(s))
-        .map(s => s.split(/\s+/)[0].replace(/"/g, '').toLowerCase())
-    }
-    const semGuarda = []
-    for (const tb of doAceite) {
-      const cols = colunasDoCreate(tb)
-      const iCria = sql.search(new RegExp(`create\\s+table\\s+if\\s+not\\s+exists\\s+public\\.${tb}\\s*\\(`, 'i'))
-      const iIndice = sql.search(new RegExp(`create\\s+(?:unique\\s+)?index\\s+if\\s+not\\s+exists\\s+\\w+\\s+on\\s+public\\.${tb}\\b`, 'i'))
-      const g = new RegExp(`unnest\\(array\\[([^\\]]*)\\]\\)[^;]{0,400}?information_schema\\.columns[^;]{0,200}?table_name\\s*=\\s*'${tb}'[\\s\\S]{0,800}?raise\\s+exception`, 'i').exec(sql)
-      const naGuarda = g ? [...g[1].matchAll(/'([a-z_][a-z0-9_]*)'/g)].map(x => x[1]) : []
-      const mesmaLista = cols && cols.length > 0 && naGuarda.length === cols.length && cols.every(c => naGuarda.includes(c))
-      if (!g || !mesmaLista || !(g.index > iCria && iIndice > g.index)) semGuarda.push(tb)
-    }
+    const semGuarda = doAceite.filter(tb => !guardaDaFormaEm(sql, tb))
     confere('Banco: a migracao do aceite confere a forma de cada tabela antes dos indices',
       doAceite.length === 2 && semGuarda.length === 0,
       `nome que ja existe com outra forma voltaria a parar numa linha sem defeito: ${semGuarda.join(', ') || '(tabelas do aceite nao lidas)'}`)
@@ -4252,7 +4291,7 @@ titulo('ACEITE POR CLIQUE E CARTAO SALVO')
       && doAceite.every(tb => srv.includes(`from('${tb}')`)) && leVelha.length === 0,
       `o codigo leria tabela que a migracao nao cria, ou a falta da migracao seria confundida com outro defeito${leVelha.length ? ': ' + leVelha.join(', ') : ''}`)
     // 6. Tela de cliente nao importa modulo de servidor.
-    const proibidos = /from '@\/lib\/(aceite-por-clique|aceite-servidor|cartao-salvo-servidor|contrato-ativacao)'/
+    const proibidos = /from '@\/lib\/(aceite-por-clique|aceite-servidor|cartao-salvo-servidor|contrato-ativacao|aceite-link-servidor|aceite-por-link)'/
     const fora = []
     for (const arq of [...arquivos(join(raiz, 'app'), ['.tsx']), ...arquivos(join(raiz, 'components'), ['.tsx'])]) {
       const c = readFileSync(arq, 'utf8')
@@ -4264,6 +4303,136 @@ titulo('ACEITE POR CLIQUE E CARTAO SALVO')
       /action: 'enviar_aceite'/.test(tela) && /<AceiteNoBalcao /.test(tela) && /<CartaoSalvoNoReceber /.test(tela)
       && /planosDados\.aceiteIndisponivel \?/.test(tela),
       'o aceite existiria na rota e nao na tela')
+  }
+}
+
+titulo('ACEITE PELO LINK DO E-MAIL')
+// Decisao do socio (12/2026): "o cliente aceita pelo e-mail, como eu tinha
+// pedido". O aceite por clique saiu so pelo portal (com login) e recusava
+// quem nao tinha login -- a carteira importada inteira. Agora o e-mail leva
+// um link PESSOAL: abre sem senha, le, aceita e vai ao Stripe. Sem sessao,
+// quem identifica e o link -- e e por isso que cada elo e conferido aqui.
+{
+  const semComent = s => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1')
+  const ler = a => existsSync(join(raiz, a)) ? semComent(readFileSync(join(raiz, a), 'utf8')) : ''
+  const confere = (nome, cond, porque) => cond ? ok(nome) : falta(nome, porque)
+  const puro = ler('lib/aceite-por-link.ts'), srvLink = ler('lib/aceite-link-servidor.ts')
+  const rota = ler('app/api/aceite/link/route.ts'), pagina = ler('app/aceite/page.tsx')
+  const volta = ler('app/aceite/concluido/page.tsx'), contratos = ler('app/api/billing/contratos/route.ts')
+  const regra = ler('lib/aceite-por-clique.ts'), ordem = ler('scripts/ordem-das-migracoes.mjs')
+  const sqlBruto = existsSync(join(raiz, 'sql/aceite-por-link-v1.sql')) ? readFileSync(join(raiz, 'sql/aceite-por-link-v1.sql'), 'utf8') : ''
+  if (![puro, srvLink, rota, pagina, volta, contratos, regra, ordem, sqlBruto].every(Boolean)) {
+    falta('Ancoras do aceite pelo link', 'arquivo inexistente -- ancora perdida e FALHA')
+  } else {
+    const sql = sqlBruto.replace(/--.*$/gm, '')
+    // 1. linkDoAceite e a conferencia de QUEM CHAMA da rota publica (aceita
+    // como tal na secao das rotas): mora num lugar so e faz as quatro coisas,
+    // nesta ordem -- forma antes do banco, busca pela impressao digital,
+    // contrato do MESMO cliente, situacao do link.
+    const corpoDe = (txt, nome) => {
+      const m = new RegExp(`export async function ${nome}\\(`).exec(txt)
+      if (!m) return ''
+      const prox = txt.slice(m.index + 30).search(/\nexport /)
+      return txt.slice(m.index, prox < 0 ? txt.length : m.index + 30 + prox)
+    }
+    const fn = corpoDe(srvLink, 'linkDoAceite')
+    const passos = [
+      /if \(!tokenBemFormado\(token\)\) return \{ situacao: 'inexistente'/,
+      /\.eq\('token_sha256', shaDoToken\(token\)\)/,
+      /if \(!plano \|\| plano\.client_id !== link\.client_id\) return \{ situacao: 'inexistente'/,
+      /const situacao = situacaoDoLink\(link, plano\.clients\?\.email, agora\)\s*if \(situacao !== 'valido'\) return/,
+    ].map(r => fn.search(r))
+    confere('Link: linkDoAceite confere forma, impressao digital, cliente e situacao -- nesta ordem',
+      passos.every(i => i > 0) && passos.every((i, k) => k === 0 || i > passos[k - 1]),
+      'a rota publica aceitaria um link que nao prova nada (o link e a unica identidade ali)')
+    confere('Link: a situacao olha encerrado, prazo pelo instante e o e-mail de HOJE',
+      /if \(link\.encerrado_em\) return 'encerrado'/.test(puro)
+      && /if \(!\(instante\(link\.expira_em\) > agora\.getTime\(\)\)\) return 'expirado'/.test(puro)
+      && /const doLink = emailDoLink\(link\.email\)\s*if \(!doLink \|\| doLink !== emailDoLink\(emailDoCadastro\)\) return 'email_mudou'/.test(puro),
+      'link substituido, vencido ou mandado ao e-mail antigo continuaria abrindo o contrato')
+    // So a rota do link usa o link como identidade; ninguem mais o define.
+    const usam = [], definem = []
+    for (const arq of [...arquivos(join(raiz, 'app'), ['.ts', '.tsx']), ...arquivos(join(raiz, 'lib'), ['.ts'])]) {
+      const c = semComent(readFileSync(arq, 'utf8'))
+      if (/\blinkDoAceite\(/.test(c.replace(/export async function linkDoAceite\(/g, ''))) usam.push(rel(arq))
+      if (/function linkDoAceite\(/.test(c)) definem.push(rel(arq))
+    }
+    confere('Link: so a rota do aceite por link usa o link como identidade',
+      JSON.stringify(usam) === JSON.stringify(['app/api/aceite/link/route.ts'])
+      && JSON.stringify(definem) === JSON.stringify(['lib/aceite-link-servidor.ts']),
+      `o link viraria passe para outra rota publica: ${[...usam, ...definem].join(', ')}`)
+    // 2. A rota publica: so POST (o token no corpo, nunca na URL) e o link
+    // conferido ANTES de qualquer leitura do contrato.
+    const verbos = [...rota.matchAll(/export\s+(?:async\s+function|const)\s+(GET|POST|PUT|PATCH|DELETE)\b/g)].map(m => m[1])
+    const post = corpoDe(rota, 'POST')
+    const iLink = post.search(/r = await linkDoAceite\(db, b\?\.token\)/)
+    const iLeitura = post.search(/\.from\(|itensDoContrato\(|aceitesDoCliente\(|carregarContrato\(|marcasDaTrilha\(/)
+    confere('Link: a rota publica so tem POST e confere o link antes de ler o contrato',
+      JSON.stringify(verbos) === '["POST"]' && iLink > 0 && iLeitura > iLink,
+      'o token iria na URL (log, Referer, historico), ou o contrato seria lido antes de saber quem pede')
+    // 3. O banco nunca guarda o link: so a impressao digital.
+    const ins = (srvLink.match(/from\('client_acceptance_links'\)\.insert\(\{([\s\S]*?)\}\)/) || [])[1] || ''
+    const colsLink = colunasDoCreateEm(sql, 'client_acceptance_links') || []
+    confere('Link: o banco guarda a impressao digital, nunca o token',
+      /token_sha256: shaDoToken\(token\)/.test(ins) && !/\btoken\s*[:,]/.test(ins.replace(/token_sha256: shaDoToken\(token\)/, ''))
+      && colsLink.includes('token_sha256') && !colsLink.includes('token')
+      && /check \(token_sha256 ~ '\^\[0-9a-f\]\{64\}\$'\)/.test(sql),
+      'quem lesse a tabela (backup, painel, vazamento) teria links que abrem contratos')
+    // 4. O link vai no FRAGMENTO (/aceite#...): o navegador nao o manda ao
+    // servidor; a pagina o le do hash e o manda no corpo do POST.
+    const naUrl = []
+    for (const arq of [...arquivos(join(raiz, 'app'), ['.ts', '.tsx']), ...arquivos(join(raiz, 'lib'), ['.ts'])]) {
+      if (/aceite[^'"`\n]{0,40}\?token=/.test(semComent(readFileSync(arq, 'utf8')))) naUrl.push(rel(arq))
+    }
+    confere('Link: vai no fragmento da URL, lido do hash e mandado no corpo',
+      /return `\$\{String\(base \|\| ''\)\.replace\(\/\\\/\+\$\/, ''\)\}\/aceite#\$\{token\}`/.test(puro)
+      && /botao: \{ texto: T\.botao, url: urlDoLink\(APP_URL, link\.token\) \}/.test(contratos)
+      && /window\.location\.hash/.test(pagina) && /JSON\.stringify\(corpo\)/.test(pagina)
+      && /pedir\(\{ token: tk, acao: 'ver' \}\)/.test(pagina) && naUrl.length === 0,
+      `o token iria ao servidor na URL (log da Vercel, Referer): ${naUrl.join(', ') || 'a montagem do link ou a leitura da pagina mudou'}`)
+    // 5. A volta do Stripe nao leva o link e nao pede login.
+    const voltas = (rota.match(/voltarPara:/g) || []).length
+    const voltasCertas = (rota.match(/voltarPara: voltaDoLink\(lang\)/g) || []).length
+    confere('Link: o Stripe devolve a uma pagina publica, sem o link',
+      voltas >= 3 && voltasCertas === voltas
+      && /const voltaDoLink = \(lang: Idioma\) => `\/aceite\/concluido\?lang=\$\{lang\}`/.test(rota)
+      && !/token|hash/.test(volta),
+      'o cliente voltaria do Stripe a uma tela que pede login, ou o link ficaria gravado no Stripe')
+    // 6. O botao manda o link -- e nao recusa mais quem nao tem login.
+    const enviar = (contratos.match(/async function enviarParaAceite\([\s\S]*?\n\}/) || [])[0] || ''
+    confere('Link: "Enviar p/ aceite" decide o canal e manda o link, sem exigir login',
+      /const canal = canalDoPedido\(\{ linkDisponivel: disponivel, email: cliente\.email, temLogin: !!cliente\.user_id \}\)/.test(enviar)
+      && /if \(canal\.canal === 'nenhum'\) return NextResponse\.json\(\{ error: canal\.motivo \}, \{ status: 409 \}\)/.test(enviar)
+      && /link = await criarLinkDoAceite\(db, \{ plano, email: canal\.email, por: auth\.userId \}\)/.test(enviar)
+      && !/user_id\) \{\s*return NextResponse\.json\(\{ error: 'O cliente ainda não tem acesso ao portal/.test(enviar),
+      'o aceite voltaria a ser so pelo portal -- o defeito que o socio apontou')
+    // 7. A origem 'email' e a do banco, e leva a prova do link.
+    const origensLib = ((regra.match(/ORIGENS_DO_ACEITE = \[([^\]]*)\]/) || [])[1] || '').match(/'[a-z]+'/g) || []
+    const origensSql = ((sql.match(/add constraint client_acceptances_origem_ck\s+check \(origem in \(([^)]*)\)\)/) || [])[1] || '').match(/'[a-z]+'/g) || []
+    confere('Link: as origens do aceite sao as mesmas no codigo e no CHECK do banco',
+      origensLib.length === 3 && JSON.stringify([...origensLib].sort()) === JSON.stringify([...origensSql].sort()),
+      `o banco recusaria o aceite que o codigo grava (ou aceitaria origem que o codigo nao conhece): ${origensLib.join(',')} x ${origensSql.join(',')}`)
+    confere('Link: o aceite pelo link grava QUAL link e para qual e-mail',
+      /if \(p\.origem === 'email' && \(!p\.linkId \|\| !emailDestino\)\) \{\s*throw/.test(regra)
+      && /const peloLink = p\.origem === 'email' \? \{ link_id: p\.linkId, email_destino: emailDestino \} : \{\}/.test(regra)
+      && /origem = 'email' and link_id is not null/.test(sql),
+      'o aceite pelo link nao provaria quem aceitou (sem login, a prova e o link e o e-mail)')
+    // 8. A migracao: tabela nova, forma conferida antes dos indices, um link
+    // aberto por contrato, o link nao se reescreve, e roda depois do aceite.
+    const jaNoBanco = tabelasQueJaExistemNoBanco()
+    const novas = tabelasCriadasEm(sqlBruto).map(c => c.tabela)
+    confere('Link: a migracao cria tabela nova e confere a forma antes dos indices',
+      jaNoBanco.painel.size >= 30 && JSON.stringify(novas) === '["client_acceptance_links"]'
+      && !jaNoBanco.todas.has('client_acceptance_links') && guardaDaFormaEm(sql, 'client_acceptance_links'),
+      'nome que ja existe com outra forma pararia a migracao numa linha sem defeito')
+    confere('Link: um link aberto por contrato, e o link nao se reescreve',
+      /create unique index if not exists client_acceptance_links_aberto_uk\s+on public\.client_acceptance_links \(plan_id\) where encerrado_em is null/.test(sql)
+      && /revoke update, delete, truncate on public\.client_acceptance_links from service_role/.test(sql)
+      && /grant update \(encerrado_em, motivo_encerramento\) on public\.client_acceptance_links to service_role/.test(sql),
+      'dois links valendo para o mesmo contrato (o Reenviar deixaria o velho aberto), ou o prazo e a impressao digital reescritos')
+    confere('Link: a migracao roda depois da do aceite (ordem declarada)',
+      /'sql\/aceite-por-link-v1\.sql':\s*\['sql\/aceite-por-clique-v1\.sql'\]/.test(ordem),
+      'a ordem alfabetica nao garante: sem a tabela do aceite, o alter da migracao do link falha')
   }
 }
 

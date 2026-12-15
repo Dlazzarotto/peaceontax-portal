@@ -139,6 +139,16 @@ eq('decidir: balcão não aceita fatura ativa', (decidirAceite({ ...balcao, plan
 eq('decidir: balcão exige o nome (400)', (decidirAceite({ ...balcao, nomeDigitado: '  Jo  ' }) as any).status, 400)
 eq('decidir: balcão com nome curto mas válido', decidirAceite({ ...balcao, nomeDigitado: 'Ana' }).ok, true)
 eq('decidir: o portal não pede nome', decidirAceite({ ...base, nomeDigitado: '' }).ok, true)
+// O link do e-mail é o cliente SOZINHO, como o portal: só o que a equipe enviou.
+const peloEmail = { ...base, origem: 'email' as const }
+eq('decidir: link do e-mail, débito → Stripe', decidirAceite(peloEmail), { ok: true, depois: 'stripe' })
+eq('decidir: link do e-mail, fatura → ativar', decidirAceite({ ...peloEmail, plano: fat() }), { ok: true, depois: 'ativar' })
+eq('decidir: link do e-mail não aceita rascunho que não foi enviado', (decidirAceite({ ...peloEmail, situacao: 'nada', plano: plano({ status: 'draft' }) }) as any).status, 409)
+eq('decidir: link do e-mail não aceita o que já espera o débito', (decidirAceite({ ...peloEmail, situacao: 'cadastrar_debito' }) as any).status, 409)
+eq('decidir: link do e-mail não pede nome', decidirAceite({ ...peloEmail, nomeDigitado: '' }).ok, true)
+eq('decidir: link do e-mail confere o sha como o portal', (decidirAceite({ ...peloEmail, shaVisto: sha256('outro') }) as any).status, 409)
+eq('decidir: link do e-mail exige a caixa marcada', (decidirAceite({ ...peloEmail, marcouContrato: 'true' }) as any).status, 400)
+eq('decidir: link do e-mail não aceita contrato encerrado', (decidirAceite({ ...peloEmail, plano: plano({ status: 'completed' }) }) as any).status, 409)
 
 eq('autorizar: desmarcada', (decidirAutorizacao({ origem: 'portal', marcou: false, shaVisto: SHA_AUT, shaAtual: SHA_AUT }) as any).status, 400)
 eq('autorizar: texto mudou', (decidirAutorizacao({ origem: 'portal', marcou: true, shaVisto: 'x', shaAtual: SHA_AUT }) as any).status, 409)
@@ -156,7 +166,16 @@ const Lb = linhaDoAceite({ ...pedido, origem: 'balcao', staffId: 's1', userId: '
 eq('linha: balcão grava a equipe e o nome, e NÃO o login', [Lb.user_id, Lb.staff_id, Lb.nome_digitado], [null, 's1', 'Maria Souza'])
 eq('linha: sem termos grava objeto vazio', linhaDoAceite({ ...pedido, documento: 'cobranca_avulsa', planId: null, termos: undefined }).termos, {})
 lanca('linha: documento desconhecido', () => linhaDoAceite({ ...pedido, documento: 'outro' as any }), 'documento')
-lanca('linha: origem desconhecida', () => linhaDoAceite({ ...pedido, origem: 'email' as any }), 'origem')
+lanca('linha: origem desconhecida', () => linhaDoAceite({ ...pedido, origem: 'whatsapp' as any }), 'origem')
+// Pelo link do e-mail: o link e o endereço são a prova de quem; nada de login nem equipe.
+const Le = linhaDoAceite({ ...pedido, origem: 'email', userId: 'u1', staffId: 's1', linkId: 'l1', emailDestino: '  Maria@Exemplo.COM ' })
+eq('linha: e-mail grava o link e o endereço normalizado', [Le.link_id, Le.email_destino, Le.origem], ['l1', 'maria@exemplo.com', 'email'])
+eq('linha: e-mail NÃO grava login nem equipe, mesmo se vierem', [Le.user_id, Le.staff_id, Le.nome_digitado], [null, null, null])
+ok('linha: portal e balcão NÃO levam as colunas do link (o insert de antes, que vale sem a migração do link)',
+  !('link_id' in L) && !('email_destino' in L) && !('link_id' in Lb) && !('email_destino' in Lb))
+lanca('linha: e-mail sem o link', () => linhaDoAceite({ ...pedido, origem: 'email', emailDestino: 'maria@exemplo.com' }), 'link')
+lanca('linha: e-mail sem o endereço', () => linhaDoAceite({ ...pedido, origem: 'email', linkId: 'l1' }), 'e-mail')
+lanca('linha: e-mail com endereço que não serve', () => linhaDoAceite({ ...pedido, origem: 'email', linkId: 'l1', emailDestino: 'maria@' }), 'e-mail')
 lanca('linha: sem texto não prova nada', () => linhaDoAceite({ ...pedido, texto: '   ' }), 'sem texto')
 lanca('linha: contrato sem contrato', () => linhaDoAceite({ ...pedido, planId: null }), 'sem contrato')
 lanca('linha: portal sem login', () => linhaDoAceite({ ...pedido, userId: null }), 'login')

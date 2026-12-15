@@ -46,6 +46,9 @@ export const DEPENDE_DE = {
   // A juncao de contas grava na trilha que a v1 acerta (as colunas de que ela
   // depende vindas de outras migracoes, a funcao confere ela mesma).
   'sql/juntar-contas-funcao-v1.sql':        ['sql/juntar-contas-v1.sql'],
+  // O link do aceite troca os CHECKs de origem das duas tabelas do aceite
+  // por clique (e acrescenta colunas nelas): sem elas, para logo no inicio.
+  'sql/aceite-por-link-v1.sql':             ['sql/aceite-por-clique-v1.sql'],
 }
 
 /**

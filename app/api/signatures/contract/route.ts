@@ -129,7 +129,7 @@ export async function POST(req: NextRequest) {
   // caminho de assinatura para o mesmo contrato.
   try {
     if (ehContratoRecorrente(plan.kind) && await aceiteDisponivel(db)) {
-      return NextResponse.json({ error: 'O contrato recorrente agora é aceito por clique: use "Enviar p/ aceite" (o cliente aceita no portal) ou o aceite no balcão.' }, { status: 409 })
+      return NextResponse.json({ error: 'O contrato recorrente agora é aceito por clique: use "Enviar p/ aceite" (o cliente recebe um link por e-mail e aceita sem senha) ou o aceite no balcão.' }, { status: 409 })
     }
   } catch (e) {
     return NextResponse.json({ error: (e as Error).message }, { status: 500 })

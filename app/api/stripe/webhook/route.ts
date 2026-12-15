@@ -1770,7 +1770,9 @@ async function guardarCartaoAvulso(db: ReturnType<typeof adminDb>, stripe: Strip
   if (!customer) throw new Error(`cadastro do cartão sem customer (sessão ${session.id})`)
   const r = await gravarFormaSalva(db, {
     clientId: meta.clientId, aceiteId: meta.aceiteId, customer, pm,
-    origem: meta.origem === 'balcao' ? 'balcao' : 'portal',
+    // De onde veio o cadastro: o balcão, o link do aceite por e-mail
+    // (sql/aceite-por-link-v1.sql acrescenta 'email' ao CHECK), ou o portal.
+    origem: meta.origem === 'balcao' ? 'balcao' : meta.origem === 'email' ? 'email' : 'portal',
   })
   if (r === 'gravada') {
     await notifyClient(db, meta.clientId, `💳 Cartão autorizado para serviços avulsos: ${rotuloDaForma({ id: '', criado_em: '', tipo: pm.type, marca: pm.card?.brand, final: pm.card?.last4, validade_mes: pm.card?.exp_month, validade_ano: pm.card?.exp_year })}. Você pode cancelar a qualquer momento em Pagamentos.`)

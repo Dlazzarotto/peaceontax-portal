@@ -10,16 +10,19 @@
 //   'editar'   { itens, desconto, dueDays?, motivo, password } → vale da PRÓXIMA cobrança
 //   'ativar'   {}                                  → fatura: ativa e, se a 1ª é hoje, emite já
 //   'link'     {}                                  → débito: o link do cadastro no Stripe
-//   'enviar_aceite' {}                             → o cliente aceita pelo portal
+//   'enviar_aceite' {}                             → o cliente recebe o LINK pessoal por
+//                                                    e-mail e aceita sem login (o portal
+//                                                    só sem a migração ou sem e-mail)
 //   'aceite_balcao' { aceito, sha, nome, avulso?, shaAvulso? }
 //                                                  → o cliente aceita na mesa: QR do Stripe
 //   'pausar' | 'retomar'  { motivo? }
 //   'encerrar' { motivo, password }                → não volta
 //
 // ACEITE POR CLIQUE (decisão do sócio, 12/2026): o contrato recorrente não
-// passa mais pelo DocuSign. O cliente aceita no portal, ou no balcão com a
-// equipe (nome digitado + quem da equipe estava junto), e vai direto ao
-// Stripe; no contrato por fatura o aceite ativa. A prova (texto exato,
+// passa mais pelo DocuSign. O cliente aceita pelo link pessoal que vai por
+// e-mail (sem login — "pelo e-mail, como eu tinha pedido"), pelo portal, ou
+// no balcão com a equipe (nome digitado + quem da equipe estava junto), e vai
+// direto ao Stripe; no contrato por fatura o aceite ativa. A prova (texto exato,
 // sha256, termos, quem, quando, IP) fica em `client_acceptances`
 // (lib/aceite-por-clique.ts, lib/aceite-servidor.ts). A equipe também ativa
 // sem o aceite (decisão do sócio) — e a lista mostra que não houve aceite.
@@ -47,7 +50,7 @@ import { createClient } from '@supabase/supabase-js'
 import { getAuth, serviceDb, canAccessClient, clientesOcultos } from '@/lib/api-auth'
 import { getStaffLevel } from '@/lib/staff-perms'
 import { colunaAusente } from '@/lib/caixa-firma'
-import { dataDaFirma } from '@/lib/dia-da-firma'
+import { dataDaFirma, instante } from '@/lib/dia-da-firma'
 import { FILTRO_ATIVO } from '@/lib/catalogo-precos'
 import { criarSessaoDoPlano, stripeClient } from '@/lib/plan-checkout'
 import {
@@ -67,6 +70,9 @@ import {
 import { decidirAceite, aceiteValido, autorizacaoDoContrato, ipDe, navegadorDe } from '@/lib/aceite-por-clique'
 import { VERSAO_CONTRATO, ROTULOS, idiomaDoAceite } from '@/lib/texto-de-aceite'
 import { APP_URL, avisarNoPortal, enviarEmail, emailComMarca } from '@/lib/avisos'
+import { canalDoPedido, urlDoLink, emailDoLink, VALIDADE_DO_LINK_DIAS } from '@/lib/aceite-por-link'
+import { linkDisponivel, criarLinkDoAceite, linksAbertos } from '@/lib/aceite-link-servidor'
+import { fmtUS } from '@/lib/format'
 import { escaparHtml } from '@/lib/relatorio-barra'
 
 export const dynamic = 'force-dynamic'
@@ -165,7 +171,7 @@ export async function GET(req: NextRequest) {
 
   const [{ data: planos, error }, { data: clients, error: errClientes }, { data: servicos, error: errServicos }, escopo] =
     await Promise.all([
-      db.from('payment_plans').select(`${COLUNAS}, clients(business_name, name, user_id)`)
+      db.from('payment_plans').select(`${COLUNAS}, clients(business_name, name, user_id, email)`)
         .in('kind', KINDS).order('created_at', { ascending: false }),
       db.from('clients').select('id, business_name, name, type').eq('active', true).order('name'),
       db.from('pricing_items').select('id, label, amount, kind').or(FILTRO_ATIVO).order('sort').order('label'),
@@ -196,9 +202,18 @@ export async function GET(req: NextRequest) {
     if (e instanceof FaltaMigracaoDoAceite) aceiteIndisponivel = MIGRACAO_ACEITE
     else return NextResponse.json({ error: (e as Error).message }, { status: 500 })
   }
+  // O link aberto de cada contrato (até quando vale). `null` = a migração do
+  // link não rodou: a lista diz isso, e o botão segue pelo portal.
+  let links: Map<string, { expiraEm: string; email: string; clientId: string }> | null = null
+  if (!aceiteIndisponivel) {
+    try { links = await linksAbertos(db) } catch (e) { return NextResponse.json({ error: (e as Error).message }, { status: 500 }) }
+  }
+  const agora = Date.now()
 
   return NextResponse.json({
     aceiteIndisponivel,
+    // Sem a migração do link, "Enviar p/ aceite" vai pelo portal (e exige login).
+    linkIndisponivel: !aceiteIndisponivel && links === null,
     // Os ids do Stripe ficam no servidor: a tela recebe a resposta pronta
     // (temAssinatura), como na aba de Parcelamentos.
     contratos: visiveis.map(({ stripe_subscription_id, stripe_schedule_id, stripe_session_id, ...p }: any) => ({
@@ -216,14 +231,24 @@ export async function GET(req: NextRequest) {
       // rodou (ou recusou). Sinal honesto, sem adivinhar.
       atrasado: p.collection_method === 'fatura' && p.status === 'active'
         && !!p.next_charge_date && String(p.next_charge_date).slice(0, 10) < hoje,
-      // O cliente tem login no portal: sem ele, o aceite é no balcão (ou o convite antes).
+      // O cliente tem login no portal (e um e-mail que serve: é por ele que vai
+      // o link do aceite). Sem e-mail e sem login, só o balcão.
       temPortal: !!p.clients?.user_id,
+      temEmail: !!emailDoLink(p.clients?.email),
       aceite: aceiteIndisponivel ? null : (() => {
         const e = estadoDoAceite(p, porPlano.get(p.id) || [], aceites.get(p.id) || [], marcas)
         return {
           valido: !!e.aceite, legado: e.legado, velho: e.velho, pedidoEm: e.pedidoEm,
           em: e.aceite?.criado_em || null, origem: e.aceite?.origem || null,
           nome: e.aceite?.nome_digitado || null,
+          // O link aberto: até quando vale, e se já venceu (vencido, o cliente
+          // abre e lê "peça um novo" — a equipe precisa ver isso aqui). Link de
+          // outro cliente não abre o contrato (linkDoAceite): não conta.
+          link: (() => {
+            const l = links?.get(p.id)
+            if (!l || l.clientId !== p.client_id) return null
+            return { expiraEm: l.expiraEm, vencido: !(instante(l.expiraEm) > agora) }
+          })(),
         }
       })(),
     })),
@@ -359,7 +384,7 @@ export async function POST(req: NextRequest) {
     ok: true, id: criado.id,
     message: b.forma === 'fatura'
       ? `Contrato criado em rascunho. Envie para aceite (o aceite ativa) ou ative: a primeira fatura sairia em ${dataComDiaDaSemana(primeira)}.`
-      : 'Contrato criado em rascunho. Envie para aceite (o cliente aceita no portal e cadastra o débito) ou faça o aceite no balcão.',
+      : 'Contrato criado em rascunho. Envie para aceite (o cliente recebe um link por e-mail, aceita sem senha e cadastra o débito) ou faça o aceite no balcão.',
   })
 }
 
@@ -425,7 +450,7 @@ export async function PATCH(req: NextRequest) {
     }
   }
 
-  // ── Enviar para aceite: o cliente lê no portal, marca e aceita ──
+  // ── Enviar para aceite: o link pessoal por e-mail (o portal só na falta dele) ──
   if (acao === 'enviar_aceite') return enviarParaAceite(db, auth, plano, itensAntes)
 
   // ── Aceite no balcão: o cliente na mesa, a equipe junto ──
@@ -611,18 +636,24 @@ function mensagemDaAtivacao(r: { proxima: string; vencimento: string; emitida: {
 const TEXTO_DO_PEDIDO = {
   pt: {
     assunto: 'Seu contrato está pronto para aceite — Peace on Tax',
+    corpoLink: 'Seu contrato com a Peace on Tax está pronto. Clique no botão abaixo para ler e aceitar — é um clique, sem senha.',
+    validade: `Este link é pessoal: não o encaminhe. Ele vale por ${VALIDADE_DO_LINK_DIAS} dias.`,
     corpo: 'Seu contrato com a Peace on Tax está pronto. Leia e aceite em Pagamentos, no portal do cliente — é um clique.',
     portal: '📄 Seu contrato está pronto para aceite. Leia e aceite em Pagamentos.',
     botao: 'Ler e aceitar o contrato',
   },
   es: {
     assunto: 'Su contrato está listo para aceptar — Peace on Tax',
+    corpoLink: 'Su contrato con Peace on Tax está listo. Haga clic en el botón de abajo para leerlo y aceptarlo — es un clic, sin contraseña.',
+    validade: `Este enlace es personal: no lo reenvíe. Vale por ${VALIDADE_DO_LINK_DIAS} días.`,
     corpo: 'Su contrato con Peace on Tax está listo. Léalo y acéptelo en Pagos, en el portal del cliente — es un clic.',
     portal: '📄 Su contrato está listo para aceptar. Léalo y acéptelo en Pagos.',
     botao: 'Leer y aceptar el contrato',
   },
   en: {
     assunto: 'Your agreement is ready for acceptance — Peace on Tax',
+    corpoLink: 'Your agreement with Peace on Tax is ready. Click the button below to read and accept it — one click, no password.',
+    validade: `This link is personal: please do not forward it. It is valid for ${VALIDADE_DO_LINK_DIAS} days.`,
     corpo: 'Your agreement with Peace on Tax is ready. Read and accept it under Payments in the client portal — it takes one click.',
     portal: '📄 Your agreement is ready for acceptance. Read and accept it under Payments.',
     botao: 'Read and accept the agreement',
@@ -630,23 +661,24 @@ const TEXTO_DO_PEDIDO = {
 }
 
 /**
- * Enviar para aceite: o contrato aparece ao cliente em Pagamentos. No
- * débito, o rascunho passa a "aguardando o cliente" (o mesmo estado de quando
- * ia ao DocuSign); no contrato por fatura ele segue rascunho e a trilha
- * (`acceptance_requested`) é o que o mostra ao cliente — rascunho que a
- * equipe não enviou nunca aparece.
+ * Enviar para aceite: o cliente recebe por e-mail o LINK pessoal do aceite
+ * (lib/aceite-por-link.ts) — abre, lê, aceita e vai ao Stripe, sem login. O
+ * contrato também aparece em Pagamentos para quem tem portal. Por onde vai
+ * é `canalDoPedido`: o link é o caminho; o portal só sobra sem a migração do
+ * link ou sem e-mail que sirva, e cada caso diz por quê. No débito, o
+ * rascunho passa a "aguardando o cliente"; no contrato por fatura ele segue
+ * rascunho e a trilha (`acceptance_requested`) é o que o libera ao cliente —
+ * rascunho que a equipe não enviou nunca aparece.
  */
 async function enviarParaAceite(db: any, auth: any, plano: any, itens: any[]) {
   const fatura = plano.collection_method === 'fatura'
   if (!(fatura ? plano.status === 'draft' : ['draft', 'awaiting_setup'].includes(plano.status))) {
     return NextResponse.json({ error: `Contrato ${situacao(plano.status)}: só se envia para aceite o que ainda não começou a cobrar.` }, { status: 409 })
   }
-  if (!plano.clients?.user_id) {
-    return NextResponse.json({ error: 'O cliente ainda não tem acesso ao portal. Mande o convite pela ficha do cliente, ou faça o aceite no balcão.' }, { status: 409 })
-  }
-  let est
+  let est, disponivel: boolean
   try {
     est = estadoDoAceite(plano, itens, (await aceitesDoCliente(db, plano.client_id)).filter(a => a.plan_id === plano.id), await marcasDaTrilha(db, [plano.id]))
+    disponivel = await linkDisponivel(db)
   } catch (e) {
     if (e instanceof FaltaMigracaoDoAceite) return NextResponse.json({ error: MIGRACAO_ACEITE }, { status: 409 })
     return NextResponse.json({ error: (e as Error).message }, { status: 500 })
@@ -659,7 +691,14 @@ async function enviarParaAceite(db: any, auth: any, plano: any, itens: any[]) {
       error: `O cliente já ${est.legado ? 'assinou este contrato no DocuSign' : 'aceitou este contrato'}${fatura ? ' — falta ativar.' : ' — falta ele cadastrar o débito (Link do débito).'}`,
     }, { status: 409 })
   }
-  const errT = await trilha(db, plano, 'acceptance_requested', auth.userId, null, { antes: retrato(plano, itens), aceiteVelho: est.velho })
+  // Por onde vai. Decidido ANTES de mexer em qualquer coisa: a recusa (sem a
+  // migração e sem login, ou sem e-mail e sem login) não deixa trilha nem
+  // muda a situação do contrato.
+  const cliente = plano.clients || {}
+  const canal = canalDoPedido({ linkDisponivel: disponivel, email: cliente.email, temLogin: !!cliente.user_id })
+  if (canal.canal === 'nenhum') return NextResponse.json({ error: canal.motivo }, { status: 409 })
+
+  const errT = await trilha(db, plano, 'acceptance_requested', auth.userId, null, { antes: retrato(plano, itens), aceiteVelho: est.velho, canal: canal.canal })
   if (errT) return NextResponse.json({ error: errT }, { status: 500 })
   if (!fatura && plano.status === 'draft') {
     const { error } = await db.from('payment_plans').update({ status: 'awaiting_setup', updated_at: new Date().toISOString() })
@@ -667,24 +706,56 @@ async function enviarParaAceite(db: any, auth: any, plano: any, itens: any[]) {
     if (error) return NextResponse.json({ error: `O contrato não foi liberado ao cliente: ${error.message}` }, { status: 500 })
   }
 
+  // O link: encerra o anterior e grava a impressão digital do novo. Sem ele
+  // gravado, o e-mail levaria uma chave que não abre nada — não sai.
+  let link: { token: string; id: string; expiraEm: string } | null = null
+  if (canal.canal === 'link') {
+    try {
+      link = await criarLinkDoAceite(db, { plano, email: canal.email, por: auth.userId })
+    } catch (e) {
+      return NextResponse.json({ error: `O link do aceite não foi criado: ${(e as Error).message}` }, { status: 500 })
+    }
+  }
+
   // O aviso, no idioma do cliente: portal e e-mail. O resultado vai para a
   // trilha e para a resposta — e-mail que não sai diz por quê.
-  const cliente = plano.clients || {}
-  const T = TEXTO_DO_PEDIDO[idiomaDoAceite(cliente.language)]
+  const lang = idiomaDoAceite(cliente.language)
+  const T = TEXTO_DO_PEDIDO[lang]
+  const nome = cliente.name ? escaparHtml(cliente.name) : null
   const portal = await avisarNoPortal(db, plano.client_id, T.portal)
-  const email = await enviarEmail(cliente.email || '', T.assunto, emailComMarca({
-    lang: idiomaDoAceite(cliente.language), nome: cliente.name ? escaparHtml(cliente.name) : null,
-    corpoHtml: `<p>${escaparHtml(T.corpo)}</p>`, botao: { texto: T.botao, url: `${APP_URL}/portal/payments` },
-  }))
+  const email = link
+    ? await enviarEmail(canal.canal === 'link' ? canal.email : '', T.assunto, emailComMarca({
+        lang, nome,
+        corpoHtml: `<p>${escaparHtml(T.corpoLink)}</p><p style="font-size:13px;color:#6a7a9a">${escaparHtml(T.validade)}</p>`,
+        botao: { texto: T.botao, url: urlDoLink(APP_URL, link.token) },
+      }))
+    : await enviarEmail(cliente.email || '', T.assunto, emailComMarca({
+        lang, nome, corpoHtml: `<p>${escaparHtml(T.corpo)}</p>`, botao: { texto: T.botao, url: `${APP_URL}/portal/payments` },
+      }))
   await db.from('plan_audit').insert({
     plan_id: plano.id, action: 'acceptance_notified', performed_by: auth.userId,
-    snapshot: { email: email.ok, motivo: email.ok ? null : email.motivo, portal: portal.ok, portalMotivo: portal.ok ? null : portal.motivo },
+    snapshot: {
+      email: email.ok, motivo: email.ok ? null : email.motivo, portal: portal.ok, portalMotivo: portal.ok ? null : portal.motivo,
+      canal: canal.canal, ...(link ? { linkId: link.id, expiraEm: link.expiraEm } : {}),
+    },
   }).then(() => null, () => null)
+
+  if (link) {
+    const ate = fmtUS(dataDaFirma(new Date(link.expiraEm)))
+    return NextResponse.json({
+      ok: true,
+      message: email.ok
+        ? `Enviado para aceite: o cliente recebeu por e-mail um link pessoal (vale até ${ate}) — abre, lê e aceita sem senha.`
+          + (cliente.user_id ? ' O contrato também aparece em Pagamentos, no portal.' : '')
+        : `O link foi criado, mas o e-mail NÃO saiu: ${email.motivo}. Sem o e-mail o cliente não tem o link — corrija e clique em Reenviar (o link novo substitui este).`,
+    })
+  }
   return NextResponse.json({
     ok: true,
-    message: 'Enviado para aceite: o cliente vê o contrato em Pagamentos, no portal'
+    message: 'Enviado para aceite pelo portal: o cliente vê o contrato em Pagamentos'
       + (email.ok ? ', e recebeu o aviso por e-mail.' : `. O e-mail NÃO saiu: ${email.motivo}.`)
-      + (portal.ok ? '' : ` O aviso no portal também falhou: ${portal.motivo}.`),
+      + (portal.ok ? '' : ` O aviso no portal também falhou: ${portal.motivo}.`)
+      + (canal.canal === 'portal' && canal.aviso ? ` ${canal.aviso}` : ''),
   })
 }
 

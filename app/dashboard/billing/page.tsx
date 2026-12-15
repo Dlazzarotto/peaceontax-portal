@@ -600,9 +600,10 @@ export default function BillingPage() {
     loadPlanos()
   }
 
-  // Aceite por clique: o contrato aparece ao cliente em Pagamentos, no
-  // portal; ele lê, marca e aceita (e, no débito, segue direto para o
-  // cadastro no Stripe). O DocuSign fica para o 8879.
+  // Aceite por clique: o cliente recebe por e-mail um link pessoal, lê,
+  // marca e aceita sem senha (e, no débito, segue direto para o cadastro no
+  // Stripe); o contrato também aparece em Pagamentos para quem tem portal.
+  // Por onde vai decide a rota (canalDoPedido). O DocuSign fica para o 8879.
   const enviarParaAceite = async (pl: any) => {
     setBusy(true); setMsg('')
     const d = await fetch('/api/billing/contratos', {
@@ -1539,6 +1540,12 @@ export default function BillingPage() {
               <b>Aceite por clique ainda indisponível.</b> {planosDados.aceiteIndisponivel} Enquanto isso, os contratos seguem pelo DocuSign.
             </div>
           )}
+          {podeContrato && planosDados.linkIndisponivel && (
+            <div style={{ background: '#FFF7E6', border: '1px solid #E0A860', borderRadius: 10, padding: '10px 13px', marginBottom: 12, fontSize: 12.5, color: '#5A3A00' }}>
+              <b>O link do aceite por e-mail ainda não está disponível</b> (falta rodar sql/aceite-por-link-v1.sql).
+              {' '}Até lá, &quot;Enviar p/ aceite&quot; leva o cliente ao portal, e quem não tem login aceita no balcão.
+            </div>
+          )}
           {podeContrato && (
             <section style={card}>
               <h2 style={{ fontFamily: 'Georgia,serif', fontSize: 18, color: '#0F2340', margin: '0 0 4px', fontWeight: 400 }}>
@@ -1547,8 +1554,8 @@ export default function BillingPage() {
               <p style={{ fontSize: 13, color: '#6A7A9A', margin: '0 0 12px' }}>
                 O acordo com o cliente: o quê, quanto, com que frequência, em que dia e <strong>como cobrar</strong>.
                 {' '}<strong>Fatura</strong>: a rotina diária emite a fatura do período no dia, com vencimento em N dias,
-                e o cliente paga pelo portal. <strong>Débito</strong>: o cliente aceita o contrato (no portal ou no
-                balcão) e cadastra o débito, e o Stripe cobra no dia. Nasce em rascunho: nada é cobrado até ativar
+                e o cliente paga pelo portal. <strong>Débito</strong>: o cliente aceita o contrato (pelo link que vai por
+                e-mail, no portal ou no balcão) e cadastra o débito, e o Stripe cobra no dia. Nasce em rascunho: nada é cobrado até ativar
                 (fatura — você, ou o aceite do cliente) ou o cliente cadastrar o débito. Intervalo e forma não mudam
                 depois — mudar é encerrar e criar outro.
               </p>
@@ -1729,12 +1736,19 @@ export default function BillingPage() {
                           const aberto = ['draft', 'awaiting_setup'].includes(pl.status)
                           const linha = (texto: string, cor: string) => (
                             <div style={{ fontSize: 11, fontWeight: 400, color: cor, marginTop: 2 }}>{texto}</div>)
-                          if (a.valido) return linha(`✓ aceito em ${dataUS(a.em ? dataDaFirma(new Date(a.em)) : null)} ${a.origem === 'balcao' ? '(no balcão)' : '(no portal)'}`, '#1A6B4A')
+                          if (a.valido) return linha(`✓ aceito em ${dataUS(a.em ? dataDaFirma(new Date(a.em)) : null)} ${a.origem === 'balcao' ? '(no balcão)' : a.origem === 'email' ? '(pelo link do e-mail)' : '(no portal)'}`, '#1A6B4A')
                           if (a.legado) return linha('✓ assinado no DocuSign', '#1A6B4A')
                           if (!aberto) return a.velho ? linha('aceite anterior à última edição', '#9AAAB0') : null
                           if (a.velho) return linha('⚠ o contrato mudou depois do aceite: aceitar de novo', '#B02020')
-                          if (a.pedidoEm) return linha(`enviado p/ aceite em ${dataUS(dataDaFirma(new Date(a.pedidoEm)))}`, '#C06010')
-                          return linha(pl.temPortal ? 'sem aceite' : 'sem aceite · sem login no portal', '#9AAAB0')
+                          // O link aberto diz até quando vale; vencido, o cliente abre e
+                          // lê "peça um novo" — então a lista avisa, e Reenviar resolve.
+                          if (a.link?.vencido) return linha(`⚠ o link do aceite venceu em ${dataUS(dataDaFirma(new Date(a.link.expiraEm)))}: reenviar`, '#B02020')
+                          if (a.pedidoEm) return linha(`enviado p/ aceite em ${dataUS(dataDaFirma(new Date(a.pedidoEm)))}`
+                            + (a.link ? ` · link até ${dataUS(dataDaFirma(new Date(a.link.expiraEm)))}` : ''), '#C06010')
+                          // Por onde o pedido iria: o link vai ao e-mail do cadastro; sem
+                          // a migração do link, ao portal (que exige login).
+                          if (planosDados.linkIndisponivel) return linha(pl.temPortal ? 'sem aceite' : 'sem aceite · sem login no portal', '#9AAAB0')
+                          return linha(pl.temEmail ? 'sem aceite' : pl.temPortal ? 'sem aceite · sem e-mail no cadastro' : 'sem aceite · sem e-mail: só no balcão', '#9AAAB0')
                         })()}
                         {!vivo && pl.end_date && (
                           <div style={{ fontSize: 11, fontWeight: 400, color: '#9AAAB0' }}>em {dataUS(pl.end_date)}</div>
@@ -1758,8 +1772,8 @@ export default function BillingPage() {
                                 ) : (
                                   <>
                                     {/* Já aceito (ou assinado no DocuSign) não se envia de novo: o
-                                        portal não teria nada para mostrar. Sem login no portal, a
-                                        rota explica o caminho (convite ou balcão). */}
+                                        link não teria nada para mostrar. Sem e-mail e sem login, a
+                                        rota explica o caminho (cadastrar o e-mail ou o balcão). */}
                                     {!pl.aceite?.valido && !pl.aceite?.legado && (
                                       <button onClick={() => enviarParaAceite(pl)} disabled={busy} style={acaoBtn('#5A1A8A')}>
                                         {/* Débito aguardando o cadastro já aparece ao cliente: aqui é lembrete. */}
