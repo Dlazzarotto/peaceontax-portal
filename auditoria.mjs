@@ -1203,7 +1203,13 @@ titulo('A FATURA VAI AO CLIENTE POR E-MAIL SEMPRE, E O RESULTADO FICA')
     const portas = []
     for (const arq of [...arquivos(join(raiz, 'app'), ['.ts', '.tsx']), ...arquivos(join(raiz, 'lib'), ['.ts'])]) {
       const c = semComent(readFileSync(arq, 'utf8'))
-      if (/\bavisarClienteDaFatura\s*\(/.test(c) && !['lib/aviso-da-fatura.ts', 'app/api/cron/contratos/route.ts'].includes(rel(arq))) portas.push(rel(arq))
+      // A unica chamada direta que vale e como o `avisar` da emissao dos
+      // contratos: ela grava o resultado na linha `recurring_invoiced`.
+      if (rel(arq) === 'lib/aviso-da-fatura.ts') continue
+      const diretas = (c.match(/\bavisarClienteDaFatura\s*\(/g) || []).length
+      const comoAvisar = /\bemitirFaturasDosContratos\s*\(/.test(c)
+        ? (c.match(/avisar:\s*\([^)]*\)\s*=>\s*avisarClienteDaFatura\(/g) || []).length : 0
+      if (diretas > comoAvisar) portas.push(rel(arq))
     }
     confere('Fatura ao cliente so por enviarAoCliente (o resultado vai para a trilha)', portas.length === 0,
       `avisarClienteDaFatura chamado direto (o e-mail sai e o resultado se perde): ${portas.join(', ')}`)
@@ -4016,6 +4022,125 @@ titulo('RELATORIOS CLICAVEIS: CADA LINHA ABRE O QUE A COMPOE, PELA MESMA CONTA')
     confere('Fornecedores: a volta do detalhe e o relatorio no periodo pedido',
       /hrefDoRelatorioDeFornecedores\(\{ clientId, de: pedido\.de, ate: pedido\.ate \}, alvo\.report\)/.test(vd),
       'sem historico, a volta cairia no relatorio de outro periodo')
+  }
+}
+
+titulo('ACEITE POR CLIQUE E CARTAO SALVO')
+// Decisao do socio (12/2026): o contrato recorrente sai do DocuSign -- o
+// cliente aceita por clique (portal ou balcao) e vai direto ao Stripe -- e o
+// cartao autorizado fica guardado para a equipe cobrar os servicos avulsos ao
+// clicar em Receber. O aceite so vale se provar O QUE foi aceito; o cartao so
+// se cobra no que a autorizacao promete; e a baixa continua sendo do webhook.
+{
+  const semComent = s => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1')
+  const ler = a => existsSync(join(raiz, a)) ? semComent(readFileSync(join(raiz, a), 'utf8')) : ''
+  const confere = (nome, cond, porque) => cond ? ok(nome) : falta(nome, porque)
+  const regra = ler('lib/aceite-por-clique.ts'), srv = ler('lib/aceite-servidor.ts')
+  const cs = ler('lib/cartao-salvo.ts'), csSrv = ler('lib/cartao-salvo-servidor.ts')
+  const html = ler('lib/contract-html.ts'), contratos = ler('app/api/billing/contratos/route.ts')
+  const assinar = ler('app/api/signatures/contract/route.ts'), checkout = ler('app/api/portal/plan-checkout/route.ts')
+  const portalBilling = ler('app/api/portal/billing/route.ts'), portalAceite = ler('app/api/portal/aceite/route.ts')
+  const portalCartao = ler('app/api/portal/cartao/route.ts'), balcao = ler('app/api/billing/cartao-balcao/route.ts')
+  const cobrar = ler('app/api/billing/cobranca-salva/route.ts'), pagamentos = ler('app/api/billing/payments/route.ts')
+  const webhook = ler('app/api/stripe/webhook/route.ts'), tela = ler('app/dashboard/billing/page.tsx')
+  const ddf = ler('lib/dia-da-firma.ts')
+  const sqlBruto = existsSync(join(raiz, 'sql/aceite-por-clique-v1.sql')) ? readFileSync(join(raiz, 'sql/aceite-por-clique-v1.sql'), 'utf8') : ''
+  if (![regra, srv, cs, csSrv, html, contratos, assinar, checkout, portalBilling, portalAceite, portalCartao, balcao, cobrar, pagamentos, webhook, tela, ddf, sqlBruto].every(Boolean)) {
+    falta('Ancoras do aceite por clique', 'arquivo inexistente -- ancora perdida e FALHA')
+  } else {
+    const sql = sqlBruto.replace(/--.*$/gm, '')
+    // 1. O aceite que vale e o DESTE contrato, com os termos de HOJE.
+    confere('Aceite: so o deste contrato, e so o ultimo, com os termos de hoje',
+      /\.filter\(a => a\.documento === 'contrato' && a\.plan_id === planId\)\.sort\(maisNovoPrimeiro\)\[0\]/.test(regra)
+      && /return mesmosTermos\(ultimo\.termos, termosAtuais\) \? ultimo : null/.test(regra),
+      'o aceite de outro contrato (ou um aceite antigo de outros termos) valeria por este')
+    confere('Aceite: o texto visto tem de ser o atual (sha256), e a caixa marcada de verdade',
+      /if \(p\.marcouContrato !== true\)/.test(regra) && /typeof p\.shaVisto !== 'string' \|\| p\.shaVisto !== p\.shaAtual/.test(regra),
+      'o cliente aceitaria um contrato editado depois de aberto, sem ter lido')
+    confere('Aceite: assinatura antiga do DocuSign so vale sem edicao depois dela',
+      /\.in\('action', \['acceptance_requested', 'contract_signed_by_client', 'edited'\]\)/.test(srv)
+      && /assinadoNoDocusign: assinaturasQueValem\(assinatura, edicao\)/.test(srv) && /assinou > ed/.test(regra),
+      'o cliente que assinou o valor velho no DocuSign passaria a autorizar o valor novo')
+    // O "mais recente" decide qual aceite vale, se a autorizacao foi revogada e
+    // qual cartao esta ativo: pelo INSTANTE, nunca pelo texto. O Postgres corta
+    // os zeros da fracao e localeCompare poe o segundo inteiro DEPOIS da fracao
+    // do mesmo segundo; o deslocamento do fuso muda o texto sem mudar o instante.
+    const ordemPorTexto = /criado_em\)?\)?\.localeCompare\(|String\([^()]*criado_em\)\s*[<>]=?\s*String\(/
+    const importaOrdem = s => /import \{[^}]*\bmaisNovoPrimeiro\b[^}]*\} from '\.\/dia-da-firma\.ts'/.test(s)
+    confere('Aceite e cartao: o mais recente pelo instante, nunca pelo texto',
+      /const x = instante\(a\.criado_em\), y = instante\(b\.criado_em\)/.test(ddf)
+      && importaOrdem(regra) && importaOrdem(cs) && /\.sort\(maisNovoPrimeiro\)\[0\]/.test(cs)
+      && /instante\(a\.criado_em\) > desde/.test(regra)
+      && /return !!autorizacaoVigente\(await aceitesDoCliente\(db, clientId\), aceiteId\)/.test(webhook)
+      && ![regra, srv, cs, csSrv, webhook, portalAceite, portalCartao, balcao, cobrar, contratos].some(s => ordemPorTexto.test(s)),
+      'pelo texto, o segundo inteiro passa por mais recente que a fracao do mesmo segundo -- vale o aceite errado, a revogacao nao conta ou fica ativo o cartao antigo')
+    // 2. O contrato do aceite nao tem assinatura do DocuSign.
+    const clique = (html.match(/params\.modo === 'clique' \? \(\(\) => \{([\s\S]*?)\}\)\(\) :/) || [])[1] || ''
+    confere('Contrato por clique: sem ancora de assinatura, com a clausula do aceite',
+      clique.length > 0 && /clausulaDoAceite\(lang\)/.test(clique) && !/\/sig\d\/|\/date\d\//.test(clique),
+      'ancora /sig1/ no contrato por clique: o texto diria que ha uma assinatura que nao existe')
+    // 3. Os caminhos antigos respeitam o aceite.
+    confere('DocuSign recusa contrato recorrente (o aceite e por clique)',
+      // No POST (o envio), e devolvendo a recusa -- nao basta a condicao existir.
+      /export async function POST[\s\S]*?if \(ehContratoRecorrente\(plan\.kind\) && await aceiteDisponivel\(db\)\) \{\s*return NextResponse\.json\(\{ error: 'O contrato recorrente agora é aceito por clique[^']*' \}, \{ status: 409 \}\)/.test(assinar),
+      'dois caminhos para o mesmo aceite: o envelope do DocuSign e o clique')
+    confere('Portal: cadastrar o debito do contrato recorrente exige o aceite',
+      /contratosAceitos\(/.test(checkout) && /Aceite o contrato antes de cadastrar o débito automático/.test(checkout),
+      'o cliente cadastraria o debito sem ter aceitado o contrato')
+    confere('Portal: a lista de pagamentos pergunta o aceite (e o erro nao vira "nada a aceitar")',
+      /contratosAceitos\(db, c\.id, /.test(portalBilling) && /planosBloqueados/.test(portalBilling),
+      'o portal ofereceria o cadastro do debito de um contrato nao aceito')
+    confere('Portal: o cliente so aceita o PROPRIO contrato',
+      /if \(!plano \|\| plano\.client_id !== c\.id\) return NextResponse\.json\(\{ error: 'Contrato não encontrado' \}, \{ status: 404 \}\)/.test(portalAceite)
+      && /if \(auth\.isStaff\) return/.test(portalAceite),
+      'qualquer cliente logado aceitaria (e ativaria) o contrato de outro')
+    confere('Balcao: aceite e envio para aceite passam pela trava de nivel e pelo escopo do cliente',
+      /if \(!podeMexerEmContrato\(await getStaffLevel\(auth\.userId\)\)\) \{[\s\S]{0,1600}?'enviar_aceite', 'aceite_balcao'[\s\S]{0,1600}?canAccessClient\(auth, plano\.client_id\)[\s\S]{0,4000}?acao === 'aceite_balcao'/.test(contratos),
+      'o aceite no balcao ativaria contrato sem a trava de nivel (socio ou gerente)')
+    // 4. O cartao guardado.
+    confere('Cartao salvo: so cartao, so fatura enviada por e-mail, pelo valor da regra do Receber',
+      /if \(forma\.tipo !== 'card'\) \{[\s\S]{0,200}?acao: 'pedir_aprovacao'/.test(cs) && /if \(p\.emailSaiu !== true\)/.test(cs)
+      && /decidirValorDaCobranca\(\{ saldo: saldoDaFatura\(fatura as any\), pedido: p\.pedido, forma: 'card', parcelado: false \}\)/.test(cs),
+      'a cobranca sairia do que a autorizacao promete ao cliente')
+    confere('Cartao salvo: a tela e a rota decidem pela MESMA funcao (cartaoNaFatura)',
+      /cartaoNaFatura\(/.test(cobrar) && /cartaoNaFatura\(/.test(pagamentos) && /cartaoParaATela\(/.test(pagamentos)
+      && /decidirCobrancaSalva\(/.test(csSrv),
+      'o botao e a trava divergiriam -- a falha de metodo mais cara deste projeto')
+    const iTrilha = cobrar.search(/action: ACAO_PEDIDO/), iCobra = cobrar.search(/paymentIntents\.create\(/)
+    confere('Cartao salvo: a trilha vem ANTES da cobranca, com chave de idempotencia',
+      iTrilha > 0 && iCobra > iTrilha && /idempotencyKey: chave/.test(cobrar) && /off_session: true/.test(cobrar)
+      && /payment_method_types: \['card'\]/.test(cobrar),
+      'cobranca sem rastro, ou dois cliques cobrando duas vezes')
+    confere('Cartao salvo: quem da a baixa e o webhook (a rota nao grava recebimento)',
+      !/from\('invoice_payments'\)/.test(cobrar) && /metadata: \{[\s\S]{0,120}?invoice_id: /.test(cobrar),
+      'dois caminhos para o mesmo dinheiro: a rota e o webhook')
+    confere('Cartao salvo: cobrar e cadastrar no balcao pedem receber e o escopo do cliente',
+      /perms\.receber/.test(cobrar) && /canAccessClient\(/.test(cobrar) && /perms\.receber/.test(balcao) && /canAccessClient\(/.test(balcao),
+      'quem emite cobraria o cartao (principio 1), ou alguem cobraria cliente que nao pode abrir')
+    confere('Cartao salvo: o webhook so guarda cartao com autorizacao gravada',
+      /if \(meta\.kind === 'cartao_avulso' && meta\.aceiteId && meta\.clientId\)/.test(webhook)
+      && /if \(meta\.aceiteAvulsoId && nova\) await guardarFormaDoContrato\(/.test(webhook),
+      'cartao guardado sem prova de que o cliente autorizou a cobranca avulsa')
+    // 5. O banco guarda a prova sem deixar reescrever.
+    confere('Banco: o aceite e append-only e o cartao so muda as colunas da remocao',
+      /revoke update, delete, truncate on public\.client_acceptances from service_role/.test(sql)
+      && /revoke update, delete, truncate on public\.client_payment_methods from service_role/.test(sql)
+      && /grant update \(removido_em, removido_por, motivo_remocao\) on public\.client_payment_methods to service_role/.test(sql)
+      && /aceite_id\s+uuid not null references public\.client_acceptances\(id\)/.test(sql),
+      'prova que se reescreve nao prova nada (principio 6)')
+    // 6. Tela de cliente nao importa modulo de servidor.
+    const proibidos = /from '@\/lib\/(aceite-por-clique|aceite-servidor|cartao-salvo-servidor|contrato-ativacao)'/
+    const fora = []
+    for (const arq of [...arquivos(join(raiz, 'app'), ['.tsx']), ...arquivos(join(raiz, 'components'), ['.tsx'])]) {
+      const c = readFileSync(arq, 'utf8')
+      if (/^['"]use client['"]/m.test(c) && proibidos.test(c)) fora.push(rel(arq))
+    }
+    confere('Tela do navegador nao importa modulo de servidor do aceite', fora.length === 0,
+      `importa node:crypto ou a service role no navegador: ${fora.join(', ')}`)
+    confere('Financeiro: os botoes do aceite chamam as acoes da rota',
+      /action: 'enviar_aceite'/.test(tela) && /<AceiteNoBalcao /.test(tela) && /<CartaoSalvoNoReceber /.test(tela)
+      && /planosDados\.aceiteIndisponivel \?/.test(tela),
+      'o aceite existiria na rota e nao na tela')
   }
 }
 

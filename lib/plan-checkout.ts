@@ -53,6 +53,13 @@ export async function criarSessaoDoPlano(db: any, stripe: Stripe, plan: any, opt
   origem: 'equipe' | 'cliente'
   performedBy?: string | null
   baseUrl?: string
+  /**
+   * A autorização de serviços avulsos dada JUNTO com o aceite deste contrato
+   * (lib/aceite-por-clique.ts). Vai na metadata da assinatura: quando o
+   * cliente concluir o cadastro, o webhook guarda a forma de pagamento como
+   * o cartão autorizado — o mesmo que ele acabou de cadastrar.
+   */
+  aceiteAvulsoId?: string | null
 }): Promise<{ url: string; sessionId: string; recusadas: string[] }> {
   if (!STATUS_QUE_GERAM_LINK.includes(plan.status)) {
     throw new Error(`Plano em status '${plan.status}' não gera novo link`)
@@ -139,7 +146,10 @@ export async function criarSessaoDoPlano(db: any, stripe: Stripe, plan: any, opt
     // mensal no Stripe, cobrando o valor do trimestre TODO MÊS.
     const primeira = ancoraDoDebito(normalizarDiaCobranca(plan.due_day), plan.start_date, plan.billing_interval, dataDaFirma())
     const anchor = new Date(`${primeira}T12:00:00Z`)
-    const metadata = { planId, planKind: 'bookkeeping', clientId: plan.client_id }
+    const metadata: Record<string, string> = {
+      planId, planKind: 'bookkeeping', clientId: plan.client_id,
+      ...(opts.aceiteAvulsoId ? { aceiteAvulsoId: opts.aceiteAvulsoId } : {}),
+    }
     const r = await sessaoComFormasDisponiveis(stripe, ['card', 'us_bank_account'], (formas) => ({
       mode: 'subscription',
       customer: customerId,

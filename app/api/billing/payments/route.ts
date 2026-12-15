@@ -63,6 +63,8 @@ import { getStaffLevel } from '@/lib/staff-perms'
 import { normalizar as normalizarCodigo, formatoValido as codigoBemFormado,
          RECUSA as RECUSA_CODIGO, type MotivoDaRecusa } from '@/lib/codigo-autorizacao'
 
+import { cartaoNaFatura, cartaoParaATela } from '@/lib/cartao-salvo-servidor'
+
 export const dynamic = 'force-dynamic'
 
 const MANUAIS = ['zelle', 'venmo', 'cash', 'check', 'wire', 'external', 'other']
@@ -140,7 +142,16 @@ export async function GET(req: NextRequest) {
     esperandoEntrada: plano?.status === 'awaiting_entry',
     podeCobrarDeNovo: aberta && (!!inv?.stripe_invoice || (falhas || []).length > 0),
   }
-  return NextResponse.json({ payments: data || [], perms, cobranca })
+  // O cartão guardado (aceite por clique): o botão "Cobrar no cartão salvo" e
+  // o motivo de não poder, pela MESMA função da rota que cobra
+  // (lib/cartao-salvo-servidor.ts). A leitura que falha diz que falhou — "sem
+  // cartão" seria uma afirmação falsa.
+  let cartaoSalvo: Record<string, unknown> | null = null
+  if (inv) {
+    try { cartaoSalvo = { ...cartaoParaATela(await cartaoNaFatura(db, invoiceId)), clientId: inv.client_id } }
+    catch (e) { cartaoSalvo = { disponivel: true, erro: `Não foi possível ler o cartão guardado: ${(e as Error).message}` } }
+  }
+  return NextResponse.json({ payments: data || [], perms, cobranca, cartaoSalvo })
 }
 
 export async function POST(req: NextRequest) {

@@ -82,17 +82,30 @@ async function andarARegua(db: any, p: any, de: string, para: string) {
   return error ? `a fatura saiu, mas a próxima data não foi gravada (${error.message}) — a rotina de amanhã acha a fatura e acerta` : null
 }
 
-export async function emitirFaturasDosContratos(db: any, opts: { hoje: string; dry?: boolean; avisar: Avisar }): Promise<ResultadoDaRotina> {
+export async function emitirFaturasDosContratos(db: any, opts: {
+  hoje: string
+  dry?: boolean
+  avisar: Avisar
+  /**
+   * Só este contrato: a ativação (pela equipe ou pelo aceite do cliente)
+   * emite na hora a fatura que já é do dia, em vez de esperar a rodada de
+   * amanhã cedo. Mesma regra, mesmas travas — só o alvo é um.
+   */
+  soPlano?: string
+  /** De onde veio a emissão, para a trilha: a rotina diária ou a ativação. */
+  origem?: 'rotina' | 'ativacao'
+}): Promise<ResultadoDaRotina> {
   const { hoje } = opts
   const dry = !!opts.dry
   const r: ResultadoDaRotina = { hoje, dry, alvo: 0, emitidas: [], jaEmitidas: [], encerrados: [], recusados: [], falhas: [] }
 
   // Ativos por fatura com a data vencida, com o fim já chegado, ou sem data
   // (este último é defeito: vira alerta, não silêncio).
-  const { data: planos, error } = await db.from('payment_plans').select(COLUNAS)
+  let consulta = db.from('payment_plans').select(COLUNAS)
     .in('kind', ['bookkeeping', 'monthly']).eq('collection_method', 'fatura').eq('status', 'active')
     .or(`next_charge_date.lte.${hoje},end_date.lte.${hoje},next_charge_date.is.null`)
-    .order('next_charge_date', { ascending: true, nullsFirst: true })
+  if (opts.soPlano) consulta = consulta.eq('id', opts.soPlano)
+  const { data: planos, error } = await consulta.order('next_charge_date', { ascending: true, nullsFirst: true })
   if (error) throw new Error(`Contratos: ${error.message}`)
   r.alvo = (planos || []).length
   if (!r.alvo) return r
@@ -195,7 +208,7 @@ export async function emitirFaturasDosContratos(db: any, opts: { hoje: string; d
     await db.from('invoice_audit').insert({
       invoice_id: inv.id, action: 'recurring_invoiced',
       next: {
-        planId: p.id, competencia: d.competencia, periodo, valor: d.total, origem: 'rotina',
+        planId: p.id, competencia: d.competencia, periodo, valor: d.total, origem: opts.origem || 'rotina',
         ultima: d.ultima, email: aviso.email, motivo: aviso.motivo || null,
       },
     }).then(() => null, () => null)

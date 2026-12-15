@@ -55,6 +55,9 @@ import { assinaturaDaInvoice, planoDaInvoice, intentDaInvoice, dataDaCompetencia
 import { mensagensDaFalha, novaTentativa } from '@/lib/aviso-de-falha'
 import { linhasDaMensalidade, rotuloDoPeriodo, competenciaDoPeriodo } from '@/lib/contrato-unico'
 import { enviarAoCliente } from '@/lib/aviso-da-fatura'
+import { gravarFormaSalva, aceitesDoCliente } from '@/lib/aceite-servidor'
+import { autorizacaoVigente } from '@/lib/aceite-por-clique'
+import { rotuloDaForma } from '@/lib/cartao-salvo'
 
 export const runtime = 'nodejs'
 
@@ -120,6 +123,12 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ received: true })
       }
 
+      // ---- Cartão autorizado para serviços avulsos (aceite por clique) ----
+      if (meta.kind === 'cartao_avulso' && meta.aceiteId && meta.clientId) {
+        await guardarCartaoAvulso(db, stripe, session)
+        return NextResponse.json({ received: true })
+      }
+
       // ---- Fase 4a: bookkeeping assinado ----
       if (meta.planKind === 'bookkeeping' && meta.planId) {
         const nova = session.subscription as string
@@ -134,6 +143,12 @@ export async function POST(req: NextRequest) {
           await cancelarAssinaturaDuplicada(db, stripe, plano, nova)
           return NextResponse.json({ received: true, ignorado: 'assinatura duplicada cancelada' })
         }
+
+        // O cliente autorizou os avulsos JUNTO com o aceite: a forma que ele
+        // acabou de cadastrar no débito é a autorizada. ANTES de ativar: se
+        // gravar falhar, o erro volta ao Stripe e o reenvio refaz tudo (a
+        // gravação é idempotente pelo id da forma).
+        if (meta.aceiteAvulsoId && nova) await guardarFormaDoContrato(db, stripe, meta, nova)
 
         await db.from('payment_plans').update({
           stripe_subscription_id: nova,
@@ -1724,6 +1739,64 @@ async function avisarEquipe(
     await notifyClient(db, inv.client_id,
       `⚠️ O pagamento da fatura ${inv.number} ($${valor.toFixed(2)}) foi devolvido pelo banco e a fatura voltou a ficar em aberto. Você pode pagar de novo pelo portal ou falar conosco: (833) 732-2327.`)
   }
+}
+
+/**
+ * A autorização ainda vale? Revogada depois (o cliente cancelou no portal
+ * entre autorizar e concluir o cadastro), o cartão NÃO se guarda.
+ */
+async function autorizacaoAindaVale(db: ReturnType<typeof adminDb>, clientId: string, aceiteId: string): Promise<boolean> {
+  return !!autorizacaoVigente(await aceitesDoCliente(db, clientId), aceiteId)
+}
+
+/**
+ * O cadastro do cartão para serviços avulsos terminou (Checkout em modo
+ * 'setup'): guarda a REFERÊNCIA da forma — bandeira, final, validade —,
+ * ligada à autorização que o cliente aceitou. Leitura que falha LANÇA: o
+ * Stripe reenvia, e a gravação é idempotente.
+ */
+async function guardarCartaoAvulso(db: ReturnType<typeof adminDb>, stripe: Stripe, session: Stripe.Checkout.Session) {
+  const meta = session.metadata ?? {}
+  const siId = typeof session.setup_intent === 'string' ? session.setup_intent : session.setup_intent?.id
+  if (!siId) throw new Error(`cadastro do cartão sem setup_intent (sessão ${session.id})`)
+  if (!(await autorizacaoAindaVale(db, meta.clientId, meta.aceiteId))) {
+    console.log('cartão avulso: autorização revogada ou inexistente — não guardado', session.id)
+    return
+  }
+  const si = await stripe.setupIntents.retrieve(siId, { expand: ['payment_method'] })
+  const pm = si.payment_method
+  if (!pm || typeof pm === 'string') throw new Error(`setup_intent ${siId} sem forma de pagamento`)
+  const customer = typeof session.customer === 'string' ? session.customer : session.customer?.id
+  if (!customer) throw new Error(`cadastro do cartão sem customer (sessão ${session.id})`)
+  const r = await gravarFormaSalva(db, {
+    clientId: meta.clientId, aceiteId: meta.aceiteId, customer, pm,
+    origem: meta.origem === 'balcao' ? 'balcao' : 'portal',
+  })
+  if (r === 'gravada') {
+    await notifyClient(db, meta.clientId, `💳 Cartão autorizado para serviços avulsos: ${rotuloDaForma({ id: '', criado_em: '', tipo: pm.type, marca: pm.card?.brand, final: pm.card?.last4, validade_mes: pm.card?.exp_month, validade_ano: pm.card?.exp_year })}. Você pode cancelar a qualquer momento em Pagamentos.`)
+  }
+}
+
+/** A forma do débito do contrato, quando o cliente autorizou os avulsos no aceite. */
+async function guardarFormaDoContrato(db: ReturnType<typeof adminDb>, stripe: Stripe, meta: Record<string, string>, subId: string) {
+  if (!meta.clientId || !(await autorizacaoAindaVale(db, meta.clientId, meta.aceiteAvulsoId))) return
+  const sub = await stripe.subscriptions.retrieve(subId, { expand: ['default_payment_method', 'pending_setup_intent.payment_method'] })
+  let pm: any = sub.default_payment_method
+  if (!pm || typeof pm === 'string') {
+    const psi: any = sub.pending_setup_intent
+    pm = psi && typeof psi !== 'string' ? psi.payment_method : null
+  }
+  const customer = typeof sub.customer === 'string' ? sub.customer : sub.customer?.id
+  if (!pm || typeof pm === 'string' || !customer) {
+    // Sem a forma no Stripe não há o que guardar — e a autorização do cliente
+    // ficaria sem cartão. A equipe pede a ele que cadastre pelo portal.
+    await db.from('plan_alerts').insert({
+      plan_id: meta.planId, client_id: meta.clientId, type: 'cartao_nao_guardado',
+      message: '⚠️ O cliente autorizou cobrar serviços avulsos no aceite do contrato, mas o Stripe não informou a forma de pagamento do débito. Peça a ele que cadastre o cartão em Pagamentos → Cartão para serviços avulsos.',
+    }).then(() => null, () => null)
+    return
+  }
+  await gravarFormaSalva(db, { clientId: meta.clientId, aceiteId: meta.aceiteAvulsoId, customer, pm, origem: 'contrato' })
 }
 
 async function notifyClient(db: ReturnType<typeof adminDb>, clientId: string | undefined, content: string) {

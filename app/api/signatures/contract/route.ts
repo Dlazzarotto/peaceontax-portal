@@ -15,6 +15,13 @@
 // Os dois usam lib/contract-html.ts: o que você confere na prévia é
 // exatamente o que o cliente recebe para assinar.
 // Só manager/owner.
+//
+// CONTRATO RECORRENTE (decisão do sócio, 12/2026): sai do DocuSign — é aceito
+// por clique (Financeiro → Contratos → Enviar p/ aceite, ou o aceite no
+// balcão; lib/aceite-por-clique.ts). A prévia mostra o texto do aceite e o
+// envio recusa. O DocuSign fica para o parcelamento e o Form 8879. Antes da
+// migração do aceite (sem onde gravar a prova), o contrato recorrente segue
+// pelo DocuSign, como antes.
 
 import { NextRequest, NextResponse } from 'next/server'
 import { getAuth, serviceDb, canAccessClient } from '@/lib/api-auth'
@@ -22,6 +29,8 @@ import { getStaffLevel } from '@/lib/staff-perms'
 import { sendEnvelope, exigirProducao, ambienteDocusign } from '@/lib/docusign'
 import { montarContratoHtml, FIRM } from '@/lib/contract-html'
 import { enviarEmail, avisarNoPortal, emailComMarca, APP_URL } from '@/lib/avisos'
+import { ehContratoRecorrente } from '@/lib/aceite-por-clique'
+import { aceiteDisponivel } from '@/lib/aceite-servidor'
 
 export const dynamic = 'force-dynamic'
 
@@ -72,12 +81,17 @@ export async function GET(req: NextRequest) {
   if (errItens) return new NextResponse(errItens, { status: 500 })
 
   const client = (plan as any).clients || {}
+  // O recorrente mostra o texto que o cliente ACEITA (sem as linhas do DocuSign).
+  let porClique = false
+  try { porClique = ehContratoRecorrente(plan.kind) && await aceiteDisponivel(serviceDb()) }
+  catch (e) { return new NextResponse((e as Error).message, { status: 500 }) }
   const html = montarContratoHtml({
     plan,
     client,
     signerTitle: req.nextUrl.searchParams.get('title'),
     previa: true,
     itens,
+    modo: porClique ? 'clique' : 'docusign',
   })
 
   return new NextResponse(html, {
@@ -110,6 +124,15 @@ export async function POST(req: NextRequest) {
   if (!(await canAccessClient(auth, plan.client_id))) return NextResponse.json({ error: 'Sem acesso a este cliente' }, { status: 403 })
   if (['cancelled', 'completed'].includes(plan.status)) {
     return NextResponse.json({ error: 'Contrato encerrado não se manda para assinatura.' }, { status: 409 })
+  }
+  // O recorrente é aceito por clique: mandar ao DocuSign criaria um segundo
+  // caminho de assinatura para o mesmo contrato.
+  try {
+    if (ehContratoRecorrente(plan.kind) && await aceiteDisponivel(db)) {
+      return NextResponse.json({ error: 'O contrato recorrente agora é aceito por clique: use "Enviar p/ aceite" (o cliente aceita no portal) ou o aceite no balcão.' }, { status: 409 })
+    }
+  } catch (e) {
+    return NextResponse.json({ error: (e as Error).message }, { status: 500 })
   }
   const { itens, erro: errItens } = await linhasDoPlano(plan)
   if (errItens) return NextResponse.json({ error: errItens }, { status: 500 })
