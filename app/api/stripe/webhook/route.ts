@@ -54,6 +54,7 @@ import { filtroDeRecebimento, lancarRecebimentoStripe } from '@/lib/recebimento-
 import { assinaturaDaInvoice, planoDaInvoice, intentDaInvoice, dataDaCompetencia, emissaoDaInvoice, vencimentoDaInvoice, pagaForaDoStripe, motivoDaFalha } from '@/lib/stripe-invoice'
 import { mensagensDaFalha, novaTentativa } from '@/lib/aviso-de-falha'
 import { linhasDaMensalidade, rotuloDoPeriodo, competenciaDoPeriodo } from '@/lib/contrato-unico'
+import { enviarAoCliente } from '@/lib/aviso-da-fatura'
 
 export const runtime = 'nodejs'
 
@@ -396,8 +397,17 @@ export async function POST(req: NextRequest) {
         if ((invoice.amount_due ?? 0) <= 0) return NextResponse.json({ received: true })   // trial de $0
         const inv = await garantirFaturaDaMensalidade(db, plan, invoice)
         if (inv?.recemCriada) {
-          await notifyClient(db, plan.client_id,
-            `🧾 A fatura ${inv.number} (${inv.mesRef}) está disponível no portal. O débito automático acontece em ${vencimentoDaInvoice(invoice).slice(5, 7)}/${vencimentoDaInvoice(invoice).slice(8, 10)}.`)
+          // A fatura do mês vai ao cliente por E-MAIL e no portal, no idioma
+          // dele, dizendo quando o débito sai e que não é preciso fazer nada.
+          // Antes era só uma linha no portal, em português: quem não abre o
+          // portal nunca via a fatura do contrato (decisão do sócio, 12/2026:
+          // "enviado por e-mail sempre"). O resultado vai para a trilha
+          // (`emailed`) e a rotina diária tenta de novo o que falhou.
+          // `enviarAoCliente` não lança: o webhook não pode falhar por causa do e-mail.
+          await enviarAoCliente(db, { ...inv, client_id: plan.client_id }, {
+            acao: 'emailed', tom: 'debito', origem: 'mensalidade',
+            extras: { debitoEm: vencimentoDaInvoice(invoice), referencia: inv.mesRef },
+          })
         }
       }
       return NextResponse.json({ received: true })
@@ -1579,7 +1589,7 @@ async function cobrancaJaRegistrada(
  */
 async function garantirFaturaDaMensalidade(
   db: ReturnType<typeof adminDb>, plan: any, invoice: Stripe.Invoice,
-): Promise<{ id: string; number: string; total: number; paid_total: number; mesRef: string; recemCriada: boolean } | null> {
+): Promise<{ id: string; number: string; total: number; paid_total: number; due_date?: string | null; doc_type?: string; payment_plan?: string | null; mesRef: string; recemCriada: boolean } | null> {
   const d = dataDaCompetencia(invoice)
   // A chave do período, pela MESMA função da rotina diária: no semanal e no
   // quinzenal é a data do período, senão a segunda cobrança do mês acharia a
@@ -1632,7 +1642,7 @@ async function garantirFaturaDaMensalidade(
     competencia,
     stripe_invoice: invoice.id,
     created_by: plan.created_by,
-  }).select('id, number, total, paid_total').single()
+  }).select('id, number, total, paid_total, due_date, doc_type, payment_plan').single()
   if (invErr || !inv) { console.error('Fatura da mensalidade:', invErr); return null }
 
   const { error: itErr } = await db.from('invoice_items').insert(detalhe

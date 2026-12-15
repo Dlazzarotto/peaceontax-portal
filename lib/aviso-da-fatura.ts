@@ -9,14 +9,18 @@
 import { enviarEmail, avisarNoPortal, emailComMarca, APP_URL } from '@/lib/avisos'
 import { fmtUS, money } from '@/lib/format'
 import { dataDaFirma } from '@/lib/dia-da-firma'
+import type { TomDoEmail } from '@/lib/email-da-fatura'
 
-/** E-mail e aviso no portal quando a fatura é enviada. Não derruba a operação se o e-mail falhar. */
-export async function avisarClienteDaFatura(
-  db: any, inv: any, tom: 'envio' | 'lembrete' = 'envio',
-): Promise<{ email: boolean; motivo?: string }> {
-  const { data: c } = await db.from('clients').select('id, name, email, language').eq('id', inv.client_id).maybeSingle()
-  if (!c) return { email: false, motivo: 'cliente não encontrado' }
-  const lang = (c.language || 'en').toLowerCase()
+/**
+ * O que o texto do débito automático precisa e a fatura não tem: a data em
+ * que o Stripe debita (YYYY-MM-DD; o texto formata) e o período da cobrança.
+ * Vão para a trilha junto com a tentativa: a nova tentativa da rotina diária
+ * manda o MESMO texto.
+ */
+export interface ExtrasDoAviso { debitoEm?: string | null; referencia?: string | null }
+
+/** Texto, assunto e botão do aviso, no idioma do cliente. */
+function textoDoAviso(inv: any, lang: string, tom: TomDoEmail, extras: ExtrasDoAviso = {}) {
   const valor = money(Math.round((Number(inv.total) - Number(inv.paid_total || 0)) * 100) / 100)
   const venc = fmtUS(inv.due_date)
   const parcelada = inv.payment_plan === 'installments'
@@ -62,6 +66,28 @@ export async function avisarClienteDaFatura(
       botao: tom === 'lembrete' ? 'Pay now' : (parcelada ? 'Set up automatic debit' : 'View and pay invoice'),
     },
   }
+  // A fatura do contrato por DÉBITO: o Stripe debita sozinho. "Em Pagamentos
+  // você paga" mandaria o cliente pagar uma segunda vez o que já vai sair da
+  // conta dele — o texto diz quando sai e que não é preciso fazer nada.
+  const quando = extras.debitoEm ? fmtUS(extras.debitoEm) : ''
+  const ref = extras.referencia ? ` (${extras.referencia})` : ''
+  const D: Record<string, { texto: string; assunto: string; botao: string }> = {
+    pt: {
+      texto: `🧾 Fatura ${inv.number} de ${valor}${ref}. O valor será debitado automaticamente${quando ? ` em ${quando}` : ''} na forma de pagamento cadastrada — não é preciso fazer nada. A fatura fica em Pagamentos.`,
+      assunto: `Fatura ${inv.number} — Peace on Tax`,
+      botao: 'Ver a fatura',
+    },
+    es: {
+      texto: `🧾 Factura ${inv.number} de ${valor}${ref}. El monto se debitará automáticamente${quando ? ` el ${quando}` : ''} de la forma de pago registrada — no necesita hacer nada. La factura está en Pagos.`,
+      assunto: `Factura ${inv.number} — Peace on Tax`,
+      botao: 'Ver la factura',
+    },
+    en: {
+      texto: `🧾 Invoice ${inv.number} for ${valor}${ref}. It will be charged automatically${quando ? ` on ${quando}` : ''} to the payment method on file — no action needed. The invoice is under Payments.`,
+      assunto: `Invoice ${inv.number} — Peace on Tax`,
+      botao: 'View invoice',
+    },
+  }
   // ORÇAMENTO não é cobrança. O texto da fatura ("Fatura EST-… — Ver e
   // pagar") ia para o orçamento também, e o botão levava a Pagamentos, que
   // só listava faturas: o cliente era chamado a pagar e não achava nada.
@@ -83,20 +109,97 @@ export async function avisarClienteDaFatura(
       botao: 'View estimate',
     },
   }
-  const t = inv.doc_type === 'estimate' ? (TO[lang] || TO.en) : (T[lang] || T.en)
-  // O portal e o canal que SEMPRE deveria funcionar: se ele falhar tambem, o
-  // cliente nao fica sabendo por nenhum caminho, e quem enviou precisa saber.
-  const noPortal = await avisarNoPortal(db, c.id, t.texto)
+  if (inv.doc_type === 'estimate') return TO[lang] || TO.en
+  if (tom === 'debito') return (D[lang] || D.en)
+  return T[lang] || T.en
+}
 
+async function clienteDaFatura(db: any, inv: any) {
+  const { data: c } = await db.from('clients').select('id, name, email, language').eq('id', inv.client_id).maybeSingle()
+  return c as { id: string; name: string | null; email: string | null; language: string | null } | null
+}
+
+/** O e-mail com a marca, e o motivo específico quando não sai. */
+async function mandarEmail(c: any, t: { texto: string; assunto: string; botao: string }, lang: string) {
   // O motivo vem de enviarEmail e e ESPECIFICO: falta de chave no servidor,
   // cadastro sem e-mail, ou a recusa do Resend com o texto dele. "Falha no
   // envio" nao dizia se o sócio tinha de mexer no Vercel ou a equipe na ficha.
-  const r = await enviarEmail(c.email, t.assunto,
+  return enviarEmail(c.email, t.assunto,
     emailComMarca({ lang, nome: c.name, corpoHtml: `<p>${t.texto.replace(/^[🧾⏰📄] /u, '')}</p>`,
       botao: { texto: t.botao, url: `${APP_URL}/portal/payments` } }))
+}
+
+/** E-mail e aviso no portal quando a fatura é enviada. Não derruba a operação se o e-mail falhar. */
+export async function avisarClienteDaFatura(
+  db: any, inv: any, tom: TomDoEmail = 'envio', extras: ExtrasDoAviso = {},
+): Promise<{ email: boolean; motivo?: string }> {
+  const c = await clienteDaFatura(db, inv)
+  if (!c) return { email: false, motivo: 'cliente não encontrado' }
+  const lang = (c.language || 'en').toLowerCase()
+  const t = textoDoAviso(inv, lang, tom, extras)
+  // O portal e o canal que SEMPRE deveria funcionar: se ele falhar tambem, o
+  // cliente nao fica sabendo por nenhum caminho, e quem enviou precisa saber.
+  const noPortal = await avisarNoPortal(db, c.id, t.texto)
+  const r = await mandarEmail(c, t, lang)
   return {
     email: r.ok,
     motivo: noPortal.ok ? r.motivo
       : `${r.motivo ? r.motivo + ' · ' : ''}e o aviso no portal também falhou: ${noPortal.motivo}`,
   }
+}
+
+/**
+ * SÓ o e-mail — a nova tentativa da rotina diária. O aviso no portal já foi
+ * gravado no primeiro envio; repeti-lo a cada tentativa encheria a conversa
+ * do cliente com a mesma fatura.
+ */
+export async function emailDaFatura(
+  db: any, inv: any, tom: TomDoEmail = 'envio', extras: ExtrasDoAviso = {},
+): Promise<{ email: boolean; motivo?: string }> {
+  const c = await clienteDaFatura(db, inv)
+  if (!c) return { email: false, motivo: 'cliente não encontrado' }
+  const lang = (c.language || 'en').toLowerCase()
+  const r = await mandarEmail(c, textoDoAviso(inv, lang, tom, extras), lang)
+  return { email: r.ok, motivo: r.motivo }
+}
+
+/**
+ * A fatura vai ao cliente E a tentativa de e-mail fica na trilha — todo
+ * caminho que manda fatura ao cliente passa por aqui (lib/email-da-fatura.ts
+ * lê a trilha para dizer se saiu e para tentar de novo).
+ *
+ * Antes, Enviar e "Criar e enviar" gravavam `sent` SEM o resultado: a recusa
+ * do Resend aparecia só na mensagem rápida de quem clicou, e uma semana
+ * depois ninguém sabia quem tinha recebido. Gravar a trilha que falha não
+ * desfaz o e-mail que saiu: o erro vai para o log e para o retorno.
+ */
+export async function enviarAoCliente(db: any, inv: any, o: {
+  /** A ação na trilha: sent · resent · reminded · emailed · email_retry */
+  acao: string
+  tom?: TomDoEmail
+  extras?: ExtrasDoAviso
+  /** De onde saiu: tela, rotina, mensalidade, nova_tentativa. */
+  origem: string
+  ator?: string | null
+  nivel?: string | null
+  /** Campos a mais em `next` (o número do aviso, a tentativa). */
+  next?: Record<string, unknown>
+  /** Só o e-mail, sem repetir o aviso do portal. */
+  soEmail?: boolean
+}): Promise<{ email: boolean; motivo?: string; trilha: boolean }> {
+  const tom = o.tom || 'envio'
+  const extras = o.extras || {}
+  const r = await (o.soEmail ? emailDaFatura : avisarClienteDaFatura)(db, inv, tom, extras)
+    .catch((e: any) => ({ email: false, motivo: `o aviso falhou: ${e?.message || e}` }))
+  const { error } = await db.from('invoice_audit').insert({
+    invoice_id: inv.id, action: o.acao,
+    performed_by: o.ator ?? null, staff_level: o.nivel ?? null,
+    next: {
+      ...(o.next || {}), email: r.email, motivo: r.motivo || null, tom, origem: o.origem,
+      ...(extras.debitoEm ? { debitoEm: extras.debitoEm } : {}),
+      ...(extras.referencia ? { referencia: extras.referencia } : {}),
+    },
+  })
+  if (error) console.error('[aviso-da-fatura] trilha do e-mail:', inv.number, error.message)
+  return { ...r, trilha: !error }
 }

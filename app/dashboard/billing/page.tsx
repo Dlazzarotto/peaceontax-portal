@@ -27,6 +27,12 @@ interface Inv {
   ach_desde?: string | null; ach_valor?: number | null
   /** Orçamento que já virou fatura: o número dela. */
   convertidoEm?: string | null
+  /**
+   * O e-mail da fatura saiu? Pronto do servidor (lib/email-da-fatura.ts),
+   * a tela não recalcula. `null` = não se sabe (rascunho, envio de antes de
+   * 12/2026, leitura que falhou) — nunca "não saiu".
+   */
+  email?: { ok: boolean; texto: string; titulo: string } | null
 }
 interface Item { description: string; qty: number; unitPrice: number; serviceId?: string }
 
@@ -1346,6 +1352,16 @@ export default function BillingPage() {
         </section>
       )}
 
+      {/* O selo do e-mail sumiu porque a leitura falhou — dizer, em vez de
+          deixar parecer que nenhuma fatura foi por e-mail. */}
+      {dados.emailIndisponivel && (
+        <div style={{ background: '#FFF7E6', border: '1px solid #F0D49A', borderRadius: 11,
+          padding: '11px 14px', marginBottom: 14, fontSize: 13, color: '#7A5A10', lineHeight: 1.55 }}>
+          ⚠️ Não foi possível ler se o e-mail das faturas saiu ({dados.emailIndisponivel}). A lista está
+          certa; só o selo ✉️ ficou de fora.
+        </div>
+      )}
+
       {/* Lista curta não pode parecer defeito: quem vê só as próprias faturas
           do dia precisa saber que é assim de propósito. */}
       {dados.escopo?.apenasMinhas && (
@@ -1401,6 +1417,17 @@ export default function BillingPage() {
                           <div title={`Débito em conta iniciado em ${dataUS(inv.ach_desde)} — o banco leva alguns dias`}
                             style={{ marginTop: 4, fontSize: 11.5, fontWeight: 700, color: '#0A6A8A', whiteSpace: 'nowrap' as const }}>
                             🏦 {money(Number(inv.ach_valor || 0))} a caminho
+                          </div>
+                        )}
+                        {/* O e-mail da fatura saiu? Os clientes diziam não ter
+                            recebido, e ninguém tinha como conferir: o resultado
+                            só aparecia na mensagem de quem clicou Enviar. O
+                            motivo da falha fica no title (passar o mouse). */}
+                        {inv.email && (
+                          <div title={inv.email.titulo}
+                            style={{ marginTop: 4, fontSize: 11.5, fontWeight: 700, whiteSpace: 'nowrap' as const,
+                              color: inv.email.ok ? '#2A7A4A' : '#B02020', cursor: 'help' }}>
+                            {inv.email.texto}
                           </div>
                         )}
                       </td>

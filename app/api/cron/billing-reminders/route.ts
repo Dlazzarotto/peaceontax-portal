@@ -6,7 +6,9 @@
 // configurada a rota recusa tudo — nunca fica aberta por omissão.
 //
 // Na mesma rodada também alerta a equipe sobre plano que parou esperando o
-// cliente (lib/planos-parados.ts) — nada é cancelado, só avisado.
+// cliente (lib/planos-parados.ts) — nada é cancelado, só avisado. E tenta de
+// novo o e-mail de fatura que não saiu (lib/email-da-fatura-rotina.ts): a
+// fatura vai ao cliente por e-mail SEMPRE (decisão do sócio, 12/2026).
 //
 //   ?dry=1     só lista quem seria avisado, sem enviar nada
 //   ?dias=N    avisa N dias antes (padrão 3) — útil para teste
@@ -15,6 +17,10 @@
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
+// A nova tentativa do e-mail espera o Resend (até 10 s cada, com intervalo
+// entre um e outro). A rodada dela tem prazo próprio; o que não couber fica
+// para o dia seguinte.
+export const maxDuration = 60
 
 import { NextRequest, NextResponse } from 'next/server'
 import { timingSafeEqual } from 'node:crypto'
@@ -22,6 +28,8 @@ import { executarAvisosDeCobranca } from '@/lib/billing-reminders'
 import { alertarPlanosParados } from '@/lib/planos-parados'
 import { alertarAchParado } from '@/lib/ach-transito'
 import { serviceDb } from '@/lib/api-auth'
+import { tentarDeNovoOsEmails, resumoDaRotina, type ResultadoDaRotina } from '@/lib/email-da-fatura-rotina'
+import { enviarAoCliente } from '@/lib/aviso-da-fatura'
 
 function autorizado(req: NextRequest): boolean {
   const segredo = process.env.CRON_SECRET
@@ -69,7 +77,21 @@ export async function GET(req: NextRequest) {
     } catch (e) {
       console.error('[cron/ach-parado] falha:', e)
     }
-    return NextResponse.json({ ok: true, dry, ...r, parados, achParado })
+    // E a fatura cujo e-mail não saiu: tenta de novo, ou avisa a equipe
+    // quando o conserto é de gente. Falhar aqui não derruba o resto — mas
+    // aparece na resposta, em vez de virar "nada a reenviar".
+    let emails: ResultadoDaRotina | { erro: string } | null = null
+    try {
+      const re = await tentarDeNovoOsEmails(serviceDb(), {
+        enviar: enviarAoCliente, temChave: !!process.env.RESEND_API_KEY, dry,
+      })
+      emails = re
+      console.log('[cron/email-da-fatura]', resumoDaRotina(re))
+    } catch (e) {
+      console.error('[cron/email-da-fatura] falha:', e)
+      emails = { erro: (e as Error).message }
+    }
+    return NextResponse.json({ ok: true, dry, ...r, parados, achParado, emails })
   } catch (e) {
     console.error('[cron/billing-reminders] falha:', e)
     return NextResponse.json({ error: (e as Error).message }, { status: 500 })

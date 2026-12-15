@@ -22,6 +22,9 @@ export interface ResultadoEmail {
 // diagnostico que calcula por conta propria mente na hora que muda o envio.
 export { porqueNaoTenta, remetenteDoEmail } from '@/lib/email-motivo'
 
+/** Quanto o envio espera o Resend responder. */
+export const PRAZO_DO_EMAIL_MS = 10_000
+
 export async function enviarEmail(to: string, subject: string, html: string): Promise<ResultadoEmail> {
   const key = process.env.RESEND_API_KEY
   const impede = porqueNaoTenta(!!key, to)
@@ -29,10 +32,14 @@ export async function enviarEmail(to: string, subject: string, html: string): Pr
 
   const from = remetenteDoEmail()
   try {
+    // Com prazo: o envio da fatura roda dentro do webhook do Stripe e das
+    // rotinas diárias. Um Resend que não responde segurava a função até o
+    // tempo dela acabar — e a trilha do e-mail, gravada depois, se perdia.
     const r = await fetch('https://api.resend.com/emails', {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
       body: JSON.stringify({ from: `Peace on Tax <${from}>`, to, subject, html }),
+      signal: AbortSignal.timeout(PRAZO_DO_EMAIL_MS),
     })
     if (r.ok) return { ok: true }
     // A recusa do Resend é a informação que resolve o caso (dominio nao
@@ -42,6 +49,11 @@ export async function enviarEmail(to: string, subject: string, html: string): Pr
     console.error('[avisos] Resend recusou:', r.status, corpo)
     return { ok: false, motivo: `o Resend recusou (${r.status}) usando ${from}: ${corpo.slice(0, 300)}` }
   } catch (e) {
+    const nome = (e as Error)?.name
+    if (nome === 'TimeoutError' || nome === 'AbortError') {
+      console.error('[avisos] Resend sem resposta em', PRAZO_DO_EMAIL_MS, 'ms')
+      return { ok: false, motivo: `o Resend não respondeu em ${PRAZO_DO_EMAIL_MS / 1000} s` }
+    }
     console.error('[avisos] Resend:', (e as Error).message)
     return { ok: false, motivo: `falha de rede ao falar com o Resend: ${(e as Error).message}` }
   }

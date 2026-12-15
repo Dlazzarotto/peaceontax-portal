@@ -1270,6 +1270,61 @@ Vêm da seção 2 da especificação. Toda mudança de código precisa respeitá
   literal do Resend. É o irmão de `/api/signatures/diag`, e existe pelo mesmo
   motivo. **O aviso no portal sai mesmo sem e-mail** — o cliente vê a fatura
   em Pagamentos ao entrar; o e-mail é o empurrão, não o único caminho.
+- **A fatura vai ao cliente por e-mail SEMPRE, e cada tentativa fica na
+  trilha** (decisão do sócio, 12/2026: "os clientes estão reclamando que não
+  estão recebendo o invoice por e-mail"; `lib/email-da-fatura.ts`, puro;
+  `enviarAoCliente` em `lib/aviso-da-fatura.ts`; `lib/email-da-fatura-rotina.ts`).
+  O e-mail SAÍA, mas o resultado só aparecia na mensagem rápida de quem clicou:
+  **Enviar** e **Criar e enviar** gravavam `sent` sem dizer se o e-mail foi, e
+  **a fatura do mês do contrato por débito nunca ia por e-mail** — só uma
+  linha no portal, em português, que quem não abre o portal nunca via.
+  Agora: **(1)** toda porta que manda a fatura passa por `enviarAoCliente`,
+  que grava a tentativa em `invoice_audit` com `next.email` (booleano),
+  `motivo`, `tom` e `origem` — sem coluna nova, nada a migrar; a trilha é
+  append-only e a situação é a da ÚLTIMA tentativa. As ações que são o e-mail
+  da fatura são uma lista FECHADA (`ACOES_DO_EMAIL`: `sent · resent · reminded
+  · recurring_invoiced · emailed · email_retry`): o e-mail do parcelamento
+  criado também grava `next.email` na trilha da fatura e NÃO é a fatura.
+  **(2)** A mensalidade do débito (`invoice.finalized`, `recemCriada`) vai por
+  e-mail e no portal, no idioma do cliente, com texto próprio (`tom:
+  'debito'`): diz quando o Stripe debita e que **não é preciso fazer nada** —
+  "Em Pagamentos você paga" convidaria a pagar duas vezes. **(3)** A lista
+  do Financeiro mostra o selo (✉️ MM/DD/YYYY, ou ⚠️ e-mail não saiu, com o
+  motivo no title), pronto do servidor; sem tentativa registrada, sem selo —
+  "não se sabe" não é "não saiu" — e a leitura que falha diz que falhou.
+  **(4)** A rotina diária (`/api/cron/billing-reminders`, 14:00 UTC) pega o
+  que falhou nos últimos 30 dias e tenta de novo, um por dia, só o e-mail
+  (o portal já foi avisado), com o MESMO tom e os mesmos extras; até 3
+  tentativas depois da primeira. **De quem é a falha decide o resto**
+  (`donoDaFalha`, que lê os textos de `enviarEmail` e `porqueNaoTenta` — a
+  auditoria confere que batem): **servidor** (sem chave; Resend 401/403,
+  domínio não verificado) → nenhum e-mail sai para ninguém: a rotina para na
+  primeira recusa, avisa a equipe UMA vez por dia (`email_fora_do_ar`) e essas
+  falhas não gastam tentativa — consertado, tudo sai sozinho; **cadastro**
+  (sem e-mail, inválido) → alerta `email_nao_saiu` uma vez, sem tentar, e
+  corrigida a ficha, sai no dia seguinte; **envio** (Resend fora, limite,
+  rede, endereço recusado) → tenta até o limite e então alerta. O alerta
+  entra ANTES da marca `email_alerted` na trilha (marca sem alerta seria
+  nunca mais avisar). Não reenvia fatura paga, cancelada, com ACH a caminho
+  (convidaria a pagar duas vezes) nem o aviso de débito cuja data já passou
+  (seria falso). Leitura que falha LANÇA; entre um envio e outro, 600 ms (o
+  Resend limita a 2/s); a rodada tem prazo e o resto fica para amanhã.
+  **(5)** `enviarEmail` tem prazo de 10 s (`AbortSignal.timeout`): roda dentro
+  do webhook do Stripe e das rotinas. **(6)** O diagnóstico
+  (`/api/billing/diag-envio`) lê a MESMA situação. De passagem: o aviso de
+  débito de 3 dias (`lib/billing-reminders.ts`) fazia
+  `if (c.email && await enviarEmail(...)) canal = 'email'` — objeto é sempre
+  verdadeiro, então gravava "email" com o e-mail recusado —, e
+  `/api/bookkeeping/alerts` passou a esconder o alerta de cliente que a pessoa
+  não pode abrir (a mensagem leva o nome do cliente). 151 casos em
+  `testes/email-da-fatura.mts` (varredura de 3.000 trilhas; a rotina contra
+  banco falso com o teto de mil, falha injetada, conta recusada por dez
+  dias), sabotados de 14 jeitos; 19 conferências na auditoria, sabotadas de
+  16. **Não testado daqui**: o Resend de verdade e o webhook de verdade (sem
+  chave no container). **Não muda**: o e-mail continua sendo um aviso com o
+  botão para o portal — quem não tem login no portal (a carteira importada
+  nunca recebeu convite) não abre a fatura por ele; levar a fatura no corpo
+  do e-mail, ou um link de pagamento sem login, é decisão do sócio.
 - **Conferir-e-gravar em dois passos não vale sob concorrência — e isso é
   dinheiro.** Auditoria financeira, três travas que estavam no código e
   viraram regra do banco (`sql/recebimento-seguro-v1.sql`, roda **depois** de
