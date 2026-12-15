@@ -834,7 +834,9 @@ checar('Webhook: entrada por ACH so ativa com dinheiro confirmado', 'app/api/str
 checar('Webhook: forma real tambem na entrada', 'app/api/stripe/webhook/route.ts', 'metodo: metodoDoTipo(pag.tipo)', 'entrada por ACH entraria no livro como cartao')
 checar('Ancora respeita as 48h do Stripe (e a regua do contrato)', 'lib/plan-checkout.ts', 'ancoraDoDebito(', 'cadastro do debito falha quando o dia acordado esta perto')
 checar('Portal: fatura sabe se o plano aceita acao', 'app/api/portal/billing/route.ts', 'podeCadastrar', 'fatura parcelada ativa mostraria botao Pagar que a rota recusa')
-checar('Fatura enviada avisa o cliente', 'app/api/billing/invoices/route.ts', 'avisarClienteDaFatura', 'cliente nao saberia que tem fatura')
+// O aviso sai por enviarAoCliente (lib/aviso-da-fatura.ts), que manda o e-mail,
+// o portal e grava o resultado na trilha -- ver "A FATURA VAI AO CLIENTE POR E-MAIL".
+checar('Fatura enviada avisa o cliente', 'app/api/billing/invoices/route.ts', 'enviarAoCliente(db, ', 'cliente nao saberia que tem fatura')
 
 titulo('CONTRATO ASSINADO NO PORTAL')
 checar('Assinatura conferida pela API, nao pelo parametro de retorno', 'app/api/portal/contract-return/route.ts', 'getRecipients', 'qualquer um "assinaria" trocando a URL')
@@ -1169,6 +1171,116 @@ titulo('E-MAIL AO CLIENTE: O RESULTADO NAO SE DESCARTA')
          /porqueNaoTenta|RESEND_API_KEY/, 'sem ele "o cliente nao recebeu" nao tem por onde comecar')
   checar('O diagnostico reusa a regra do envio', 'app/api/avisos/diag/route.ts',
          /from '@\/lib\/avisos'/, 'diagnostico que calcula por conta propria mente quando o envio muda')
+}
+
+titulo('A FATURA VAI AO CLIENTE POR E-MAIL SEMPRE, E O RESULTADO FICA')
+// Decisao do socio (12/2026): "os clientes estao reclamando que nao estao
+// recebendo o invoice por e-mail. Quero que seja enviado por e-mail sempre."
+// O e-mail saia, mas o resultado so aparecia na mensagem rapida de quem clicou
+// Enviar: Enviar e "Criar e enviar" gravavam `sent` SEM dizer se o e-mail foi,
+// a fatura do mes do contrato por debito ia SO para o portal (em portugues), e
+// nada tentava de novo. Agora toda porta de envio passa por `enviarAoCliente`
+// (grava a tentativa na trilha), a lista mostra se saiu, o diagnostico le a
+// MESMA situacao e a rotina diaria tenta de novo ou avisa a equipe.
+{
+  const semComent = s => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1')
+  const ler = a => existsSync(join(raiz, a)) ? semComent(readFileSync(join(raiz, a), 'utf8')) : ''
+  const confere = (nome, cond, porque) => cond ? ok(nome) : falta(nome, porque)
+  const regra = ler('lib/email-da-fatura.ts'), rotina = ler('lib/email-da-fatura-rotina.ts')
+  const aviso = ler('lib/aviso-da-fatura.ts'), avisos = ler('lib/avisos.ts'), motivo = ler('lib/email-motivo.ts')
+  const faturas = ler('app/api/billing/invoices/route.ts'), webhook = ler('app/api/stripe/webhook/route.ts')
+  const cron = ler('app/api/cron/billing-reminders/route.ts'), diag = ler('app/api/billing/diag-envio/route.ts')
+  const tela = ler('app/dashboard/billing/page.tsx'), alertas = ler('app/api/bookkeeping/alerts/route.ts')
+  const lembrete = ler('lib/billing-reminders.ts'), emissao = ler('lib/emissao-contratos.ts')
+  if (![regra, rotina, aviso, avisos, motivo, faturas, webhook, cron, diag, tela, alertas, lembrete, emissao].every(Boolean)) {
+    falta('Ancoras do e-mail da fatura', 'arquivo inexistente -- ancora perdida e FALHA')
+  } else {
+    const lista = (regra.match(/export const ACOES_DO_EMAIL = \[([^\]]*)\]/) || [])[1] || ''
+    const acoes = new Set([...lista.matchAll(/'(\w+)'/g)].map(m => m[1]))
+    confere('A lista FECHADA das acoes do e-mail da fatura existe', acoes.size >= 6,
+      'ancora perdida: sem a lista, a situacao do e-mail nao confere nada')
+    // Toda porta que manda a fatura ao cliente passa por enviarAoCliente.
+    const portas = []
+    for (const arq of [...arquivos(join(raiz, 'app'), ['.ts', '.tsx']), ...arquivos(join(raiz, 'lib'), ['.ts'])]) {
+      const c = semComent(readFileSync(arq, 'utf8'))
+      if (/\bavisarClienteDaFatura\s*\(/.test(c) && !['lib/aviso-da-fatura.ts', 'app/api/cron/contratos/route.ts'].includes(rel(arq))) portas.push(rel(arq))
+    }
+    confere('Fatura ao cliente so por enviarAoCliente (o resultado vai para a trilha)', portas.length === 0,
+      `avisarClienteDaFatura chamado direto (o e-mail sai e o resultado se perde): ${portas.join(', ')}`)
+    confere('A tela: Enviar, Criar e enviar, Reenviar e Cobrar passam por enviarAoCliente',
+      (faturas.match(/enviarAoCliente\(db, /g) || []).length >= 3 && !/action: 'sent', performed_by/.test(faturas),
+      'a linha `sent` sem o resultado do e-mail volta a esconder quem nao recebeu')
+    confere('enviarAoCliente grava a tentativa com o resultado (next.email)',
+      /from\('invoice_audit'\)\.insert\(\{[\s\S]{0,400}?email: r\.email, motivo: r\.motivo \|\| null, tom, origem: o\.origem/.test(aviso),
+      'sem a linha na trilha, a lista, o diagnostico e a nova tentativa ficam cegos')
+    // Toda acao usada para mandar a fatura esta na lista -- senao o selo e a rotina nao a veem.
+    const usadas = new Set()
+    for (const m of (faturas + webhook + rotina).matchAll(/(?:enviarAoCliente\(db, [^\n]*\{|opts\.enviar\(db, c\.inv, \{)\s*\n?\s*acao: ([^,\n]+)/g))
+      for (const q of m[1].matchAll(/'(\w+)'/g)) usadas.add(q[1])
+    if (/action: 'recurring_invoiced',[\s\S]{0,300}?email: aviso\.email/.test(emissao)) usadas.add('recurring_invoiced')
+    const fora = [...usadas].filter(a => !acoes.has(a))
+    confere('Toda acao que manda a fatura esta na lista do e-mail da fatura',
+      usadas.size >= 6 && fora.length === 0,
+      fora.length ? `fora da lista: ${fora.join(', ')}` : `ancora perdida: so ${usadas.size} acoes achadas`)
+    confere('A fatura do mes do contrato por debito vai por e-mail',
+      /enviarAoCliente\(db, \{ \.\.\.inv, client_id: plan\.client_id \}, \{\s*acao: 'emailed', tom: 'debito', origem: 'mensalidade',/.test(webhook)
+      && !/está disponível no portal\. O débito automático acontece/.test(webhook),
+      'a mensalidade voltaria a ir so para o portal, e quem nao abre o portal nunca ve a fatura')
+    confere('O texto do debito nao manda pagar (o Stripe debita sozinho)',
+      /if \(tom === 'debito'\) return \(D\[lang\] \|\| D\.en\)/.test(aviso) && /não é preciso fazer nada/.test(aviso),
+      '"Em Pagamentos voce paga" numa fatura que sera debitada convida a pagar duas vezes')
+    confere('A rotina diaria tenta de novo o e-mail que nao saiu',
+      /tentarDeNovoOsEmails\(serviceDb\(\), \{\s*enviar: enviarAoCliente, temChave: !!process\.env\.RESEND_API_KEY, dry,/.test(cron)
+      && /export const maxDuration = 60/.test(cron),
+      'sem a rotina, o e-mail que falhou uma vez nunca mais sai')
+    confere('Nova tentativa: so o e-mail, com o tom e os extras da que falhou',
+      /acao: 'email_retry', tom, soEmail: true, origem: 'nova_tentativa',\s*extras: c\.s\?\.extras \|\| \{\},/.test(rotina),
+      'repetir o aviso do portal a cada dia enche a conversa do cliente; outro texto mudaria o documento')
+    confere('Conta recusada (sem chave, 401/403): para na primeira e avisa UMA vez',
+      /if \(!res\.email && donoDaFalha\(res\.motivo\) === 'servidor'\) \{[\s\S]{0,200}?break/.test(rotina)
+      && /type: ALERTA_GERAL/.test(rotina) && /if \(!errJa && \(ja \|\| \[\]\)\.length\) r\.avisoGeral = 'ja_havia'/.test(rotina),
+      'cem faturas, cem alertas e cem tentativas gastas para um conserto so (o do socio)')
+    confere('O alerta entra ANTES da marca na trilha (marca sem alerta = nunca mais avisa)',
+      /if \(error\) \{ console\.error\('\[email-da-fatura\] alerta:'[^\n]*continue \}\s*await db\.from\('invoice_audit'\)\.insert\(\{\s*invoice_id: c\.inv\.id, action: ACAO_ALERTA/.test(rotina),
+      'a fatura ficaria marcada como avisada sem que a equipe tivesse visto nada')
+    // Os textos que dizem de quem e a falha batem com quem os escreve.
+    confere('De quem e a falha: os textos batem com quem os escreve',
+      /o Resend recusou \(\$\{r\.status\}\) usando \$\{from\}:/.test(avisos)
+      && /falta RESEND_API_KEY/.test(motivo) && /'cliente sem e-mail no cadastro'/.test(motivo) && /e-mail do cadastro é inválido/.test(motivo)
+      && /motivo: 'cliente não encontrado'/.test(aviso)
+      && /falta RESEND_API_KEY\|o Resend recusou \\\(\(401\|403\)\\\)/.test(regra)
+      && /\^\(cliente sem e-mail no cadastro\|e-mail do cadastro é inválido\|cliente não encontrado\)/.test(regra),
+      'mudou o texto num lado so: a falha do servidor passaria a gastar tentativa (ou o cadastro a nao alertar)')
+    confere('O envio do e-mail tem prazo (o webhook e a rotina nao ficam presos ao Resend)',
+      /signal: AbortSignal\.timeout\(PRAZO_DO_EMAIL_MS\)/.test(avisos),
+      'um Resend que nao responde segurava a funcao ate o fim, e a trilha do e-mail se perdia')
+    confere('A lista, o diagnostico e a rotina leem a MESMA situacao do e-mail',
+      /rotuloDoEmail\(situacaoDoEmail\(trilhaDoEmail\.get\(i\.id\) \|\| \[\]\)\)/.test(faturas)
+      && /const situacao = situacaoDoEmail\(trilha \|\| \[\]\)/.test(diag) && !/ultimoEnvio\?\.next\?\.email === true/.test(diag)
+      && /\.in\('action', \[\.\.\.ACOES_DO_EMAIL, ACAO_ALERTA\]\)/.test(diag)
+      && /const s = situacaoDoEmail\(trilha\.get\(inv\.id\) \|\| \[\]\)/.test(rotina),
+      'tres leituras da mesma trilha divergem: a lista diz saiu, o diagnostico diz nao')
+    confere('A leitura do selo que falha nao vira "nao saiu"',
+      /if \(errEmail\) \{ emailIndisponivel = errEmail\.message; break \}/.test(faturas)
+      && /\{dados\.emailIndisponivel && \(/.test(tela),
+      'consulta que falha virando selo vermelho em toda fatura e uma afirmacao falsa')
+    confere('A tela mostra o selo pronto do servidor (nao recalcula)',
+      /\{inv\.email && \(/.test(tela) && /title=\{inv\.email\.titulo\}/.test(tela) && !/situacaoDoEmail|rotuloDoEmail/.test(tela),
+      'duas contas da mesma situacao divergem na primeira mudanca')
+    confere('Lembrete de debito grava o canal que DE FATO saiu',
+      /if \(em\.ok\) canal = 'email'/.test(lembrete) && !/if \([^)\n]*await\s+enviarEmail\s*\(/.test(lembrete),
+      '`if (await enviarEmail(...))` e sempre verdadeiro: gravava "email" com o e-mail recusado')
+    const truthy = []
+    for (const arq of [...arquivos(join(raiz, 'app'), ['.ts', '.tsx']), ...arquivos(join(raiz, 'lib'), ['.ts'])]) {
+      const c = semComent(readFileSync(arq, 'utf8'))
+      if (/\bif\s*\([^;{]*?\bawait\s+enviarEmail\s*\(|&&\s*await\s+enviarEmail\s*\(/.test(c)) truthy.push(rel(arq))
+    }
+    confere('Ninguem testa o resultado de enviarEmail como verdadeiro/falso', truthy.length === 0,
+      `enviarEmail devolve um OBJETO (sempre verdadeiro) -- use .ok: ${truthy.join(', ')}`)
+    confere('Alerta com nome de cliente obedece ao escopo por tipo',
+      /\.filter\(\(a: any\) => !a\.client_id \|\| !ocultos\.has\(a\.client_id\)\)/.test(alertas) && /planAlerts: visiveis/.test(alertas),
+      'o alerta "a fatura de <empresa> nao chegou" mostraria a empresa a quem nao pode abri-la')
+  }
 }
 
 titulo('E-MAIL AO CLIENTE: O BOTAO TEM DE APARECER')
@@ -2917,8 +3029,9 @@ titulo('ORCAMENTOS NUM LUGAR SO: O FINANCEIRO')
   }
 
   // 4. O orcamento chega como orcamento, e o cliente o ve.
+  // O orcamento decide ANTES do tom do debito: orcamento nunca sai como cobranca.
   checar('O aviso do orcamento nao e o da fatura', 'lib/aviso-da-fatura.ts',
-         /const t = inv\.doc_type === 'estimate' \? \(TO\[lang\] \|\| TO\.en\)/,
+         /if \(inv\.doc_type === 'estimate'\) return TO\[lang\] \|\| TO\.en\s*\n\s*if \(tom === 'debito'\) return \(D\[lang\] \|\| D\.en\)/,
          'o cliente recebia "Fatura EST-... Ver e pagar" e nao achava nada no portal')
   checar('O portal lista os orcamentos enviados', 'app/api/portal/billing/route.ts',
          /orcamentos: \(orcs \|\| \[\]\)/, 'o aviso manda o cliente a Pagamentos -> Orcamentos')

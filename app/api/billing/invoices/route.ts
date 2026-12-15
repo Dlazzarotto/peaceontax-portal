@@ -29,7 +29,8 @@ import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@supabase/supabase-js'
 import { getAuth, serviceDb, canAccessClient, clientesOcultos } from '@/lib/api-auth'
 import { permissoesFinanceiro, RECUSA } from '@/lib/billing-perms'
-import { avisarClienteDaFatura } from '@/lib/aviso-da-fatura'
+import { enviarAoCliente } from '@/lib/aviso-da-fatura'
+import { ACOES_DO_EMAIL, ACAO_ALERTA, situacaoDoEmail, rotuloDoEmail, type LinhaDaTrilha } from '@/lib/email-da-fatura'
 import Stripe from 'stripe'
 import { parcelamentoVivo, encerrarParcelamento } from '@/lib/parcelamento'
 import { achEmTransito, diasEmTransito } from '@/lib/ach-transito'
@@ -184,13 +185,40 @@ export async function GET(req: NextRequest) {
     for (const f of filhas || []) viraram[f.converted_from] = f.number
   }
 
+  // O e-mail de cada fatura: saiu? (lib/email-da-fatura.ts — a MESMA conta
+  // da rotina diária e do diagnóstico; a tela só mostra o rótulo pronto).
+  // Rascunho nunca foi ao cliente e fica de fora. Leitura que falha NÃO
+  // derruba a lista nem vira "não saiu": o selo some e a tela diz que não
+  // deu para ler — "não se sabe" não é "não saiu".
+  const trilhaDoEmail = new Map<string, LinhaDaTrilha[]>()
+  let emailIndisponivel: string | null = null
+  const idsEnviados = visiveis.filter((i: any) => i.status !== 'draft').map((i: any) => i.id)
+  const semLeitura = new Set<string>()
+  for (let k = 0; k < idsEnviados.length && !emailIndisponivel; k += 100) {
+    const bloco = idsEnviados.slice(k, k + 100)
+    const { data: linhas, error: errEmail, count } = await db.from('invoice_audit')
+      .select('invoice_id, action, created_at, next', { count: 'exact' })
+      .in('invoice_id', bloco).in('action', [...ACOES_DO_EMAIL, ACAO_ALERTA])
+    if (errEmail) { emailIndisponivel = errEmail.message; break }
+    // Veio menos que o contado (o teto do PostgREST): neste bloco, não se sabe.
+    if (typeof count === 'number' && (linhas || []).length < count) { bloco.forEach(id => semLeitura.add(id)); continue }
+    for (const l of linhas || []) {
+      if (!trilhaDoEmail.has(l.invoice_id)) trilhaDoEmail.set(l.invoice_id, [])
+      trilhaDoEmail.get(l.invoice_id)!.push(l)
+    }
+  }
+  const seloDoEmail = (i: any) => emailIndisponivel || semLeitura.has(i.id) || i.status === 'draft' ? null
+    : rotuloDoEmail(situacaoDoEmail(trilhaDoEmail.get(i.id) || []))
+
   return NextResponse.json({
     invoices: visiveis.map((i: any) => ({
       ...i,
       cliente: i.clients?.business_name || i.clients?.name || '—',
       saldo: round2(Number(i.total) - Number(i.paid_total)),
       convertidoEm: i.doc_type === 'estimate' ? (viraram[i.id] || null) : null,
+      email: seloDoEmail(i),
     })),
+    emailIndisponivel,
     // A lista de clientes da fatura obedece ao mesmo escopo do POST: sem
     // `verEmpresas`, empresa nao entra. Mostrar o nome e recusar no salvar
     // seria oferecer o que nao se pode fazer -- e a lista de empresas e
@@ -378,12 +406,18 @@ export async function PATCH(req: NextRequest) {
     if (!perms.enviar) return NextResponse.json({ error: RECUSA.enviar }, { status: 403 })
     if (inv.status !== 'draft') return NextResponse.json({ error: 'Só rascunho pode ser enviado.' }, { status: 400 })
     await db.from('invoices').update({ status: 'sent', updated_at: new Date().toISOString() }).eq('id', id)
-    await db.from('invoice_audit').insert({ invoice_id: id, action: 'sent', performed_by: auth.userId, staff_level: perms.nivel }).then(() => null, () => null)
 
     // O cliente recebe na hora: aviso no portal e e-mail com o caminho para pagar.
     // Em Pagamentos ele escolhe cartão, débito em conta ou Klarna num link só.
-    const aviso = await avisarClienteDaFatura(db, inv)
-    return NextResponse.json({ ok: true, message: `${inv.number} enviado ao cliente${aviso.email ? ' (e-mail e portal)' : aviso.motivo ? ` (portal; e-mail não enviado: ${aviso.motivo})` : ' (portal)'}.` })
+    // A linha `sent` da trilha leva o resultado do e-mail: sem ele, a recusa
+    // do Resend ficava só na mensagem rápida de quem clicou.
+    const aviso = await enviarAoCliente(db, inv, {
+      acao: 'sent', origem: 'tela', ator: auth.userId, nivel: perms.nivel,
+    })
+    return NextResponse.json({
+      ok: true, email: aviso.email, motivoEmail: aviso.motivo || null,
+      message: `${inv.number} enviado ao cliente${aviso.email ? ' (e-mail e portal)' : aviso.motivo ? ` (portal; e-mail não enviado: ${aviso.motivo})` : ' (portal)'}.`,
+    })
   }
 
   // Reenviar ao cliente: e-mail perdido, caixa de spam, cliente trocou de
@@ -436,15 +470,14 @@ export async function PATCH(req: NextRequest) {
       .select('id', { count: 'exact', head: true })
       .eq('invoice_id', id).in('action', ['sent', 'resent', 'reminded'])
 
-    const aviso = await avisarClienteDaFatura(db, inv, lembrete ? 'lembrete' : 'envio')
-    await db.from('invoice_audit').insert({
-      invoice_id: id, action: lembrete ? 'reminded' : 'resent',
-      performed_by: auth.userId, staff_level: perms.nivel,
-      next: { email: aviso.email, motivo: aviso.motivo || null, avisoNumero: (jaAvisado ?? 0) + 1 },
-    }).then(() => null, () => null)
+    const aviso = await enviarAoCliente(db, inv, {
+      acao: lembrete ? 'reminded' : 'resent', tom: lembrete ? 'lembrete' : 'envio',
+      origem: 'tela', ator: auth.userId, nivel: perms.nivel,
+      next: { avisoNumero: (jaAvisado ?? 0) + 1 },
+    })
 
     return NextResponse.json({
-      ok: true,
+      ok: true, email: aviso.email, motivoEmail: aviso.motivo || null,
       message: `${inv.number}: ${lembrete ? 'lembrete de cobrança enviado' : 'reenviado'} ao cliente`
         + (aviso.email ? ' (e-mail e portal)' : aviso.motivo ? ` (portal; e-mail não enviado: ${aviso.motivo})` : ' (portal)')
         + ` · ${(jaAvisado ?? 0) + 1}º aviso desta fatura`,
@@ -716,10 +749,8 @@ async function enviarJa(
   const { data: cheia } = await db.from('invoices').select('*').eq('id', invId).single()
   await db.from('invoices')
     .update({ status: 'sent', updated_at: new Date().toISOString() }).eq('id', invId)
-  await db.from('invoice_audit').insert({
-    invoice_id: invId, action: 'sent', performed_by: userId, staff_level: perms.nivel,
-  }).then(() => null, () => null)
-  const r = await avisarClienteDaFatura(db, cheia)
+  // A trilha `sent` leva o resultado do e-mail (lib/email-da-fatura.ts).
+  const r = await enviarAoCliente(db, cheia, { acao: 'sent', origem: 'tela', ator: userId, nivel: perms.nivel })
   return {
     envio: r.email
       ? ' e enviado ao cliente (e-mail e portal)'

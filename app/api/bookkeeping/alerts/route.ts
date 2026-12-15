@@ -41,9 +41,14 @@ export async function GET() {
     .order('created_at', { ascending: false })
     .limit(20)
 
+  // O alerta leva o NOME do cliente na mensagem ("Débito de $350 de <cliente>
+  // falhou", "a fatura INV-… de <cliente> não chegou por e-mail"): o alerta de
+  // quem a pessoa não pode abrir fica fora, pelo mesmo escopo das transações.
+  const visiveis = (alerts || []).filter((a: any) => !a.client_id || !ocultos.has(a.client_id))
+
   return NextResponse.json({
     openTransactions,
     totalOpen: openTransactions.reduce((s, c) => s + c.count, 0),
-    planAlerts: alerts || [],
+    planAlerts: visiveis,
   })
 }

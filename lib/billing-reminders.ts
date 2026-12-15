@@ -156,8 +156,14 @@ export async function executarAvisosDeCobranca(opts: { diasAntes?: number; dry?:
     if (sms.ok) canal = 'sms'
     else {
       detalhe = sms.motivo
-      // 2. E-mail
-      if (c.email && await enviarEmail(c.email, txt.assunto, txt.html)) canal = 'email'
+      // 2. E-mail. `enviarEmail` devolve { ok, motivo } — um OBJETO, sempre
+      // verdadeiro: o `if (await enviarEmail(...))` de antes gravava canal
+      // 'email' mesmo quando o Resend recusava, e o motivo se perdia. Agora o
+      // canal é o que de fato saiu, e a recusa vai para a trilha.
+      const em = c.email ? await enviarEmail(c.email, txt.assunto, txt.html)
+        : { ok: false, motivo: 'cliente sem e-mail no cadastro' }
+      if (em.ok) canal = 'email'
+      else detalhe = `${detalhe ? `${detalhe} · ` : ''}e-mail: ${em.motivo || 'não saiu'}`
       // Marca a chave à mão: enviarSms só marca quando envia
       await db.from('sms_sent_marker').insert({ chave, client_id: c.clientId }).then(() => null, () => null)
     }

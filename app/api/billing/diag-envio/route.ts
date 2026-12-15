@@ -23,6 +23,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { getAuth, serviceDb, canAccessClient } from '@/lib/api-auth'
 import { chaveDoNome } from '@/lib/import-clientes'
 import { porqueNaoTenta, remetenteDoEmail } from '@/lib/email-motivo'
+import { ACOES_DO_EMAIL, ACAO_ALERTA, LIMITE_DE_TENTATIVAS, situacaoDoEmail, donoDaFalha, diaDoEnvio } from '@/lib/email-da-fatura'
 
 export const dynamic = 'force-dynamic'
 
@@ -57,9 +58,12 @@ export async function GET(req: NextRequest) {
   ] = await Promise.all([
     db.from('clients').select('id, name, business_name, email, user_id, active, type')
       .eq('id', inv.client_id).maybeSingle(),
+    // As ações do e-mail da fatura (a lista FECHADA de lib/email-da-fatura.ts)
+    // e o alerta à equipe: a situação do e-mail é a MESMA conta da lista de
+    // faturas e da rotina diária, não uma leitura própria.
     db.from('invoice_audit').select('action, created_at, next')
-      .eq('invoice_id', inv.id).in('action', ['sent', 'resent', 'reminded'])
-      .order('created_at', { ascending: false }).limit(5),
+      .eq('invoice_id', inv.id).in('action', [...ACOES_DO_EMAIL, ACAO_ALERTA])
+      .order('created_at', { ascending: false }).limit(200),
   ])
   if (errCli)    return NextResponse.json({ error: `Cliente: ${errCli.message}` }, { status: 500 })
   if (errTrilha) return NextResponse.json({ error: `Trilha: ${errTrilha.message}` }, { status: 500 })
@@ -83,7 +87,8 @@ export async function GET(req: NextRequest) {
     .eq('client_id', cli.id).eq('channel', 'portal')
   if (errAvisos) return NextResponse.json({ error: `Avisos do portal: ${errAvisos.message}` }, { status: 500 })
 
-  const ultimoEnvio: any = (trilha || [])[0] || null
+  const ultimoEnvio: any = (trilha || []).find((l: any) => (ACOES_DO_EMAIL as readonly string[]).includes(l.action)) || null
+  const situacao = situacaoDoEmail(trilha || [])
   const VISIVEL = ['sent', 'partial', 'overdue', 'paid']
   const nome = cli.business_name || cli.name || '—'
 
@@ -138,12 +143,19 @@ export async function GET(req: NextRequest) {
         : 'nenhum envio registrado — ninguém clicou Enviar nesta fatura',
     },
     {
-      passo: '7. O que o e-mail respondeu no último envio?',
-      ok: ultimoEnvio?.next?.email === true,
+      passo: '7. O e-mail da fatura saiu?',
+      ok: situacao?.situacao === 'enviado',
       detalhe: !ultimoEnvio ? 'não houve envio'
-        : ultimoEnvio.next?.email === true ? 'o e-mail saiu'
-        : ultimoEnvio.next?.emailMotivo || ultimoEnvio.next?.motivo
-          || 'o envio é anterior a esta versão, que passou a gravar o motivo',
+        : !situacao ? 'o envio não registrou o resultado do e-mail (Enviar e "Criar e enviar" só passaram a registrar em 12/2026) — não se sabe se saiu'
+        : situacao.situacao === 'enviado' ? `o e-mail saiu em ${diaDoEnvio(situacao.em)}`
+        : `não saiu${situacao.falhasSeguidas > 1 ? ` (${situacao.falhasSeguidas} tentativas, a última em ${diaDoEnvio(situacao.em)})` : ` (${diaDoEnvio(situacao.em)})`}: ${situacao.motivo || 'sem motivo registrado'}`,
+      acao: !ultimoEnvio || situacao?.situacao === 'enviado' ? undefined
+        : !situacao ? 'Use Reenviar: a resposta diz se o e-mail saiu, e o resultado fica registrado.'
+        : donoDaFalha(situacao.motivo) === 'servidor'
+          ? 'Nenhum e-mail sai para ninguém — o conserto é do sócio, no Vercel ou no Resend: /api/avisos/diag?teste=SEU_EMAIL mostra a resposta do Resend. Depois do conserto a rotina diária reenvia sozinha.'
+        : donoDaFalha(situacao.motivo) === 'cadastro'
+          ? 'Corrija o e-mail na ficha do cliente; a rotina diária reenvia no dia seguinte (ou use Reenviar).'
+          : `A rotina diária tenta de novo até ${LIMITE_DE_TENTATIVAS} vezes; se a recusa continuar, confira o endereço e use Reenviar.`,
     },
     {
       passo: '8. O aviso no portal foi gravado?',
