@@ -1283,8 +1283,13 @@ titulo('A FATURA VAI AO CLIENTE POR E-MAIL SEMPRE, E O RESULTADO FICA')
     }
     confere('Ninguem testa o resultado de enviarEmail como verdadeiro/falso', truthy.length === 0,
       `enviarEmail devolve um OBJETO (sempre verdadeiro) -- use .ok: ${truthy.join(', ')}`)
-    confere('Alerta com nome de cliente obedece ao escopo por tipo',
-      /\.filter\(\(a: any\) => !a\.client_id \|\| !ocultos\.has\(a\.client_id\)\)/.test(alertas) && /planAlerts: visiveis/.test(alertas),
+    // O filtro mora na leitura UNICA dos alertas (lib/alertas-servidor.ts), e
+    // as DUAS telas passam por ela -- a central de bookkeeping, que e a que se
+    // usa, mandava os alertas sem filtro nenhum.
+    const servAlertas = ler('lib/alertas-servidor.ts'), central = ler('app/api/bookkeeping/overview/route.ts')
+    confere('Alerta com nome de cliente obedece ao escopo por tipo (a central tambem)',
+      /\.filter\(a => !a\.client_id \|\| !opts\.ocultos\.has\(String\(a\.client_id\)\)\)/.test(servAlertas)
+      && [alertas, central].every(r => /clientesOcultos\(auth\)/.test(r) && /alertasDaEquipe\(db, \{ ocultos,/.test(r)),
       'o alerta "a fatura de <empresa> nao chegou" mostraria a empresa a quem nao pode abri-la')
   }
 }
@@ -4264,6 +4269,125 @@ titulo('ACEITE POR CLIQUE E CARTAO SALVO')
       /action: 'enviar_aceite'/.test(tela) && /<AceiteNoBalcao /.test(tela) && /<CartaoSalvoNoReceber /.test(tela)
       && /planosDados\.aceiteIndisponivel \?/.test(tela),
       'o aceite existiria na rota e nao na tela')
+  }
+}
+
+titulo('ALERTAS DE COBRANCA (saem quando deixam de valer)')
+// Nada marcava alerta como resolvido: a coluna `resolved` era lida por toda
+// tela e escrita por ninguem, e o debito que falha grava um aviso por
+// tentativa do Stripe -- quatro avisos do mesmo debito seguiam na central
+// depois de o cliente pagar. Ver lib/alertas-de-cobranca.ts.
+{
+  const semComent = s => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1')
+  const ler = a => existsSync(join(raiz, a)) ? semComent(readFileSync(join(raiz, a), 'utf8')) : ''
+  const confere = (nome, cond, porque) => cond ? ok(nome) : falta(nome, porque)
+  const regra = ler('lib/alertas-de-cobranca.ts'), srv = ler('lib/alertas-servidor.ts')
+  const rotaAlertas = ler('app/api/bookkeeping/alerts/route.ts')
+  const central = ler('app/api/bookkeeping/overview/route.ts'), tela = ler('app/dashboard/bookkeeping/page.tsx')
+  const webhook = ler('app/api/stripe/webhook/route.ts')
+  const migracao = existsSync(join(raiz, 'sql/alertas-de-cobranca-v1.sql'))
+    ? readFileSync(join(raiz, 'sql/alertas-de-cobranca-v1.sql'), 'utf8').split('\n').filter(l => !/^\s*--/.test(l)).join('\n') : ''
+  if (![regra, srv, rotaAlertas, central, tela, webhook, migracao].every(Boolean)) {
+    falta('Alertas: os arquivos existem', 'lib/alertas-de-cobranca.ts, lib/alertas-servidor.ts, as duas rotas, a central, o webhook e a migracao')
+  } else {
+    // 1. Uma leitura so. Duas leituras do mesmo alerta discordam na primeira
+    //    mudanca -- e uma delas ja tinha esquecido o escopo por tipo.
+    const leLista = []
+    for (const arq of [...arquivos(join(raiz, 'app'), ['.ts', '.tsx']), ...arquivos(join(raiz, 'components'), ['.tsx'])]) {
+      const c = semComent(readFileSync(arq, 'utf8'))
+      // A LEITURA da lista (select dos abertos) -- a gravacao com `.eq('resolved', false)` e outra coisa.
+      if (/from\('plan_alerts'\)\s*\.select\([^)]*\)[\s\S]{0,120}?\.eq\('resolved',\s*false\)/.test(c)) leLista.push(rel(arq))
+    }
+    confere('Alertas: a central e a rota de alertas leem pela MESMA funcao',
+      [rotaAlertas, central].every(r => /alertasDaEquipe\(db,/.test(r)) && leLista.length === 0,
+      `lista de alertas lida por fora de lib/alertas-servidor.ts: ${leLista.join(', ') || '(alguma rota nao chama alertasDaEquipe)'}`)
+    // 2. TODOS os abertos: o `.limit(20)` deixava o que ainda vale atras de
+    //    vinte que ja nao valiam.
+    const lerAbertos = srv.match(/async function lerAbertos[\s\S]*?\n\}/)?.[0] || ''
+    confere('Alertas: le TODOS os abertos, em paginas',
+      /todasAsLinhas[\s\S]{0,200}?from\('plan_alerts'\)/.test(lerAbertos) && !/\.limit\(/.test(lerAbertos),
+      'com limite fixo, o alerta que ainda vale some atras dos que nao valem')
+    // 3. O estado decide -- e estado que nao se le nao decide nada.
+    const principal = srv.match(/export async function alertasDaEquipe[\s\S]*?\n\}/)?.[0] || ''
+    const iEstado = principal.indexOf('lerEstado('), iErro = principal.indexOf('if (errEstado)'), iDecide = principal.indexOf('decidirAlertas(')
+    confere('Alertas: a leitura do estado que falha nao resolve nada',
+      iEstado > 0 && iErro > iEstado && iDecide > iErro && /\} else \{[\s\S]{0,80}?decidirAlertas\(/.test(principal),
+      'com o estado sem ler, o alerta que vale sairia da lista como se o debito tivesse passado')
+    // 3b. Cada leitura do estado devolve o seu erro, e todo campo que a regra
+    //     pergunta e preenchido: um conjunto que ninguem enche diz "nenhum
+    //     debito em conta a caminho" e resolve, gravado, o alerta que vale.
+    const lerEstadoSrc = srv.match(/async function lerEstado[\s\S]*?\n\}/)?.[0] || ''
+    const leituras = (lerEstadoSrc.match(/db\.from\(/g) || []).length
+    const devolvemErro = (lerEstadoSrc.match(/return \{ estado: e, erro: (?!null)/g) || []).length
+    const campos = [...(regra.match(/export interface EstadoDasCobrancas \{([\s\S]*?)\n\}/)?.[1] || '').matchAll(/^\s*(\w+):/gm)].map(m => m[1])
+    const vazios = campos.filter(c => !new RegExp(`\\be\\.${c}\\.(set|add)\\(`).test(lerEstadoSrc))
+    confere('Alertas: cada leitura do estado devolve o erro, e todo campo da regra e preenchido',
+      leituras > 0 && leituras === devolvemErro && campos.length >= 5 && vazios.length === 0,
+      `${leituras} leitura(s), ${devolvemErro} devolvendo o erro; campo(s) da regra que ninguem enche: ${vazios.join(', ') || '-'}${campos.length < 5 ? ' (interface EstadoDasCobrancas nao lida)' : ''}`)
+    // 4. Resolver so toca linha aberta, e nada se apaga (principio 2).
+    const gravar = srv.match(/async function gravarResolucoes[\s\S]*?\n\}/)?.[0] || ''
+    const patch = rotaAlertas.match(/export async function PATCH[\s\S]*$/)?.[0] || ''
+    const apaga = []
+    for (const arq of [...arquivos(join(raiz, 'app'), ['.ts', '.tsx']), ...arquivos(join(raiz, 'lib'), ['.ts'])]) {
+      if (/from\('plan_alerts'\)\s*\.delete\(/.test(semComent(readFileSync(arq, 'utf8')))) apaga.push(rel(arq))
+    }
+    confere('Alertas: resolver so toca linha aberta, e alerta nao se apaga',
+      /resolved: true[\s\S]{0,300}?\.eq\('resolved', false\)/.test(gravar) && /resolved: true[\s\S]{0,300}?\.eq\('resolved', false\)/.test(patch)
+      && /resolved_by: auth\.userId/.test(patch) && apaga.length === 0,
+      `a resolucao automatica reescreveria a manual, ou o alerta sumiria sem rastro${apaga.length ? ': ' + apaga.join(', ') : ''}`)
+    // 5. Sem as colunas da migracao, nao se grava resolucao: seria marcar sem dizer quando nem por que.
+    confere('Alertas: sem a migracao a resolucao nao se grava (so a leitura filtra)',
+      /if \(d\.resolver\.length && lidos\.comMigracao\)/.test(principal) && /podeResolver: pode && lidos\.comMigracao/.test(principal)
+      && /if \(colunaAusente\(errGravar\)\) \{[\s\S]{0,300}?status: 409/.test(patch),
+      'antes da migracao, resolver gravaria so `resolved` -- sem quem, quando nem por que')
+    // 6. O debito que falhou leva a COBRANCA: e por ela que as tentativas viram um aviso e o aviso sai quando ELA e paga.
+    const insereDebito = /from\('plan_alerts'\)\.insert\(\{[\s\S]{0,160}?type: 'payment_failed'/.test(webhook)
+    confere('Alertas: o debito que falhou grava a cobranca do Stripe',
+      /gravarAlertaDeCobranca\(db, \{[\s\S]{0,200}?type: 'payment_failed'[\s\S]{0,200}?stripe_invoice: \(?invoice\.id\b/.test(webhook) && !insereDebito,
+      'sem a cobranca, cada tentativa vira um aviso e o aviso nao sabe qual parcela pagou')
+    confere('Alertas: sem a coluna da cobranca o aviso entra assim mesmo',
+      /export async function gravarAlertaDeCobranca[\s\S]{0,600}?faltaACobranca\(error\)[\s\S]{0,300}?insert\(semCobranca\)/.test(srv),
+      'entre o deploy e a migracao o PostgREST recusaria a linha inteira e o aviso do debito sumiria')
+    // 7. O botao e a trava pedem a MESMA coisa -- e a tela nao decide.
+    confere('Alertas: o botao Resolvido e a rota pedem a mesma chave (a tela nao decide)',
+      /export function podeResolverAlertas[\s\S]{0,120}?return !!perms\?\.receber/.test(regra)
+      && /const pode = podeResolverAlertas\(opts\.perms\)/.test(principal)
+      && [rotaAlertas, central].every(r => /podeResolverAlertas: al\.podeResolver/.test(r))
+      && /\{data\.podeResolverAlertas && \(/.test(tela) && !/receber|nivel|staff_level/.test(tela)
+      && /if \(!podeResolverAlertas\(perms\)\)/.test(patch) && patch.indexOf('podeResolverAlertas(perms)') < patch.indexOf("from('plan_alerts')"),
+      'a tela mostraria o botao a quem a rota recusa, ou esconderia de quem pode')
+    confere('Alertas: a rota de resolver confere o cliente do alerta',
+      /canAccessClient\(auth, alerta\.client_id\)/.test(patch),
+      'resolveria alerta de empresa que a pessoa nem pode abrir')
+    // 8. As colunas que o codigo grava sao as que a migracao cria.
+    const criadas = [...migracao.matchAll(/add column if not exists\s+(\w+)/gi)].map(m => m[1])
+    const gravadas = new Set()
+    for (const bloco of [gravar, patch]) {
+      const u = bloco.match(/\.update\(\{([^}]*)\}\)/)
+      for (const k of (u ? u[1] : '').matchAll(/(\w+):/g)) gravadas.add(k[1])
+    }
+    gravadas.add('stripe_invoice')
+    gravadas.delete('resolved')
+    confere('Alertas: as colunas que o codigo grava sao as da migracao',
+      criadas.length === 4 && gravadas.size === 4 && [...gravadas].every(c => criadas.includes(c)),
+      `o codigo grava ${[...gravadas].join(', ') || '(nada achado)'}; a migracao cria ${criadas.join(', ') || '(nada achado)'}`)
+    // 9. A lista fechada cita tipos que o codigo de fato grava -- tipo escrito
+    //    errado na lista nao substitui nem expira nada, e ninguem percebe.
+    const listaDe = nome => {
+      const m = regra.match(new RegExp(`export const ${nome}: readonly string\\[\\] = \\[([^\\]]*)\\]`))
+      return m ? [...m[1].matchAll(/'([a-z_]+)'/g)].map(x => x[1]) : []
+    }
+    const listados = [...listaDe('TIPOS_QUE_SE_SUBSTITUEM'), ...listaDe('TIPOS_INFORMATIVOS')]
+    const gravados = new Set()
+    for (const arq of [...arquivos(join(raiz, 'app'), ['.ts']), ...arquivos(join(raiz, 'lib'), ['.ts'])]) {
+      const c = semComent(readFileSync(arq, 'utf8'))
+      for (const m of c.matchAll(/type: '([a-z_]+)'/g)) gravados.add(m[1])
+      for (const m of c.matchAll(/export const ALERTA_\w+ = '([a-z_]+)'/g)) gravados.add(m[1])
+    }
+    const orfaos = listados.filter(x => !gravados.has(x))
+    confere('Alertas: as listas fechadas citam tipos que o codigo grava',
+      listados.length >= 8 && orfaos.length === 0,
+      `tipo na lista que ninguem grava (escrito errado?): ${orfaos.join(', ') || '(listas nao lidas)'}`)
   }
 }
 
