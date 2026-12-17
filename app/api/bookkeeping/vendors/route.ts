@@ -33,6 +33,8 @@ import { lerLancamentosDoRelatorio, lerBaseDo1099 } from '@/lib/relatorio-fornec
 import { getAuth, canAccessClient, serviceDb } from '@/lib/api-auth'
 import { getUser } from '@/lib/supabase-server'
 import { FIRM } from '@/lib/firma'
+import { chaveDoPrestadorW9, resumoDoW9, MIGRACAO_DO_W9, type SituacaoDoPrestador } from '@/lib/w9'
+import { situacaoDosW9 } from '@/lib/w9-servidor'
 
 export const dynamic = 'force-dynamic'
 
@@ -87,6 +89,25 @@ export async function GET(req: NextRequest) {
     })
   }
 
+  // ── W-9 de cada prestador (lib/w9-servidor.ts), pela MESMA chave do 1099
+  // (`chaveDoNome`: as grafias do mesmo prestador dão um W-9 só). A leitura
+  // que falha NÃO vira "No W-9 on file": isso é uma afirmação, e mandaria pedir
+  // de novo o W-9 que já está guardado — a célula diz que não se leu. Sem a
+  // migração, não há coluna (a equipe vê qual arquivo falta).
+  let w9: Awaited<ReturnType<typeof situacaoDosW9>> = null
+  let w9Falhou = ''
+  if (report === '1099') {
+    try { w9 = await situacaoDosW9(db, clientId) } catch (e: any) { w9Falhou = String(e?.message || e) || 'erro desconhecido' }
+  }
+  const comW9 = !!w9 || !!w9Falhou
+  const agora = new Date()
+  const situacaoW9 = (prestador: string) => {
+    if (!w9) return null
+    const chave = chaveDoPrestadorW9(prestador)
+    const lk = w9.links.get(chave)
+    return resumoDoW9({ atual: w9.atuais.get(chave) || null, link: lk ? { criado_em: lk.criado_em, expira_em: lk.expira_em } : null, agora })
+  }
+
   // O detalhe de cada linha: o período PEDIDO vai na URL (o 1099 converte de
   // novo no servidor), para a volta cair no mesmo relatório.
   const daLinha = (alvo: AlvoDoDetalhe) => escaparHtml(hrefDoDetalheDeFornecedor({ clientId, de: pedido.de, ate: pedido.ate }, alvo))
@@ -108,15 +129,56 @@ export async function GET(req: NextRequest) {
     if (l.porCartao > 0) partes.push(`${money(l.porCartao)} by credit card not included (Form 1099-K)`)
     return partes.length ? `<div class="nota">${partes.join(' · ')}</div>` : ''
   }
+  // A célula "W-9": abre a tela do prestador (pedir o W-9 pelo link pessoal,
+  // registrar o de papel, imprimir). O portal abre a dele, sem o número inteiro.
+  const telaDoW9 = isClient ? '/portal/w9' : '/dashboard/w9'
+  const celulaW9 = (l: Linha1099) => {
+    if (!comW9) return ''
+    const href = esc(`${telaDoW9}?${new URLSearchParams({ cliente: clientId, prestador: l.prestador })}`)
+    const r = situacaoW9(l.prestador)
+    if (!r) return `<td class="w9"><a class="det" href="${href}">? not read</a><div class="nota">the W-9 list could not be read</div></td>`
+    // O detalhe traz o nome que o PRESTADOR digitou no W-9: escapado.
+    return `<td class="w9 w9-${r.situacao}"><a class="det" href="${href}">${esc(r.curto)}</a>${r.detalhe ? `<div class="nota">${esc(r.detalhe)}</div>` : ''}${
+      r.notas.map(n => `<div class="nota">⚠️ ${esc(n)}</div>`).join('')}</td>`
+  }
   const linhas1099 = (lista: Linha1099[], destaque: boolean) => lista.map(l => `<tr${destaque ? ' class="k1099"' : ''}>
       <td><b><a class="det" href="${daLinha({ report: '1099', linha: { tipo: 'prestador', formulario: l.formulario, prestador: l.prestador } })}">${esc(l.prestador)}</a>${destaque ? '' : ` · ${l.formulario}`}</b>${notaDaLinha(l)}</td>
       <td>${l.contas.map(c => `<span class="badge">${esc(c)}</span>`).join('')}</td>
       <td class="r" style="font-weight:400">${money(l.pago)}</td>
       <td class="r" style="font-weight:400">${l.devolvido ? `-${money(l.devolvido)}` : '—'}</td>
       <td class="r">${money(l.total)}</td>
-      <td class="r" style="font-weight:400">${l.pagamentos}</td>
+      <td class="r" style="font-weight:400">${l.pagamentos}</td>${celulaW9(l)}
     </tr>`).join('')
-  const cabecalho1099 = '<tr><th>Payee</th><th>1099 accounts</th><th style="text-align:right">Paid</th><th style="text-align:right">Refunds</th><th style="text-align:right">Total</th><th style="text-align:right">Payments</th></tr>'
+  const cabecalho1099 = `<tr><th>Payee</th><th>1099 accounts</th><th style="text-align:right">Paid</th><th style="text-align:right">Refunds</th><th style="text-align:right">Total</th><th style="text-align:right">Payments</th>${comW9 ? '<th>W-9</th>' : ''}</tr>`
+  // O aviso do fim conta os prestadores (um só, se ele é candidato no NEC e no MISC).
+  const avisoDoW9 = (() => {
+    if (!apuracao?.candidatos.length) return ''
+    const excecao = 'Corporations are generally exempt, except for attorney fees and medical payments. Verify amounts before filing.'
+    if (!w9) {
+      const motivo = !w9Falhou ? ''
+        : isClient ? ' The W-9 list could not be read right now.' : ` The W-9 list could not be read (${esc(w9Falhou)}): the W-9 column shows “?”.`
+      const falta = !w9Falhou && !isClient
+        ? `<div class="warn so-tela">A coluna W-9 (o link pessoal ao prestador e o W-9 de papel guardados) aparece depois de rodar a migração <b>${esc(MIGRACAO_DO_W9)}</b>.</div>` : ''
+      return `<div class="warn">Collect Form W-9 from these payees and confirm the entity type.${motivo} ${excecao}</div>${falta}`
+    }
+    const conta: Record<SituacaoDoPrestador, number> = { arquivado: 0, pedido: 0, vencido: 0, falta: 0 }
+    const vistos = new Set<string>()
+    for (const l of apuracao.candidatos) {
+      const chave = chaveDoPrestadorW9(l.prestador)
+      if (vistos.has(chave)) continue
+      vistos.add(chave)
+      const r = situacaoW9(l.prestador)
+      if (r) conta[r.situacao]++
+    }
+    const n = vistos.size
+    const partes = [`${conta.arquivado} of ${n} payee${n === 1 ? '' : 's'} on file`]
+    if (conta.pedido) partes.push(`${conta.pedido} requested`)
+    if (conta.vencido) partes.push(`${conta.vencido} with an expired request`)
+    if (conta.falta) partes.push(`${conta.falta} missing`)
+    const pedir = conta.falta || conta.vencido
+      ? ' Open the W-9 column to request it by a personal link: the payee fills it out and signs online, and it stays on file for the next years.' : ''
+    return `<div class="warn">Form W-9: ${partes.join(' · ')}.${pedir} Confirm the entity type on each W-9. ${excecao}</div>`
+  })()
   const secao1099 = !apuracao ? '' : `
   <h3>1099 — calendar year ${apuracao.ano} · threshold ${dinheiroInteiro(apuracao.limite)} per payee and form</h3>
   <p style="font-size:12.5px; margin:0 0 6px">Accounts marked for 1099 in the chart of accounts: ${contas1099.length
@@ -136,7 +198,7 @@ export async function GET(req: NextRequest) {
   ${apuracao.plataformaNoTotal > 0 ? `<div class="warn">📱 ${money(apuracao.plataformaNoTotal)} of the totals above was paid through PayPal, Venmo or Cash App from a bank account, and it is included. A personal transfer (friends &amp; family) gets no Form 1099-K from the platform, so the 1099 is the payer's to file. The exception is a payment to a business profile or marked “goods &amp; services”: the platform reports it on Form 1099-K, and it must not go on the 1099-NEC/MISC. The bank statement does not show which one it was — check the payment type in the app and take those out before filing.</div>` : ''}
   ${apuracao.semPrestador.lancamentos > 0 ? `<div class="warn">📌 ${apuracao.semPrestador.lancamentos} payment(s) totaling ${link({ report: '1099', linha: { tipo: 'sem-prestador' } }, money(apuracao.semPrestador.total))} in the 1099 accounts have no payee identified${
     apuracao.semPrestador.viaPlataforma ? ` (${apuracao.semPrestador.viaPlataforma} through PayPal, Venmo or Cash App: the bank statement does not name who received the transfer)` : ''}. Identify the payee, or a 1099 may be missed.</div>` : ''}
-  ${apuracao.candidatos.length ? '<div class="warn">Collect Form W-9 from these payees and confirm the entity type. Corporations are generally exempt, except for attorney fees and medical payments. Verify amounts before filing.</div>' : ''}`
+  ${avisoDoW9}`
 
   // Voltar sem histórico nem aba para fechar: a tela de relatórios de onde ele
   // saiu, no período PEDIDO (no 1099 o cálculo usa o ano inteiro do fim dele).
@@ -171,6 +233,9 @@ export async function GET(req: NextRequest) {
   .foot { margin-top:32px; padding-top:10px; border-top:1px solid #000; text-align:center; font-size:11px; line-height:1.6; }
   a.det { color:inherit; text-decoration:none; border-bottom:1px dotted #777; }
   a.det:hover { border-bottom-style:solid; }
+  td.w9 { min-width:150px; }
+  td.w9-arquivado a.det { color:#1a6b4a; }
+  td.w9-falta a.det, td.w9-vencido a.det { color:#8a4a08; }
   .dica { font-size:11.5px; color:#555; text-align:center; margin:-14px 0 14px; }
   /* No celular a tabela larga rola sozinha; a página não vai para o lado */
   .rolagem { overflow-x:auto; -webkit-overflow-scrolling:touch; }
