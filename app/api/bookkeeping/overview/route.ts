@@ -1,11 +1,15 @@
 // GET /api/bookkeeping/overview — central de bookkeeping (equipe)
 // Por cliente: status do trabalho (sem_comecar | em_aberto | pronto),
 // contadores de transações, contrato ativo e contador anual vs limite.
+// E os alertas de cobrança que ainda valem (lib/alertas-servidor.ts), com o
+// escopo por tipo — antes esta rota os mandava sem filtro nenhum.
 
 import { NextResponse } from 'next/server'
 import { getAuth, serviceDb, clientesOcultos } from '@/lib/api-auth'
 import { dataDaFirma } from '@/lib/dia-da-firma'
 import { vigenciaNoAno, apurarExcedente } from '@/lib/excedente-transacoes'
+import { permissoesFinanceiro } from '@/lib/billing-perms'
+import { alertasDaEquipe } from '@/lib/alertas-servidor'
 
 // Lê TODOS os lançamentos, em páginas de 1000 com `order`. Era
 // `.limit(50000)`: o PostgREST tem teto próprio (1000 por padrão, ver o
@@ -40,7 +44,6 @@ export async function GET() {
     { data: plans, error: errPlans },
     { linhas: txs, erro: errTxs },
     { data: statements, error: errDocs },
-    { data: alerts, error: errAlerts },
   ] = await Promise.all([
     db.from('payment_plans')
       .select('client_id, monthly_amount, included_transactions, overage_rate, created_at, due_day, status, clients(id, name)')
@@ -50,16 +53,11 @@ export async function GET() {
     db.from('documents')
       .select('id, client_id')
       .ilike('category', '%bank%'),
-    db.from('plan_alerts')
-      .select('id, client_id, type, message, created_at')
-      .eq('resolved', false)
-      .order('created_at', { ascending: false })
-      .limit(20),
   ])
   // Central de bookkeeping com consulta falha mostra cliente a MENOS, e a
   // equipe conclui que nao ha trabalho pendente naquele cliente.
   for (const [oque, err] of [['contratos', errPlans], ['lancamentos', errTxs],
-                             ['extratos', errDocs], ['alertas', errAlerts]] as const) {
+                             ['extratos', errDocs]] as const) {
     if (err) return NextResponse.json({ error: `Nao foi possivel ler ${oque}: ${typeof err === 'string' ? err : err.message}` }, { status: 500 })
   }
 
@@ -76,6 +74,11 @@ export async function GET() {
   const { ocultos, erro: errEscopo } = await clientesOcultos(auth)
   if (errEscopo) return NextResponse.json({ error: errEscopo }, { status: 500 })
   for (const id of Array.from(clientIds)) if (ocultos.has(id)) clientIds.delete(id)
+
+  // Alertas de cobrança: a mesma leitura da rota de alertas. O alerta leva o
+  // NOME do cliente — o de quem a pessoa não pode abrir fica fora.
+  const al = await alertasDaEquipe(db, { ocultos, perms: await permissoesFinanceiro(auth.userId) })
+  if (al.erro) return NextResponse.json({ error: `Nao foi possivel ler alertas: ${al.erro}` }, { status: 500 })
 
   // Nomes dos clientes sem contrato
   const missingNames = Array.from(clientIds).filter(id =>
@@ -136,7 +139,9 @@ export async function GET() {
       sem_comecar: rows.filter(r => r.workStatus === 'sem_comecar').length,
       pronto: rows.filter(r => r.workStatus === 'pronto').length,
     },
-    alerts: alerts || [],
+    alerts: al.alertas,
+    podeResolverAlertas: al.podeResolver,
+    alertasAviso: al.aviso,
     year,
   })
 }

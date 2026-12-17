@@ -1439,6 +1439,60 @@ Vêm da seção 2 da especificação. Toda mudança de código precisa respeitá
   botão para o portal — quem não tem login no portal (a carteira importada
   nunca recebeu convite) não abre a fatura por ele; levar a fatura no corpo
   do e-mail, ou um link de pagamento sem login, é decisão do sócio.
+- **Alerta de cobrança sai quando deixa de valer, e o repetido aparece uma
+  vez** (pedido do sócio, 12/2026: "esse aviso já passou, o cliente já pagou
+  e continua aparecendo"; `lib/alertas-de-cobranca.ts`, puro;
+  `lib/alertas-servidor.ts`; `PATCH /api/bookkeeping/alerts`; quadro da
+  Central de Bookkeeping; migração `sql/alertas-de-cobranca-v1.sql`). A
+  coluna `plan_alerts.resolved` era LIDA por toda tela e ESCRITA por ninguém,
+  e o débito que falha grava um aviso por TENTATIVA do Stripe: quatro avisos
+  "Débito de $374.68 … FALHOU (parcela 2/3)" seguiam na central depois de a
+  cliente pagar. A central lia `.limit(20)` e mostrava `slice(0, 4)` — o
+  acúmulo nem aparecia — e, sem o filtro de `clientesOcultos`, mostrava
+  alerta de EMPRESA a quem não pode abrir empresa (a mensagem leva o nome).
+  Agora a central e a rota de alertas leem por UMA função
+  (`alertasDaEquipe`), que lê TODOS os abertos em páginas, lê o estado de que
+  a regra precisa e decide: **(1) o estado** — débito que falhou sai quando a
+  parcela/fatura DAQUELA cobrança é paga ou cancelada (o webhook passou a
+  gravar `stripe_invoice` no aviso, por `gravarAlertaDeCobranca`); o aviso
+  antigo, sem a cobrança, vai pelo plano (parcelamento sem nenhuma parcela
+  em falha; mensalidade fora de `payment_failed`/`paused`); plano parado e
+  cadastro do débito que falhou (`checkout_falhou`) saem quando o plano sai
+  da espera; débito em conta parado (`ach_parado`, que não guarda a fatura)
+  sai quando o CLIENTE não tem mais nenhum `ach_desde`. **Não se sabe = fica**
+  (plano ou cobrança que não se acha), e leitura do estado que falha não
+  decide NADA — a lista mostra tudo e diz por quê. **(2) a substituição** —
+  nos tipos que contam a mesma situação de novo (`TIPOS_QUE_SE_SUBSTITUEM`,
+  lista FECHADA: tentativa do Stripe, dia de rotina, clique do cliente), fica
+  o mais novo de cada `tipo|assunto`, pelo INSTANTE; o assunto é a cobrança,
+  o plano, o cliente (ACH) ou o mundo (`email_fora_do_ar`); o aviso antigo
+  nunca se junta ao que sabe a cobrança. **(3) boa notícia** (`completed`,
+  `resumed_by_stripe`) sai em 7 dias. **(4) o resto sai à mão** ("✓
+  Resolvido"): chave `receber` (`podeResolverAlertas`, mandada pronta pelo
+  servidor) e `canAccessClient` do alerta (o de empresa responde 404 a quem
+  não a abre). A resolução se GRAVA (`resolved_at`, `resolved_by` — nulo no
+  automático —, `resolution` com o motivo) e só toca linha ainda aberta
+  (`.eq('resolved', false)`): a automática nunca reescreve a manual e duas
+  leituras simultâneas não brigam. Nada se apaga. **Antes da migração** a
+  regra vale na LEITURA, nada se grava (resolver sem dizer quando nem por
+  quê é apagar sem rastro), o botão não aparece, o resolver à mão responde
+  409 apontando o arquivo, e o webhook grava o aviso sem a coluna nova
+  (PGRST204 → de novo sem ela) em vez de perder o aviso. **Ficam à mão, de
+  propósito**: `email_nao_saiu` (um por fatura; o aviso não guarda a fatura),
+  `cobranca_a_mais`, `parcela_incompleta`, `stripe_*`, `ach_expirado`,
+  `aceite_sem_continuacao` e afins — pedem que alguém confirme que foi feito.
+  `stripe_forma_inativa` só se substitui: é configuração da conta do Stripe,
+  o cliente concluir com outra forma não a conserta. De passagem, a mensagem
+  do débito que falha saía com ponto duplo ("purchase..": o motivo do Stripe
+  já termina em ponto). 104 casos em `testes/alertas-de-cobranca.mts`
+  (varredura de 400 listas com 7 invariantes), sabotados de 21 jeitos; 13
+  conferências na auditoria, sabotadas de 25; 91 conferências no build de
+  produção contra o PostgREST simulado (teto de mil, 1.213 alertas, as
+  quatro tentativas reais, webhook assinado nos dois estados da migração,
+  leitura que falha, os quatro perfis e a tela no celular). A migração foi
+  testada no PG 16 (tabela do painel com linhas, segunda rodada idêntica,
+  `id` bigint, coluna de tipo errado, índice de mesmo nome noutra tabela, o
+  arquivo numa consulta só).
 - **Conferir-e-gravar em dois passos não vale sob concorrência — e isso é
   dinheiro.** Auditoria financeira, três travas que estavam no código e
   viraram regra do banco (`sql/recebimento-seguro-v1.sql`, roda **depois** de
@@ -2388,6 +2442,13 @@ middleware.ts        controle de acesso por rota
   UTC — 20h do dia 30 em Malden, o mês errado no relatório. Latente: nenhuma
   tela manda `receivedAt` (conferido em 12/2026). Quem passar a mandar
   converte pelo dia do escritório (`lib/dia-da-firma.ts`).
+- **`clientesOcultos` lê as empresas sem paginar** (`lib/api-auth.ts`,
+  `.from('clients').select('id').eq('type', 'business')`): o PostgREST
+  devolve MIL, então acima de mil empresas o excedente deixaria de ser
+  escondido de quem não pode abrir empresa — em toda lista que usa o funil.
+  Latente (a carteira inteira tem perto de mil cadastros; achado em 12/2026,
+  ao revisar os alertas). O conserto é `todasAsLinhas`, num commit próprio:
+  o funil é usado por dezenas de rotas.
 - Avisos de lint `react-hooks/exhaustive-deps` e `no-img-element`: conhecidos,
   não bloqueiam.
 - **Consulta de faturas além do dia** (`lib/escopo-faturas.ts`,
