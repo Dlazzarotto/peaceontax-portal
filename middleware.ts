@@ -2,7 +2,9 @@ import { NextRequest, NextResponse } from 'next/server'
 import { createServerClient } from '@supabase/ssr'
 import { papelDoLogin } from '@/lib/papeis'
 
-const PUBLIC = ['/login', '/invite', '/reset-password', '/auth/callback', '/api/invite', '/agendar', '/privacy', '/terms', '/privacidade', '/staff-setup']
+// '/aceite': a página do link pessoal do aceite do contrato, mandado por
+// e-mail — quem abre não tem login (é o link que identifica).
+const PUBLIC = ['/login', '/invite', '/reset-password', '/auth/callback', '/api/invite', '/agendar', '/privacy', '/terms', '/privacidade', '/staff-setup', '/aceite']
 
 // APIs públicas: sem sessão necessária
 const API_PUBLIC = [
@@ -17,6 +19,9 @@ const API_PUBLIC = [
   // Volta do DocuSign: se a sessão expirou durante a assinatura, o middleware
   // devolveria JSON cru. A rota confere a sessão e o dono, e manda ao login.
   '/api/portal/contract-return',
+  // O aceite do contrato pelo link do e-mail: quem chama não tem login. A rota
+  // confere o LINK (linkDoAceite: impressão digital, prazo, e-mail do cadastro).
+  '/api/aceite/link',
 ]
 
 const FIRM_ONLY   = ['/dashboard', '/clients', '/invitations', '/bookkeeping', '/reports', '/settings']

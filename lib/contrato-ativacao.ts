@@ -45,7 +45,7 @@ export async function ativarContratoPorFatura(db: any, plano: any, itens: any[],
   hoje: string
   performedBy: string | null
   /** quem ativou: a equipe, ou o cliente pelo aceite — vai para a trilha */
-  origem: 'equipe' | 'aceite_portal' | 'aceite_balcao'
+  origem: 'equipe' | 'aceite_portal' | 'aceite_balcao' | 'aceite_email'
   motivo?: string | null
   aceiteId?: string | null
 }): Promise<ResultadoDaAtivacao> {

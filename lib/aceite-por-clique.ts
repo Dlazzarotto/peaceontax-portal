@@ -14,18 +14,23 @@
 //     linhas, desconto, intervalo ou datas depois do aceite → o aceite fica
 //     velho e o cliente aceita de novo (`aceiteValido`). O que o cliente
 //     aceitou é exatamente o que vai ser cobrado;
-//   * quem: o login do portal, ou a pessoa da equipe e o nome que o cliente
-//     digitou no balcão — o banco recusa a linha sem um dos dois.
+//   * quem: o login do portal; a pessoa da equipe e o nome que o cliente
+//     digitou no balcão; ou o LINK pessoal e o e-mail para onde ele foi
+//     (lib/aceite-por-link.ts) — o banco recusa a linha sem um dos três.
 //
 // Puro (a não ser o sha256, que é do node): a rota do portal, a do balcão,
 // o cadastro do débito e a tela da equipe decidem pela MESMA função.
 
 import { createHash } from 'node:crypto'
 import { instante, maisNovoPrimeiro } from './dia-da-firma.ts'
+import { emailDoLink } from './aceite-por-link.ts'
 
 export const DOCUMENTOS_DO_ACEITE = ['contrato', 'cobranca_avulsa', 'revogacao_avulsa'] as const
 export type DocumentoDoAceite = typeof DOCUMENTOS_DO_ACEITE[number]
-export const ORIGENS_DO_ACEITE = ['portal', 'balcao'] as const
+// 'email': o link pessoal mandado por e-mail, sem login (decisão do sócio,
+// 12/2026 — "pelo e-mail, como eu tinha pedido"). A identidade é a do
+// DocuSign no padrão: quem abriu tinha acesso àquela caixa de e-mail.
+export const ORIGENS_DO_ACEITE = ['portal', 'balcao', 'email'] as const
 export type OrigemDoAceite = typeof ORIGENS_DO_ACEITE[number]
 
 /** Só o contrato RECORRENTE é aceito por clique; o parcelamento segue como estava. */
@@ -99,6 +104,9 @@ export interface LinhaDeAceite {
   versao?: string | null
 }
 
+/** Quem aceita SEM a equipe do lado: o cliente sozinho, pelo portal ou pelo link do e-mail. */
+const doProprioCliente = (origem: OrigemDoAceite) => origem === 'portal' || origem === 'email'
+
 /**
  * O aceite que vale para o contrato AGORA: o mais recente DESTE contrato, se
  * os termos dele são os de hoje. Só o último conta — se o último ficou
@@ -165,7 +173,9 @@ export function decidirAceite(p: {
     return { ok: false, motivo: 'Este contrato foi encerrado.', status: 409 }
   }
   const fatura = plano.collection_method === 'fatura'
-  if (p.origem === 'portal') {
+  // O cliente sozinho (portal ou link do e-mail) só aceita o que a equipe
+  // ENVIOU para aceite: rascunho nunca chega ao cliente.
+  if (doProprioCliente(p.origem)) {
     if (p.situacao !== 'aceitar') return { ok: false, motivo: 'Este contrato não está esperando o seu aceite.', status: 409 }
   } else {
     // No balcão a equipe aceita com o cliente sem precisar "enviar" antes —
@@ -216,6 +226,9 @@ export interface PedidoDeLinha {
   userId?: string | null
   staffId?: string | null
   nomeDigitado?: string | null
+  /** origem 'email': o link usado e o endereço para onde ele foi mandado */
+  linkId?: string | null
+  emailDestino?: string | null
   ip?: string | null
   navegador?: string | null
   termos?: unknown
@@ -232,8 +245,18 @@ export function linhaDoAceite(p: PedidoDeLinha): Record<string, unknown> {
   if (!String(p.texto || '').trim()) throw new Error('aceite sem texto não prova nada')
   if (p.documento === 'contrato' && !p.planId) throw new Error('aceite de contrato sem contrato')
   const nome = String(p.nomeDigitado || '').trim()
+  // O mesmo critério que decide se o link sai (lib/aceite-por-link.ts).
+  const emailDestino = emailDoLink(p.emailDestino)
   if (p.origem === 'portal' && !p.userId) throw new Error('aceite no portal sem o login de quem aceitou')
   if (p.origem === 'balcao' && (!p.staffId || nome.length < 3)) throw new Error('aceite no balcão sem a equipe ou sem o nome digitado')
+  if (p.origem === 'email' && (!p.linkId || !emailDestino)) {
+    throw new Error('aceite pelo link do e-mail sem o link ou sem o e-mail para onde ele foi')
+  }
+  // As colunas do link só entram no aceite PELO link: o portal e o balcão
+  // continuam gravando a mesma linha de antes, que o banco aceita mesmo sem
+  // a migração do link (sql/aceite-por-link-v1.sql) — coluna desconhecida no
+  // insert derrubaria o aceite inteiro (PGRST204).
+  const peloLink = p.origem === 'email' ? { link_id: p.linkId, email_destino: emailDestino } : {}
   return {
     client_id: p.clientId,
     plan_id: p.planId || null,
@@ -248,6 +271,7 @@ export function linhaDoAceite(p: PedidoDeLinha): Record<string, unknown> {
     ip: p.ip || null,
     navegador: p.navegador || null,
     termos: p.termos ?? {},
+    ...peloLink,
   }
 }
 

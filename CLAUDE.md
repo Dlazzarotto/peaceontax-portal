@@ -690,7 +690,8 @@ Vêm da seção 2 da especificação. Toda mudança de código precisa respeitá
   `lib/aceite-servidor.ts`, `lib/contrato-ativacao.ts`; rotas
   `/api/portal/aceite`, `PATCH /api/billing/contratos` `enviar_aceite` e
   `aceite_balcao`; telas `components/AceiteDoPortal.tsx` e
-  `components/AceiteNoBalcao.tsx`; migração `sql/aceite-por-clique-v1.sql`).
+  `components/AceiteNoBalcao.tsx`; migração `sql/aceite-por-clique-v1.sql`;
+  o link do e-mail, sem login, na entrada seguinte).
   O DocuSign fica para o 8879 e o parcelamento — o POST de
   `/api/signatures/contract` recusa o recorrente quando a tabela existe.
   O cliente lê o contrato (o MESMO html, `modo: 'clique'`, sem `/sig1/`, com
@@ -703,8 +704,9 @@ Vêm da seção 2 da especificação. Toda mudança de código precisa respeitá
   e o link avisa; o PORTAL é que exige o aceite antes do cadastro do débito.
   **A prova** (`client_acceptances`, append-only no banco: a service role
   perdeu update/delete): texto exato, sha256, versão, quem (`user_id` no
-  portal; `staff_id` + `nome_digitado` no balcão — `linhaDoAceite` recusa a
-  combinação que o banco recusaria), quando, IP, navegador e os TERMOS
+  portal; `staff_id` + `nome_digitado` no balcão; `link_id` + `email_destino`
+  pelo link — `linhaDoAceite` recusa a combinação que o banco recusaria),
+  quando, IP, navegador e os TERMOS
   (`termosDoContrato`, centavos, chaves comparadas em ordem canônica — o
   jsonb não guarda a ordem). **Três regras**: o sha do que a tela mostrou tem
   de ser o do texto de agora (contrato editado entre abrir e aceitar → 409,
@@ -721,7 +723,60 @@ Vêm da seção 2 da especificação. Toda mudança de código precisa respeitá
   webhook): o Postgres grava `10:00:00+00:00` quando o microssegundo é zero, e
   `localeCompare` punha esse segundo inteiro DEPOIS de `10:00:00.5+00:00` —
   valeria o aceite errado, a revogação não contaria, ficaria ativo o cartão
-  antigo. 133 casos em `testes/aceite-por-clique.mts`.
+  antigo. 147 casos em `testes/aceite-por-clique.mts`.
+- **O aceite chega pelo E-MAIL: um link PESSOAL, sem login** (o sócio pediu
+  "pelo e-mail" e a primeira entrega saiu só pelo portal: o botão mandava um
+  aviso que apontava para `/portal/payments`, que exige login, e RECUSAVA quem
+  não tinha login — a carteira importada inteira, que nunca recebeu convite.
+  O "link sem login" foi anotado aqui como "decisão do sócio"; não era, era
+  escolha de quem implementou, e a anotação induziu a erro.
+  `lib/aceite-por-link.ts`, puro; `lib/aceite-link-servidor.ts`; rota
+  pública `/api/aceite/link`; páginas `/aceite` e `/aceite/concluido`;
+  migração `sql/aceite-por-link-v1.sql`, que roda DEPOIS de
+  `aceite-por-clique-v1`). **Sem sessão, quem identifica é o link** — a
+  prova de acesso à caixa de e-mail, como no DocuSign —, e cada elo existe
+  por isso: **(1)** o token são 32 bytes aleatórios (base64url) e vai no
+  FRAGMENTO (`/aceite#token`), que o navegador não manda ao servidor (log da
+  Vercel, Referer, histórico); a página o lê do `hash` e o manda no CORPO do
+  POST — a rota só tem POST. **(2)** O banco guarda só a impressão digital
+  (`token_sha256`, CHECK de 64 hex, índice único): o token existe no e-mail
+  e em mais lugar nenhum. **(3)** `linkDoAceite` é a conferência de QUEM
+  CHAMA, nesta ordem: forma antes do banco, busca pela impressão digital,
+  contrato do MESMO cliente do link e `situacaoDoLink` — encerrado, vencido
+  (pelo INSTANTE, 30 dias, `VALIDADE_DO_LINK_DIAS`) ou o e-mail do cadastro
+  MUDOU (o link foi ao endereço de antes; maiúscula e espaço não contam). A
+  auditoria aceita `linkDoAceite(` como conferência de identidade, e só na
+  rota dele. **(4)** Um link ABERTO por contrato (índice único parcial
+  `where encerrado_em is null`): reenviar encerra o anterior ("substituido
+  por um link novo") e dois envios ao mesmo tempo dão 23505, traduzido; a
+  service role só escreve o encerramento (nem o prazo nem a impressão digital
+  se reescrevem). **(5)** Por onde vai é `canalDoPedido`: com a migração e um
+  e-mail que sirva, o link; sem isso, o portal para quem tem login (com o
+  aviso do porquê); sem os dois, recusa (cadastrar o e-mail ou o balcão) —
+  e a recusa vem ANTES de qualquer trilha. **(6)** O aceite é o mesmo do
+  portal (`decidirAceite`, origem `email`), e a prova leva `link_id`,
+  `email_destino`, IP e navegador, sem `user_id` nem `staff_id`;
+  `contract_accepted` vai com `performed_by` nulo. **(7)** O Stripe devolve a
+  `/aceite/concluido`, pública e sem o token (o endereço de volta fica
+  gravado lá); "Cadastrar o pagamento" (`continuar`) reabre o cadastro de
+  quem aceitou e fechou o Stripe. **(8)** Ativo não quer dizer aceito: a
+  equipe também ativa sem aceite, e a página não diz "aceito" de contrato
+  que ela ativou. Contrato encerrado não aceita nada pelo link (o link não se
+  fecha; diz "não espera mais o aceite"). A lista do Financeiro diz "link até
+  MM/DD/YYYY", "⚠ o link venceu: reenviar" e, sem e-mail nem login, "só no
+  balcão". A página reage à troca do `#` (colar o link na mesma aba não
+  recarrega). **Antes da migração** o código cai no portal
+  (`linkIndisponivel` na lista, 409 na rota pública). De passagem, as listas
+  PUBLIC e API_PUBLIC do middleware passaram a ser conferidas contra uma
+  lista declarada na auditoria (`PUBLICAS_ESPERADAS`): rota pública nova
+  muda as duas. 64 casos em `testes/aceite-por-link.mts`; 15 conferências na
+  auditoria, sabotadas de 27 jeitos; a migração no PG 16 (aplicada sobre
+  aceites antigos, segunda rodada idêntica, o arquivo numa consulta só, nome
+  ocupado com outra forma, ordem errada, os privilégios e os dois índices
+  únicos); 86 conferências no build de produção (rotas, telas no celular e o
+  estado antes da migração). E o logo da página pública vai por `next/image`:
+  o `public/logo.png` tem 897 KB, e o cliente abre a página pelo celular. **Não testado daqui**: o Resend e o Stripe de
+  verdade (sem chave no container).
 - **O cartão autorizado fica guardado e se cobra no Receber — só cartão, só
   o que a autorização promete** (decisão do sócio, 12/2026;
   `lib/cartao-salvo.ts`, puro; `lib/cartao-salvo-servidor.ts`; rotas
@@ -2501,12 +2556,22 @@ middleware.ts        controle de acesso por rota
 - **Aceite por clique, o que ficou para depois** (decisão do sócio): a
   aprovação por UM clique no e-mail da cobrança avulsa em conta bancária
   (hoje a conta guardada é recusada no Receber com o caminho do link de
-  pagamento); um link de aceite sem login para quem não tem portal (hoje é o
-  convite ou o balcão); e a redação dos textos de `lib/texto-de-aceite.ts`,
+  pagamento); e a redação dos textos de `lib/texto-de-aceite.ts`,
   que precisa da revisão jurídica do sócio — mudou a redação, muda a VERSÃO.
   Envelope do DocuSign de contrato recorrente que já estava pendente segue
   válido lá: anular no DocuSign, senão o cliente assina um documento que o
   sistema não lê mais.
+- **O webhook do WhatsApp não está na lista pública do middleware** (achado
+  em 12/2026, ao travar as listas públicas na auditoria). `LEIA-ME-atendimento-whatsapp.md`
+  manda configurar na Twilio `…/api/whatsapp/webhook`, mas `API_PUBLIC` não
+  o tem: sem sessão, o middleware responde 401 antes de a rota rodar — a
+  mensagem do cliente não entra, e a assinatura da Twilio nem chega a ser
+  conferida. Não está na lista desde o primeiro commit visível do
+  middleware (o histórico do clone é parcial). Conferir na Twilio
+  (Monitor → Logs → Errors, erro 11200) se o WhatsApp está em uso. O
+  conserto é uma linha em `API_PUBLIC` e outra em `PUBLICAS_ESPERADAS` da
+  auditoria (a rota valida `X-Twilio-Signature`, como a do SMS) — decisão do
+  sócio, porque liga o atendimento recebido e o robô.
 - **A trava de duplicidade do livro não aceita duas transações iguais no
   mesmo dia** (`bank_tx_dedupe_idx`: mesmo cliente, data, descrição e valor)
   — e duas compras iguais no mesmo dia EXISTEM (pedágio, café, duas cobranças
