@@ -12,10 +12,16 @@
 // que já existia: a tabela nasceu no painel e se lê só com `*`; se a leitura
 // falhar, o Balanço sai com a referência do extrato ou do banco e a nota da
 // equipe diz que a da conciliação ficou de fora (`errConcs`).
+//
+// O LANÇAMENTO DE DIÁRIO (depreciação, abertura e baixa de bem, ajuste) entra
+// aqui também, pela leitura única do razão (lib/razao-servidor.ts): as duas
+// rotas do Balanço o recebem igual, e o detalhe de uma linha soma o mesmo
+// número. Antes das migrações do razão, a lista dele vem vazia.
 
 import { todasAsLinhas } from '@/lib/paginar'
 import type { serviceDb } from '@/lib/service-db'
 import type { ConciliacaoDoBalanco, ContaDoBalanco, LancamentoDoBalanco } from '@/lib/balanco'
+import { lerDiarioComoLivro } from '@/lib/razao-servidor'
 
 /**
  * As colunas que o Balanço soma. `reconciliation_id`: o manual conciliado
@@ -40,6 +46,8 @@ export interface LivroDoBalanco {
   /** nome da conta → grupo (bookkeeping_categories.kind) */
   plano: Record<string, string>
   errConcs: { message: string } | null
+  /** As tabelas do razão existem (sem elas, não há lançamento de diário). */
+  diarioDisponivel: boolean
 }
 
 export async function lerLivroDoBalanco(
@@ -72,15 +80,19 @@ export async function lerLivroDoBalanco(
     if (err) return { erro: `Balanço não gerado — falhou ao ler ${oque}: ${err.message}` }
   }
   const { data: concs, error: errConcs } = await db.from('bank_reconciliations').select('*').eq('client_id', clientId)
+  // O diário, de qualquer data, como os lançamentos do banco
+  const diario = await lerDiarioComoLivro(db, clientId)
+  if ('erro' in diario) return { erro: `Balanço não gerado — ${diario.erro}` }
 
   const plano: Record<string, string> = {}
   for (const c of cats || []) plano[c.name] = c.kind
   return {
     cliente: client,
     contas: contas || [],
-    lancamentos: txs || [],
+    lancamentos: [...(txs || []), ...diario.movimentos],
     conciliacoes: errConcs ? [] : (concs || []),
     plano,
     errConcs: errConcs ? { message: errConcs.message } : null,
+    diarioDisponivel: diario.disponivel,
   }
 }

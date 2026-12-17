@@ -75,11 +75,19 @@
 // saía no Balanço com $5,437.03 (os manuais conciliados, −$28,814.59, por cima).
 // O manual conciliado DEPOIS da data da referência (o cheque que compensou no
 // mês seguinte) segue por cima: naquela data ele ainda não tinha passado.
+//
+// O LANÇAMENTO DE DIÁRIO (lib/razao.ts) entra como os outros, pelo lado do
+// plano (valor = crédito − débito), mas NÃO TEM PERNA DE BANCO: não pertence
+// a conta bancária nenhuma e não é "Transactions Without a Bank Account"
+// (`temPernaDeBanco`). As linhas de um lançamento somam zero, então o
+// Balanço continua fechando por construção — a depreciação tira do ativo
+// (acumulada) o mesmo que tira do patrimônio (o Net Income, pela despesa).
 
 import { grupoNoResultado, MOVIMENTOS_DE_BALANCO, CONTA_SEM_NOME } from './grupo-do-resultado.ts'
 import { ORIGENS_DE_PASSAGEM } from './fluxo-de-caixa.ts'
 import { dataDaFirma } from './dia-da-firma.ts'
 import { ehCartao } from './tipo-de-conta.ts'
+import { ORIGEM_DO_DIARIO } from './razao.ts'
 
 /** O livro: o que o P&L soma. */
 export const STATUS_DO_LIVRO: readonly string[] = ['approved', 'reviewed']
@@ -141,6 +149,12 @@ function centavos(v: unknown): number | null {
 const c0 = (v: unknown) => centavos(v) ?? 0
 
 const doBanco = (l: LancamentoDoBalanco) => !ORIGENS_FORA_DO_BANCO.includes(String(l.source ?? ''))
+
+/**
+ * A linha do diário (depreciação, abertura e baixa de bem, lançamento manual
+ * de diário) não passou por conta bancária nenhuma: só o lado do plano conta.
+ */
+export const temPernaDeBanco = (l: Pick<LancamentoDoBalanco, 'source'>): boolean => String(l.source ?? '') !== ORIGEM_DO_DIARIO
 
 /**
  * Em que sentido o saldo corrido do extrato anda: +1 quando sobe com a
@@ -427,6 +441,7 @@ function prepararLivro<T extends LancamentoDoBalanco>(e: EntradaDoBalanco<T>) {
   // ── As contas bancárias e os cartões ───────────────────────────────────
   const porConta = new Map<string, T[]>()
   for (const l of vivos) {
+    if (!temPernaDeBanco(l)) continue
     const k = String(l.account_id ?? '')
     const lista = porConta.get(k)
     if (lista) lista.push(l)
@@ -485,7 +500,7 @@ export function montarBalanco(e: EntradaDoBalanco): Balanco {
     const d = dia(l.tx_date)
     if (d > corte) continue
     const a = c0(l.amount)
-    if (!ids.has(String(l.account_id ?? ''))) { semContaValor += a; semContaQtd++ }
+    if (temPernaDeBanco(l) && !ids.has(String(l.account_id ?? ''))) { semContaValor += a; semContaQtd++ }
     const destino = destinoNoBalanco(l, e.plano, inicio)
     if (destino.tipo === 'movimento') movimento += a
     else if (destino.tipo === 'aguardando') { aguardando += a; aguardandoQtd++ }
@@ -699,7 +714,7 @@ export function detalharLinha<T extends LancamentoDoBalanco>(e: EntradaDoBalanco
       return { linha, valor: sinal * conta.saldo, sinal, partes, conta }
     }
     case 'sem-conta': {
-      const p = parte('lancamentos', ateCorte.filter(l => !ids.has(String(l.account_id ?? ''))).map(item(1)))
+      const p = parte('lancamentos', ateCorte.filter(l => temPernaDeBanco(l) && !ids.has(String(l.account_id ?? ''))).map(item(1)))
       return { linha, valor: p.valor, sinal: 1, partes: [p] }
     }
     case 'ativo':

@@ -18,6 +18,7 @@ import { getUser } from '@/lib/supabase-server'
 import { barraDoRelatorio, META_RELATORIO, voltarDosRelatoriosContabeis } from '@/lib/relatorio-barra'
 import { periodoDosParametros, periodoNoPadraoQB } from '@/lib/periodo-relatorio'
 import { todasAsLinhas } from '@/lib/paginar'
+import { lerDiarioComoLivro } from '@/lib/razao-servidor'
 import { somarPorConta, secoesDoResultado, totaisDoResultado, type LinhaDoResultado } from '@/lib/grupo-do-resultado'
 import { idDaFirma } from '@/lib/caixa-firma'
 import { htmlDoDemonstrativo, linhasDasContas, type LinhaDoDemonstrativo } from '@/lib/demonstrativo'
@@ -82,6 +83,12 @@ export async function GET(req: NextRequest) {
       .in('status', ['approved', 'reviewed']))
   // Consulta que falha não vira "No income recorded" — isso é uma afirmação.
   if (errTxs) return NextResponse.json({ error: `P&L não gerado — falhou ao ler os lançamentos: ${errTxs.message}` }, { status: 500 })
+  // O lançamento de diário do período (depreciação, baixa de bem, ajuste):
+  // a mesma leitura do Balanço (lib/razao-servidor.ts), senão o Net Income
+  // dos dois deixaria de bater. Antes das migrações do razão, vem vazio.
+  const diario = await lerDiarioComoLivro(db, clientId, { de, ate })
+  if ('erro' in diario) return NextResponse.json({ error: `P&L não gerado — ${diario.erro}` }, { status: 500 })
+  const doLivro = [...txs, ...diario.movimentos]
 
   // O que ainda está na fila no MESMO período — pendente (sem conta) e
   // reconhecido (com conta sugerida, sem aprovação): nenhum dos dois entra no
@@ -95,7 +102,7 @@ export async function GET(req: NextRequest) {
   // balanço — transferência, pagamento de cartão, ativo, passivo, retirada —
   // fica fora do demonstrativo, inclusive conta do motor que falte no plano
   // (antes ela caía em despesa).
-  const secoes = secoesDoResultado(somarPorConta(txs), kindMap)
+  const secoes = secoesDoResultado(somarPorConta(doLivro), kindMap)
   const totais = totaisDoResultado(secoes)
 
   // Cada conta é um link para o detalhe, na mesma aba (o detalhe volta ao P&L
