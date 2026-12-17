@@ -4,6 +4,10 @@
 
 import { useState, useEffect } from 'react'
 import Link from 'next/link'
+import { fmtUS } from '@/lib/format'
+
+/** Quantos alertas aparecem antes do "Ver todos". */
+const ALERTAS_VISIVEIS = 5
 
 const WORK_LABEL: Record<string, string> = {
   sem_comecar: '🔴 Sem começar', em_aberto: '🟠 Em aberto', pronto: '✅ Pronto',
@@ -18,12 +22,46 @@ const CONTRACT_LABEL: Record<string, string> = {
 export default function BookkeepingCentral() {
   const [data, setData] = useState<any>(null)
   const [filter, setFilter] = useState<string>('all')
+  const [todosAlertas, setTodosAlertas] = useState(false)
+  const [resolvendo, setResolvendo] = useState<string | number | null>(null)
+  const [msgAlerta, setMsgAlerta] = useState<string | null>(null)
+
+  // Marca UM alerta como resolvido. O botão só existe para quem o servidor
+  // disse que pode (podeResolverAlertas) — a rota confere de novo.
+  async function resolverAlerta(a: any) {
+    if (!window.confirm('Marcar este alerta como resolvido? Ele sai da lista para toda a equipe.')) return
+    setResolvendo(a.id); setMsgAlerta(null)
+    try {
+      const r = await fetch('/api/bookkeeping/alerts', {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: a.id }),
+      })
+      // Texto antes de JSON: a Vercel devolve uma PÁGINA quando a função cai.
+      const texto = await r.text()
+      let j: any = null
+      try { j = JSON.parse(texto) } catch { /* fica null */ }
+      if (!r.ok || !j?.ok) { setMsgAlerta(j?.error || `Não deu para marcar o alerta (erro ${r.status}).`); return }
+      setData((d: any) => ({ ...d, alerts: (d?.alerts || []).filter((x: any) => x.id !== a.id) }))
+    } catch (e: any) {
+      setMsgAlerta(`Não deu para marcar o alerta: ${e?.message || e}`)
+    } finally {
+      setResolvendo(null)
+    }
+  }
 
   useEffect(() => {
-    fetch('/api/bookkeeping/overview').then(r => r.json()).then(setData).catch(() => null)
+    // Texto antes de JSON, e o erro vira mensagem: antes, a resposta de erro
+    // ({ error }) derrubava a tela em `data.counts` e a falha de rede deixava
+    // "Carregando…" para sempre.
+    fetch('/api/bookkeeping/overview')
+      .then(async r => { const x = await r.text(); try { return JSON.parse(x) } catch { return { error: `erro ${r.status}` } } })
+      .then(setData)
+      .catch((e: any) => setData({ error: e?.message || 'falha de rede' }))
   }, [])
 
   if (!data) return <p style={{ color:'#6a7a9a', fontSize:14 }}>Carregando…</p>
+  if (data.error || !data.counts) {
+    return <p style={{ color:'#b02020', fontSize:14 }}>Não foi possível carregar a central: {data.error || 'resposta incompleta'}.</p>
+  }
 
   const rows = (data.clients || []).filter((c: any) => filter === 'all' || c.workStatus === filter)
 
@@ -46,13 +84,40 @@ export default function BookkeepingCentral() {
         Todos os clientes de bookkeeping — clique num card para filtrar, e no cliente para trabalhar.
       </p>
 
-      {/* Alertas de cobrança */}
-      {(data.alerts || []).length > 0 && (
+      {/* Alertas de cobrança — só os que ainda valem: o que foi pago, cancelado
+          ou repetido sai sozinho (lib/alertas-de-cobranca.ts). */}
+      {((data.alerts || []).length > 0 || data.alertasAviso) && (
         <div style={{ background:'#fee2e2', border:'1.5px solid #b02020', borderRadius:12, padding:'12px 16px', marginBottom:18 }}>
-          <div style={{ fontSize:13, fontWeight:800, color:'#b02020', marginBottom:6 }}>⚠️ Alertas de cobrança</div>
-          {data.alerts.slice(0, 4).map((a: any) => (
-            <div key={a.id} style={{ fontSize:12.5, color:'#7a1a1a', padding:'3px 0' }}>{a.message}</div>
+          <div style={{ fontSize:13, fontWeight:800, color:'#b02020', marginBottom:6 }}>
+            ⚠️ Alertas de cobrança{(data.alerts || []).length > 0 ? ` (${data.alerts.length})` : ''}
+          </div>
+          {(todosAlertas ? (data.alerts || []) : (data.alerts || []).slice(0, ALERTAS_VISIVEIS)).map((a: any) => (
+            <div key={a.id} style={{ display:'flex', gap:10, alignItems:'flex-start', flexWrap:'wrap',
+              fontSize:12.5, color:'#7a1a1a', padding:'6px 0', borderTop:'1px solid #f7c4c4' }}>
+              <div style={{ flex:'1 1 220px', minWidth:0 }}>
+                {a.dia && <span style={{ fontWeight:700, color:'#9a3a3a' }}>{fmtUS(a.dia)} · </span>}
+                {a.message}
+                {a.client_id && (
+                  <> <Link href={`/clients/${a.client_id}`} style={{ color:'#b02020', fontWeight:700, whiteSpace:'nowrap' }}>abrir cliente →</Link></>
+                )}
+              </div>
+              {data.podeResolverAlertas && (
+                <button onClick={() => resolverAlerta(a)} disabled={resolvendo !== null}
+                  style={{ flex:'0 0 auto', background:'#fff', color:'#1a6b4a', border:'1.5px solid #1a6b4a', borderRadius:8,
+                    padding:'4px 10px', fontSize:12, fontWeight:700, cursor: resolvendo !== null ? 'wait' : 'pointer' }}>
+                  {resolvendo === a.id ? 'Marcando…' : '✓ Resolvido'}
+                </button>
+              )}
+            </div>
           ))}
+          {(data.alerts || []).length > ALERTAS_VISIVEIS && (
+            <button onClick={() => setTodosAlertas(t => !t)}
+              style={{ marginTop:6, background:'none', border:'none', color:'#b02020', fontWeight:700, fontSize:12.5, cursor:'pointer', padding:0 }}>
+              {todosAlertas ? 'Mostrar menos' : `Ver todos (${data.alerts.length})`}
+            </button>
+          )}
+          {msgAlerta && <div style={{ fontSize:12, color:'#7a1a1a', fontWeight:700, marginTop:6 }}>{msgAlerta}</div>}
+          {data.alertasAviso && <div style={{ fontSize:11.5, color:'#7a5a00', marginTop:6 }}>{data.alertasAviso}</div>}
         </div>
       )}
 

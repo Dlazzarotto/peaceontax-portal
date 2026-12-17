@@ -63,6 +63,16 @@ export function voltarDosRelatoriosContabeis(o: {
   return s ? `${base}?${s}` : base
 }
 
+/**
+ * A aba do livro de onde saiu o impresso (Bens, Diário): a ficha do cliente
+ * nela, ou o caixa da firma. Os relatórios contábeis voltam à aba Relatórios
+ * (acima); estes voltam à aba que os abriu.
+ */
+export function voltarParaAbaDoLivro(o: { clientId: string; ehFirma: boolean; vista: 'bens' | 'diario' }): string {
+  if (o.ehFirma) return `/dashboard/caixa?vista=${o.vista}`
+  return `/clients/${encodeURIComponent(o.clientId)}?aba=bookkeeping&vista=${o.vista}`
+}
+
 /** O mesmo para os relatórios do Financeiro: a tela com o quadro de relatórios aberto. */
 export function voltarDosRelatoriosDoFinanceiro(de?: string | null, ate?: string | null): string {
   const q = new URLSearchParams({ relatorios: '1' })

@@ -1283,8 +1283,13 @@ titulo('A FATURA VAI AO CLIENTE POR E-MAIL SEMPRE, E O RESULTADO FICA')
     }
     confere('Ninguem testa o resultado de enviarEmail como verdadeiro/falso', truthy.length === 0,
       `enviarEmail devolve um OBJETO (sempre verdadeiro) -- use .ok: ${truthy.join(', ')}`)
-    confere('Alerta com nome de cliente obedece ao escopo por tipo',
-      /\.filter\(\(a: any\) => !a\.client_id \|\| !ocultos\.has\(a\.client_id\)\)/.test(alertas) && /planAlerts: visiveis/.test(alertas),
+    // O filtro mora na leitura UNICA dos alertas (lib/alertas-servidor.ts), e
+    // as DUAS telas passam por ela -- a central de bookkeeping, que e a que se
+    // usa, mandava os alertas sem filtro nenhum.
+    const servAlertas = ler('lib/alertas-servidor.ts'), central = ler('app/api/bookkeeping/overview/route.ts')
+    confere('Alerta com nome de cliente obedece ao escopo por tipo (a central tambem)',
+      /\.filter\(a => !a\.client_id \|\| !opts\.ocultos\.has\(String\(a\.client_id\)\)\)/.test(servAlertas)
+      && [alertas, central].every(r => /clientesOcultos\(auth\)/.test(r) && /alertasDaEquipe\(db, \{ ocultos,/.test(r)),
       'o alerta "a fatura de <empresa> nao chegou" mostraria a empresa a quem nao pode abri-la')
   }
 }
@@ -3453,7 +3458,7 @@ titulo('RELATORIOS: O P&L SO COM RESULTADO E O VOLTAR PARA A TELA DE ORIGEM')
   const barra = semComentarios('lib/relatorio-barra.ts'), plano = semComentarios('lib/plano-de-contas.ts')
   if ([pnl, grupo, barra, plano].some(x => x === null)) falta('Ancoras dos relatorios', 'arquivo inexistente -- ancora perdida e FALHA')
   else {
-    confere('O P&L separa as secoes pelo modulo do resultado', /secoesDoResultado\(somarPorConta\(txs\), kindMap\)/.test(pnl) && /totaisDoResultado\(secoes\)/.test(pnl)
+    confere('O P&L separa as secoes pelo modulo do resultado', /secoesDoResultado\(somarPorConta\((txs|doLivro)\), kindMap\)/.test(pnl) && /totaisDoResultado\(secoes\)/.test(pnl)
       && !/kindMap\[[^\]]+\]\s*\|\|\s*'expense'/.test(pnl),
       'grupo decidido na rota: conta do motor fora do plano volta a cair em despesa')
     confere('O P&L nao tem secao de balanco', !/Non-P&(amp;)?L|informational|'liability'|'asset'|'non_pnl'/.test(pnl),
@@ -4433,6 +4438,341 @@ titulo('ACEITE PELO LINK DO E-MAIL')
     confere('Link: a migracao roda depois da do aceite (ordem declarada)',
       /'sql\/aceite-por-link-v1\.sql':\s*\['sql\/aceite-por-clique-v1\.sql'\]/.test(ordem),
       'a ordem alfabetica nao garante: sem a tabela do aceite, o alter da migracao do link falha')
+  }
+}
+
+titulo('ALERTAS DE COBRANCA (saem quando deixam de valer)')
+// Nada marcava alerta como resolvido: a coluna `resolved` era lida por toda
+// tela e escrita por ninguem, e o debito que falha grava um aviso por
+// tentativa do Stripe -- quatro avisos do mesmo debito seguiam na central
+// depois de o cliente pagar. Ver lib/alertas-de-cobranca.ts.
+{
+  const semComent = s => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1')
+  const ler = a => existsSync(join(raiz, a)) ? semComent(readFileSync(join(raiz, a), 'utf8')) : ''
+  const confere = (nome, cond, porque) => cond ? ok(nome) : falta(nome, porque)
+  const regra = ler('lib/alertas-de-cobranca.ts'), srv = ler('lib/alertas-servidor.ts')
+  const rotaAlertas = ler('app/api/bookkeeping/alerts/route.ts')
+  const central = ler('app/api/bookkeeping/overview/route.ts'), tela = ler('app/dashboard/bookkeeping/page.tsx')
+  const webhook = ler('app/api/stripe/webhook/route.ts')
+  const migracao = existsSync(join(raiz, 'sql/alertas-de-cobranca-v1.sql'))
+    ? readFileSync(join(raiz, 'sql/alertas-de-cobranca-v1.sql'), 'utf8').split('\n').filter(l => !/^\s*--/.test(l)).join('\n') : ''
+  if (![regra, srv, rotaAlertas, central, tela, webhook, migracao].every(Boolean)) {
+    falta('Alertas: os arquivos existem', 'lib/alertas-de-cobranca.ts, lib/alertas-servidor.ts, as duas rotas, a central, o webhook e a migracao')
+  } else {
+    // 1. Uma leitura so. Duas leituras do mesmo alerta discordam na primeira
+    //    mudanca -- e uma delas ja tinha esquecido o escopo por tipo.
+    const leLista = []
+    for (const arq of [...arquivos(join(raiz, 'app'), ['.ts', '.tsx']), ...arquivos(join(raiz, 'components'), ['.tsx'])]) {
+      const c = semComent(readFileSync(arq, 'utf8'))
+      // A LEITURA da lista (select dos abertos) -- a gravacao com `.eq('resolved', false)` e outra coisa.
+      if (/from\('plan_alerts'\)\s*\.select\([^)]*\)[\s\S]{0,120}?\.eq\('resolved',\s*false\)/.test(c)) leLista.push(rel(arq))
+    }
+    confere('Alertas: a central e a rota de alertas leem pela MESMA funcao',
+      [rotaAlertas, central].every(r => /alertasDaEquipe\(db,/.test(r)) && leLista.length === 0,
+      `lista de alertas lida por fora de lib/alertas-servidor.ts: ${leLista.join(', ') || '(alguma rota nao chama alertasDaEquipe)'}`)
+    // 2. TODOS os abertos: o `.limit(20)` deixava o que ainda vale atras de
+    //    vinte que ja nao valiam.
+    const lerAbertos = srv.match(/async function lerAbertos[\s\S]*?\n\}/)?.[0] || ''
+    confere('Alertas: le TODOS os abertos, em paginas',
+      /todasAsLinhas[\s\S]{0,200}?from\('plan_alerts'\)/.test(lerAbertos) && !/\.limit\(/.test(lerAbertos),
+      'com limite fixo, o alerta que ainda vale some atras dos que nao valem')
+    // 3. O estado decide -- e estado que nao se le nao decide nada.
+    const principal = srv.match(/export async function alertasDaEquipe[\s\S]*?\n\}/)?.[0] || ''
+    const iEstado = principal.indexOf('lerEstado('), iErro = principal.indexOf('if (errEstado)'), iDecide = principal.indexOf('decidirAlertas(')
+    confere('Alertas: a leitura do estado que falha nao resolve nada',
+      iEstado > 0 && iErro > iEstado && iDecide > iErro && /\} else \{[\s\S]{0,80}?decidirAlertas\(/.test(principal),
+      'com o estado sem ler, o alerta que vale sairia da lista como se o debito tivesse passado')
+    // 3b. Cada leitura do estado devolve o seu erro, e todo campo que a regra
+    //     pergunta e preenchido: um conjunto que ninguem enche diz "nenhum
+    //     debito em conta a caminho" e resolve, gravado, o alerta que vale.
+    const lerEstadoSrc = srv.match(/async function lerEstado[\s\S]*?\n\}/)?.[0] || ''
+    const leituras = (lerEstadoSrc.match(/db\.from\(/g) || []).length
+    const devolvemErro = (lerEstadoSrc.match(/return \{ estado: e, erro: (?!null)/g) || []).length
+    const campos = [...(regra.match(/export interface EstadoDasCobrancas \{([\s\S]*?)\n\}/)?.[1] || '').matchAll(/^\s*(\w+):/gm)].map(m => m[1])
+    const vazios = campos.filter(c => !new RegExp(`\\be\\.${c}\\.(set|add)\\(`).test(lerEstadoSrc))
+    confere('Alertas: cada leitura do estado devolve o erro, e todo campo da regra e preenchido',
+      leituras > 0 && leituras === devolvemErro && campos.length >= 5 && vazios.length === 0,
+      `${leituras} leitura(s), ${devolvemErro} devolvendo o erro; campo(s) da regra que ninguem enche: ${vazios.join(', ') || '-'}${campos.length < 5 ? ' (interface EstadoDasCobrancas nao lida)' : ''}`)
+    // 4. Resolver so toca linha aberta, e nada se apaga (principio 2).
+    const gravar = srv.match(/async function gravarResolucoes[\s\S]*?\n\}/)?.[0] || ''
+    const patch = rotaAlertas.match(/export async function PATCH[\s\S]*$/)?.[0] || ''
+    const apaga = []
+    for (const arq of [...arquivos(join(raiz, 'app'), ['.ts', '.tsx']), ...arquivos(join(raiz, 'lib'), ['.ts'])]) {
+      if (/from\('plan_alerts'\)\s*\.delete\(/.test(semComent(readFileSync(arq, 'utf8')))) apaga.push(rel(arq))
+    }
+    confere('Alertas: resolver so toca linha aberta, e alerta nao se apaga',
+      /resolved: true[\s\S]{0,300}?\.eq\('resolved', false\)/.test(gravar) && /resolved: true[\s\S]{0,300}?\.eq\('resolved', false\)/.test(patch)
+      && /resolved_by: auth\.userId/.test(patch) && apaga.length === 0,
+      `a resolucao automatica reescreveria a manual, ou o alerta sumiria sem rastro${apaga.length ? ': ' + apaga.join(', ') : ''}`)
+    // 5. Sem as colunas da migracao, nao se grava resolucao: seria marcar sem dizer quando nem por que.
+    confere('Alertas: sem a migracao a resolucao nao se grava (so a leitura filtra)',
+      /if \(d\.resolver\.length && lidos\.comMigracao\)/.test(principal) && /podeResolver: pode && lidos\.comMigracao/.test(principal)
+      && /if \(colunaAusente\(errGravar\)\) \{[\s\S]{0,300}?status: 409/.test(patch),
+      'antes da migracao, resolver gravaria so `resolved` -- sem quem, quando nem por que')
+    // 6. O debito que falhou leva a COBRANCA: e por ela que as tentativas viram um aviso e o aviso sai quando ELA e paga.
+    const insereDebito = /from\('plan_alerts'\)\.insert\(\{[\s\S]{0,160}?type: 'payment_failed'/.test(webhook)
+    confere('Alertas: o debito que falhou grava a cobranca do Stripe',
+      /gravarAlertaDeCobranca\(db, \{[\s\S]{0,200}?type: 'payment_failed'[\s\S]{0,200}?stripe_invoice: \(?invoice\.id\b/.test(webhook) && !insereDebito,
+      'sem a cobranca, cada tentativa vira um aviso e o aviso nao sabe qual parcela pagou')
+    confere('Alertas: sem a coluna da cobranca o aviso entra assim mesmo',
+      /export async function gravarAlertaDeCobranca[\s\S]{0,600}?faltaACobranca\(error\)[\s\S]{0,300}?insert\(semCobranca\)/.test(srv),
+      'entre o deploy e a migracao o PostgREST recusaria a linha inteira e o aviso do debito sumiria')
+    // 7. O botao e a trava pedem a MESMA coisa -- e a tela nao decide.
+    confere('Alertas: o botao Resolvido e a rota pedem a mesma chave (a tela nao decide)',
+      /export function podeResolverAlertas[\s\S]{0,120}?return !!perms\?\.receber/.test(regra)
+      && /const pode = podeResolverAlertas\(opts\.perms\)/.test(principal)
+      && [rotaAlertas, central].every(r => /podeResolverAlertas: al\.podeResolver/.test(r))
+      && /\{data\.podeResolverAlertas && \(/.test(tela) && !/receber|nivel|staff_level/.test(tela)
+      && /if \(!podeResolverAlertas\(perms\)\)/.test(patch) && patch.indexOf('podeResolverAlertas(perms)') < patch.indexOf("from('plan_alerts')"),
+      'a tela mostraria o botao a quem a rota recusa, ou esconderia de quem pode')
+    confere('Alertas: a rota de resolver confere o cliente do alerta',
+      /canAccessClient\(auth, alerta\.client_id\)/.test(patch),
+      'resolveria alerta de empresa que a pessoa nem pode abrir')
+    // 8. As colunas que o codigo grava sao as que a migracao cria.
+    const criadas = [...migracao.matchAll(/add column if not exists\s+(\w+)/gi)].map(m => m[1])
+    const gravadas = new Set()
+    for (const bloco of [gravar, patch]) {
+      const u = bloco.match(/\.update\(\{([^}]*)\}\)/)
+      for (const k of (u ? u[1] : '').matchAll(/(\w+):/g)) gravadas.add(k[1])
+    }
+    gravadas.add('stripe_invoice')
+    gravadas.delete('resolved')
+    confere('Alertas: as colunas que o codigo grava sao as da migracao',
+      criadas.length === 4 && gravadas.size === 4 && [...gravadas].every(c => criadas.includes(c)),
+      `o codigo grava ${[...gravadas].join(', ') || '(nada achado)'}; a migracao cria ${criadas.join(', ') || '(nada achado)'}`)
+    // 9. A lista fechada cita tipos que o codigo de fato grava -- tipo escrito
+    //    errado na lista nao substitui nem expira nada, e ninguem percebe.
+    const listaDe = nome => {
+      const m = regra.match(new RegExp(`export const ${nome}: readonly string\\[\\] = \\[([^\\]]*)\\]`))
+      return m ? [...m[1].matchAll(/'([a-z_]+)'/g)].map(x => x[1]) : []
+    }
+    const listados = [...listaDe('TIPOS_QUE_SE_SUBSTITUEM'), ...listaDe('TIPOS_INFORMATIVOS')]
+    const gravados = new Set()
+    for (const arq of [...arquivos(join(raiz, 'app'), ['.ts']), ...arquivos(join(raiz, 'lib'), ['.ts'])]) {
+      const c = semComent(readFileSync(arq, 'utf8'))
+      for (const m of c.matchAll(/type: '([a-z_]+)'/g)) gravados.add(m[1])
+      for (const m of c.matchAll(/export const ALERTA_\w+ = '([a-z_]+)'/g)) gravados.add(m[1])
+    }
+    const orfaos = listados.filter(x => !gravados.has(x))
+    confere('Alertas: as listas fechadas citam tipos que o codigo grava',
+      listados.length >= 8 && orfaos.length === 0,
+      `tipo na lista que ninguem grava (escrito errado?): ${orfaos.join(', ') || '(listas nao lidas)'}`)
+  }
+}
+
+titulo('RAZAO GERAL E BENS (lancamento de diario, depreciacao, baixa)')
+// O lancamento sem banco (lib/razao.ts) entra no P&L e no Balanco como uma
+// linha do livro sem conta bancaria; os bens (lib/depreciacao.ts) depreciam
+// por ele. Cada elo abaixo existe porque, sem ele, o numero do demonstrativo
+// muda sem ninguem ver: o diario fora de um leitor, uma conta do sistema
+// recebendo lancamento, a tela lancando o que o banco nao recalculou.
+{
+  const semComent = s => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1')
+  const ler = a => existsSync(join(raiz, a)) ? semComent(readFileSync(join(raiz, a), 'utf8')) : ''
+  const lerSql = a => existsSync(join(raiz, a)) ? readFileSync(join(raiz, a), 'utf8').split('\n').filter(l => !/^\s*--/.test(l)).join('\n') : ''
+  const confere = (nome, cond, porque) => cond ? ok(nome) : falta(nome, porque)
+  const razao = ler('lib/razao.ts'), depr = ler('lib/depreciacao.ts'), srv = ler('lib/razao-servidor.ts')
+  const bensSrv = ler('lib/bens-servidor.ts'), balanco = ler('lib/balanco.ts'), balSrv = ler('lib/balanco-servidor.ts')
+  const pnl = ler('app/api/bookkeeping/pnl/route.ts'), detalhe = ler('app/api/bookkeeping/category-detail/route.ts')
+  const rotaRazao = ler('app/api/bookkeeping/razao/route.ts'), rotaBens = ler('app/api/bookkeeping/bens/route.ts')
+  const impresso = ler('lib/razao-impresso.ts'), categorias = ler('app/api/bookkeeping/categories/route.ts')
+  const telaBens = ler('components/BensDoCliente.tsx'), telaDiario = ler('components/DiarioDoCliente.tsx')
+  const tabelas = lerSql('sql/razao-geral-v1.sql'), funcoes = lerSql('sql/razao-geral-funcao-v1.sql')
+  const planoV2 = lerSql('sql/plano-de-contas-edicao-funcao-v2.sql')
+  const plano = ler('lib/plano-de-contas.ts'), deposito = ler('lib/deposito-match.ts')
+  const todos = { razao, depr, srv, bensSrv, balanco, balSrv, pnl, detalhe, rotaRazao, rotaBens, impresso, categorias, telaBens, telaDiario, tabelas, funcoes, planoV2, plano, deposito }
+  const faltando = Object.entries(todos).filter(([, v]) => !v).map(([k]) => k)
+  if (faltando.length) {
+    falta('Razao: os arquivos existem', `ancora perdida e FALHA -- nao lidos: ${faltando.join(', ')}`)
+  } else {
+    const TABELAS = ['journal_entries', 'journal_entry_lines', 'fixed_assets', 'fixed_asset_audit']
+
+    // 1. So as funcoes do banco gravam. O servidor tem SELECT e nada mais;
+    //    gravar pelo codigo pularia a trava do cliente, a do "nada mudou" e a
+    //    conferencia de que o lancamento fecha.
+    const gravamDireto = []
+    for (const arq of [...arquivos(join(raiz, 'app'), ['.ts', '.tsx']), ...arquivos(join(raiz, 'lib'), ['.ts']), ...arquivos(join(raiz, 'components'), ['.tsx'])]) {
+      const c = semComent(readFileSync(arq, 'utf8'))
+      for (const m of c.matchAll(/\.from\(\s*['"`](journal_entries|journal_entry_lines|fixed_assets|fixed_asset_audit)['"`]\s*\)/g)) {
+        const resto = c.slice(m.index + m[0].length)
+        const ate = resto.search(/\.from\(|;\s*\n/)
+        const trecho = resto.slice(0, ate < 0 ? 400 : Math.min(ate, 400))
+        if (/\.(insert|update|upsert|delete)\(/.test(trecho)) gravamDireto.push(`${rel(arq)} (${m[1]})`)
+      }
+    }
+    confere('Razao: so as funcoes do banco gravam nas tabelas do razao e dos bens', gravamDireto.length === 0,
+      `gravacao direta em: ${gravamDireto.join(', ')}`)
+    const revogadas = TABELAS.filter(t => new RegExp(`revoke all on public\\.${t} from anon, authenticated;`).test(tabelas))
+    const soLeitura = TABELAS.filter(t => new RegExp(`grant select on public\\.${t} to service_role`).test(tabelas)
+      && new RegExp(`revoke all on public\\.${t} from service_role`).test(tabelas))
+    const escrita = /grant\s+(all|insert|update|delete)[^;]*on public\.(journal_entries|journal_entry_lines|fixed_assets|fixed_asset_audit)\b/i.test(tabelas + funcoes)
+    confere('Razao: o navegador nao alcanca as tabelas e o servidor so le',
+      revogadas.length === 4 && soLeitura.length === 4 && !escrita && (tabelas.match(/enable row level security/g) || []).length >= 4,
+      `revoke de anon/authenticated em ${revogadas.length}/4, so SELECT para o servidor em ${soLeitura.length}/4${escrita ? ', e ha grant de escrita' : ''}`)
+    const FUNCOES = ['lancar_no_razao', 'estornar_lancamento_do_razao', 'cadastrar_bem', 'editar_bem', 'excluir_bem']
+    const fechadas = FUNCOES.filter(f => new RegExp(`revoke all on function public\\.${f}\\(jsonb\\) from public, anon, authenticated;`).test(funcoes)
+      && new RegExp(`grant execute on function public\\.${f}\\(jsonb\\) to service_role`).test(funcoes)
+      && new RegExp(`create or replace function public\\.${f}\\(p jsonb\\)[\\s\\S]{0,200}?security definer[\\s\\S]{0,80}?set search_path = public`).test(funcoes))
+    const internaFechada = /revoke all on function public\.razao_inserir_estorno\([^)]*\) from public, anon, authenticated;/.test(funcoes)
+      && !/grant execute on function public\.razao_inserir_estorno/.test(funcoes)
+    confere('Razao: as cinco funcoes sao do servidor (e a interna de ninguem)', fechadas.length === 5 && internaFechada,
+      `fechadas: ${fechadas.join(', ') || 'nenhuma'}${internaFechada ? '' : '; a razao_inserir_estorno ficou chamavel'}`)
+
+    // 2. A lista das contas do sistema e UMA: a do codigo (CONTAS_DO_SISTEMA)
+    //    e a de cada funcao do banco. Uma conta a menos no banco e lancamento
+    //    de diario em Transfer -- a transferencia nova entraria como despesa.
+    const constante = nome => (deposito.match(new RegExp(`export const ${nome}\\s*=\\s*'([^']+)'`)) || [])[1]
+    const blocoSistema = (plano.match(/export const CONTAS_DO_SISTEMA: Record<string, string> = \{([\s\S]*?)\n\}/) || [])[1] || ''
+    const doCodigo = [...blocoSistema.matchAll(/^\s*(?:'([^']+)'|\[(\w+)\]):/gm)].map(m => m[1] || constante(m[2]) || `?${m[2]}`).sort()
+    const listasDoBanco = [...funcoes.matchAll(/v_sistema\s+text\[\]\s*:=\s*array\[([^\]]*)\]/g)].map(m => [...m[1].matchAll(/'([^']+)'/g)].map(x => x[1]).sort())
+    const divergentes = listasDoBanco.filter(l => JSON.stringify(l) !== JSON.stringify(doCodigo))
+    confere('Razao: as contas do sistema do banco sao as do codigo (nas tres funcoes)',
+      doCodigo.length >= 5 && !doCodigo.some(n => n.startsWith('?')) && listasDoBanco.length === 3 && divergentes.length === 0,
+      `codigo: ${doCodigo.join(', ') || '(nao lido)'}; banco: ${listasDoBanco.map(l => l.join('/')).join(' | ') || '(nao lido)'}`)
+    confere('Razao: a sub-conta do sistema tambem fica fora ("Transfer: X")',
+      /CONTAS_FORA_DO_DIARIO\.includes\(mae\)/.test(razao) && (funcoes.match(/btrim\(split_part\(v_conta, ':', 1\)\) = any\(v_sistema\)/g) || []).length === 3
+      && /sistema\.has\(n\.split\(':'\)\[0\]\.trim\(\)\)/.test(depr),
+      'a sub-conta de Transfer o Balanco trata como movimento do motor: lancar nela desmontaria a regra')
+
+    // 3. As listas fechadas do codigo sao as do CHECK. Valor novo so num dos
+    //    lados: o codigo monta uma linha que o banco recusa (ou o contrario).
+    const doCheck = re => { const m = tabelas.match(re); return m ? [...m[1].matchAll(/'([^']+)'/g)].map(x => x[1]).sort() : [] }
+    const doArray = (txt, nome) => { const m = txt.match(new RegExp(`export const ${nome} = \\[([^\\]]*)\\]`)); return m ? [...m[1].matchAll(/'([^']+)'/g)].map(x => x[1]).sort() : [] }
+    const pares = [
+      ['tipos do lancamento', doArray(razao, 'TIPOS_DE_LANCAMENTO'), doCheck(/check \(tipo in \(([^)]*)\)\)/)],
+      ['papeis da linha', doArray(depr, 'PAPEIS_DA_LINHA'), doCheck(/check \(papel is null or papel in \(([^)]*)\)\)/)],
+      ['situacoes do bem', doArray(depr, 'SITUACOES_DO_BEM'), doCheck(/check \(situacao in \(([^)]*)\)/)],
+      ['categorias do bem', [...((depr.match(/export const CATEGORIAS_DE_BEM = \{([\s\S]*?)\n\} as const/) || [])[1] || '').matchAll(/^\s*(\w+):\s*\{/gm)].map(m => m[1]).sort(), doCheck(/check \(categoria in \(([^)]*)\)\)/)],
+    ]
+    const tortos = pares.filter(([, a, b]) => !a.length || JSON.stringify(a) !== JSON.stringify(b))
+    confere('Razao: as listas fechadas do codigo sao as do CHECK do banco', tortos.length === 0,
+      tortos.map(([n, a, b]) => `${n}: codigo [${a.join(', ')}] x banco [${b.join(', ')}]`).join(' | '))
+
+    // 4. Os leitores do livro somam o diario. Um leitor sem ele e um P&L sem
+    //    a depreciacao, ou um Balanco com a acumulada e sem a despesa -- e o
+    //    Balanco deixaria de fechar.
+    confere('Razao: o Balanco le o diario (e a falha dele recusa o Balanco)',
+      /const diario = await lerDiarioComoLivro\(db, clientId\)/.test(balSrv) && /if \('erro' in diario\) return \{ erro:/.test(balSrv)
+      && /lancamentos: \[\.\.\.\(txs \|\| \[\]\), \.\.\.diario\.movimentos\]/.test(balSrv),
+      'o Balanco montaria sem os lancamentos de diario: a acumulada sumiria do ativo')
+    confere('Razao: o P&L soma o diario no mesmo resultado (e a falha recusa o P&L)',
+      /const diario = await lerDiarioComoLivro\(db, clientId, \{ de, ate \}\)/.test(pnl) && /if \('erro' in diario\) return NextResponse\.json\(/.test(pnl)
+      && /const doLivro = \[\.\.\.txs, \.\.\.diario\.movimentos\]/.test(pnl) && /secoesDoResultado\(somarPorConta\(doLivro\), kindMap\)/.test(pnl),
+      'a depreciacao nao apareceria no P&L, ou o P&L sairia sem ela quando a leitura falhasse')
+    confere('Razao: o detalhe por conta mostra a linha do diario (e a falha vira pagina de erro)',
+      /lerDiarioComoLivro\(db, clientId, \{ de, ate, conta: category \}\)/.test(detalhe) && /'erro' in diario \? diario\.erro/.test(detalhe),
+      'clicar na despesa de depreciacao do P&L abriria um detalhe sem ela')
+    // A leitura e UMA (lerDiarioComoLivro): ninguem mais le as linhas do diario por conta propria.
+    const lemLinhas = []
+    for (const arq of [...arquivos(join(raiz, 'app'), ['.ts', '.tsx']), ...arquivos(join(raiz, 'lib'), ['.ts'])]) {
+      if (/journal_entry_lines/.test(readFileSync(arq, 'utf8')) && /\.from\(\s*'journal_entry_lines'\s*\)/.test(semComent(readFileSync(arq, 'utf8')))) lemLinhas.push(rel(arq))
+    }
+    const lemFora = lemLinhas.filter(a => !['lib/razao-servidor.ts', 'lib/bens-servidor.ts'].includes(a))
+    confere('Razao: as linhas do diario sao lidas por dois modulos so', lemFora.length === 0 && lemLinhas.includes('lib/razao-servidor.ts'),
+      lemFora.length ? `leitura propria em: ${lemFora.join(', ')}` : 'ancora perdida: lib/razao-servidor.ts deixou de ler as linhas')
+    confere('Razao: o diario vira lancamento do livro pela funcao unica',
+      /movimentos: linhas\.data\.map\(l => movimentoDaLinha\(l, porId\.get\(String\(l\.entry_id\)\)\)\)/.test(srv)
+      && /amount: \(cent\(l\.credito\) - cent\(l\.debito\)\) \/ 100/.test(razao) && /source: ORIGEM_DO_DIARIO/.test(razao) && /account_id: null/.test(razao),
+      'credito - debito e o sinal do extrato: invertido, a despesa de depreciacao viraria receita')
+
+    // 5. A linha do diario nao tem perna de banco: no Balanco ela nao entra em
+    //    "Transactions Without a Bank Account" nem no detalhe dessa linha.
+    const usosDaPerna = (balanco.match(/temPernaDeBanco\(l\)/g) || []).length
+    confere('Razao: o Balanco nao poe o diario em "sem conta bancaria" (nos tres lugares)',
+      /export const temPernaDeBanco = [^\n]*String\(l\.source \?\? ''\) !== ORIGEM_DO_DIARIO/.test(balanco) && usosDaPerna >= 3
+      && /if \(!temPernaDeBanco\(l\)\) continue/.test(balanco),
+      `temPernaDeBanco usado ${usosDaPerna}x (precisa: o caixa, a linha "sem conta" e o detalhe dela)`)
+
+    // 6. O plano de contas leva o diario e os bens: renomear a conta sem
+    //    levar as linhas do diario mandaria a depreciacao para uma conta que
+    //    o plano nao tem (o P&L a trata como despesa) e o bem para conta morta.
+    const funcoesDoPlano = ['editar_conta_do_plano', 'situacao_da_conta_do_plano', 'apagar_conta_do_plano']
+    const levam = funcoesDoPlano.filter(f => {
+      const i = planoV2.indexOf(`create or replace function public.${f}(`)
+      if (i < 0) return false
+      const fim = planoV2.indexOf('create or replace function', i + 10)
+      const corpo = planoV2.slice(i, fim < 0 ? undefined : fim)
+      return /journal_entry_lines/.test(corpo) && /fixed_assets/.test(corpo)
+    })
+    confere('Razao: as funcoes do plano de contas levam o diario e os bens', levam.length === 3,
+      `levam: ${levam.join(', ') || 'nenhuma'} (faltam: ${funcoesDoPlano.filter(f => !levam.includes(f)).join(', ')})`)
+    confere('Razao: desativar conta usada por bem ativo e recusado (na rota e na tela)',
+      /usoNoRazao\(/.test(categorias) && /if \(uso\.bensAtivos\[conta\.name\]\) return NextResponse\.json\(\{ error: recadoDosBens\(/.test(categorias)
+      && /if \(\(c\.bensAtivos \?\? 0\) > 0\) \{ setMsg\(/.test(ler('app/dashboard/accounts/page.tsx')),
+      'a conta do bem desativada derrubaria a depreciacao seguinte (o lancamento exige conta ativa)')
+
+    // 7. Toda gravacao: nivel (socio ou gerente), acesso ao cliente, motivo e
+    //    a PROPRIA senha -- e a senha antes do pedido ao banco, em cada caminho.
+    const NIVEL = /if \(!podeLancarNoRazao\(await getStaffLevel\(auth\.userId\)\)\)/
+    const funil = r => NIVEL.test(r) && /if \(!\(await canAccessClient\(auth, id\)\)\)/.test(r)
+    const semSenha = []
+    for (const [nome, r] of [['razao', rotaRazao], ['bens', rotaBens]]) {
+      for (const m of r.matchAll(/chamarRazao\(/g)) {
+        const antes = r.slice(0, m.index)
+        const inicio = Math.max(antes.lastIndexOf('export async function'), antes.lastIndexOf('\nasync function'))
+        if (!/conferirSenhaDaPessoa\(quem\.userId, b\.senha,/.test(antes.slice(inicio))) semSenha.push(`${nome}@${m.index}`)
+      }
+    }
+    const chamadas = (rotaRazao.match(/chamarRazao\(/g) || []).length + (rotaBens.match(/chamarRazao\(/g) || []).length
+    confere('Razao: toda gravacao pede nivel, acesso ao cliente e a propria senha antes do banco',
+      funil(rotaRazao) && funil(rotaBens) && chamadas >= 6 && semSenha.length === 0
+      && /export const podeLancarNoRazao = \(nivel: unknown\): boolean => NIVEIS_DO_RAZAO\.includes/.test(razao)
+      && /NIVEIS_DO_RAZAO: readonly string\[\] = \['owner', 'manager'\]/.test(razao),
+      semSenha.length ? `chamada ao banco sem a senha antes: ${semSenha.join(', ')}` : `funil incompleto ou chamadas nao achadas (${chamadas})`)
+    confere('Razao: o motivo e conferido em toda gravacao',
+      /const v = validarLancamento\(\{ data: String\(b\.data \|\| ''\), memo: String\(b\.memo \|\| ''\), motivo: String\(b\.motivo \|\| ''\)/.test(rotaRazao)
+      && /if \(motivo\.length < MOTIVO_MINIMO\)/.test(rotaRazao)
+      && /if \(!motivoOk\(b\.motivo\)\) return NextResponse\.json\(\{ error: RECADO_DO_MOTIVO \}/.test(rotaBens)
+      && (rotaBens.match(/if \(!motivoOk\(b\.motivo\)\)/g) || []).length >= 2
+      && /if \(o\.conferirMotivo !== false\)/.test(razao) && !/conferirMotivo/.test(rotaRazao + rotaBens),
+      'o motivo e a trilha (principio 3); a opcao de pular e so da previa da tela')
+    confere('Razao: a tela nao decide quem lanca (o servidor manda pronto)',
+      [rotaRazao, rotaBens].every(r => /podeLancar: podeLancarNoRazao\(nivel\)/.test(r))
+      && [telaBens, telaDiario].every(t => /podeLancar/.test(t) && !/'owner'|'manager'|getStaffLevel|\bnivel\b/.test(t)),
+      'a tela mostraria o botao a quem a rota recusa, ou esconderia de quem pode')
+    confere('Razao: o lancamento manual nao finge ser de um bem',
+      /linhas: v\.linhas\.map\(l => \(\{ conta: l\.conta, debito: l\.debito, credito: l\.credito, memo: l\.memo \|\| null \}\)\)/.test(rotaRazao)
+      && /tipo: 'manual'/.test(rotaRazao) && !/bem_id|papel/.test(rotaRazao.slice(rotaRazao.indexOf('export async function POST'), rotaRazao.indexOf('export async function PATCH'))),
+      'linha manual com bem_id e papel entraria na depreciacao do bem (o "lancado")')
+
+    // 8. A depreciacao e a baixa lancam o que o SERVIDOR recalculou, so se for
+    //    o que a tela mostrou, e com a conferencia do "nada mudou".
+    const dep = rotaBens.slice(rotaBens.indexOf('async function depreciar('), rotaBens.indexOf('async function baixar('))
+    const bx = rotaBens.slice(rotaBens.indexOf('async function baixar('))
+    confere('Razao: a depreciacao lancada e a recalculada, a mesma que a tela mostrou',
+      /const previa = linhasDaDepreciacao\(\{ bens: lidos\.bens, linhasPorBem: lidos\.linhasPorBem, mes \}\)/.test(dep)
+      && /b\.total !== previa\.total/.test(dep) && /ultimo_numero: b\.ultimoNumero, versoes,/.test(dep)
+      && /tipo: 'depreciacao'/.test(dep) && /linhas: v\.linhas\.map\(/.test(dep),
+      'lancaria o numero que veio do navegador, ou lancaria duas vezes com duas abas abertas')
+    confere('Razao: a baixa lancada e a recalculada, com o valor contabil que a tela mostrou',
+      /const baixa = linhasDaBaixa\(\{ bem, linhas: lidos\.linhasPorBem\.get\(bem\.id\) \|\| \[\]/.test(bx)
+      && /b\.valorContabil !== baixa\.valorContabil/.test(bx) && /ultimo_numero: b\.ultimoNumero, versoes: \{ \[bem\.id\]: bem\.atualizadoEm \}/.test(bx)
+      && /tipo: 'baixa', bem_id: bem\.id/.test(bx),
+      'a baixa com valor de outra leitura tiraria do livro um custo que nao e o do bem')
+    confere('Razao: o banco confere o "nada mudou" e o lancamento posterior',
+      /'erro', 'mudou_no_meio'/.test(funcoes) && /p->>'ultimo_numero' <> v_ultimo::text/.test(funcoes) && /'erro', 'lancamento_posterior'/.test(funcoes)
+      && /pg_advisory_xact_lock/.test(funcoes) && /'erro', 'nao_fecha'/.test(funcoes),
+      'sem a trava do cliente e o numero lido, duas abas lancariam a mesma depreciacao duas vezes')
+    // A previa da tela e o lancamento do servidor sao a MESMA funcao; a tela
+    // nunca monta linha de depreciacao por conta propria.
+    confere('Razao: a tela de bens usa as mesmas funcoes da rota (previa = lancamento)',
+      /linhasDaBaixa\(/.test(telaBens) && /pedidoDoFormulario\(/.test(telaBens) && /validarBem\(/.test(telaBens) && /cronograma\(/.test(telaBens)
+      && /pedidoDoFormulario\(/.test(rotaBens) && !/debito:\s*\d|credito:\s*\d/.test(telaBens),
+      'a previa diria um valor e o cadastro (ou a baixa) gravaria outro')
+
+    // 9. Os impressos escapam tudo o que vem de gente (a descricao do bem, o
+    //    historico, o motivo, a conta, o nome do cliente): lista FECHADA do que
+    //    pode ser interpolado; interpolacao nova fora dela FALHA.
+    const SEGURO = [/^e\(/, /^escaparHtml\(/, /^v\(/, /^vt\(/, /^valorEmDolar\(/, /^mmddyyyy\(/, /^Number\(/, /^mesPorExtenso\(/,
+      /^s\.slice\(\d+, \d+\)$/, /^(pendentes|futuros)\.length$/, /^(corpo|conferencia|classe)( \|\| '[^'$]*')?$/,
+      /^bs\.map\(linhaDoBem\)\.join\(''\)$/, /^[\w.()!=\s]+ \? '[^'$]*' : '[^'$]*'$/, /^x\.credito \? \d+ : \d+$/,
+      /^c\.diferenca === 0 \? '✓' : valorEmDolar\(c\.diferenca\)$/,
+      /^c\.papeis\.map\(p => \(p === 'bem' \? 'custo' : 'acumulada'\)\)\.join\(' \+ '\)$/]
+    const crus = [...impresso.matchAll(/\$\{([^{}]*)\}/g)].map(m => m[1].trim()).filter(x => !SEGURO.some(r => r.test(x)))
+    const interpolacoes = (impresso.match(/\$\{/g) || []).length
+    confere('Razao: os impressos escapam tudo o que vem do banco', crus.length === 0 && interpolacoes >= 40
+      && /const e = escaparHtml/.test(impresso),
+      crus.length ? `interpolacao fora da lista: ${crus.join(' | ')}` : 'ancora perdida: o impresso deixou de ser lido')
   }
 }
 

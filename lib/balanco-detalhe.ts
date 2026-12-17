@@ -28,6 +28,7 @@
 import { escaparHtml } from './relatorio-barra.ts'
 import { valorDoTotal } from './demonstrativo.ts'
 import type { DetalheDaLinha, LinhaDoBalanco, ParteDoDetalhe, LancamentoDoBalanco, Referencia } from './balanco.ts'
+import { ORIGEM_DO_DIARIO } from './razao.ts'
 
 /** Os níveis que abrem o detalhe (team_members.level). O "administrador" da casa é o sócio. */
 export const NIVEIS_DO_DETALHE: readonly string[] = ['owner', 'manager']
@@ -218,6 +219,9 @@ export function htmlDoDetalhe<T extends LancamentoDoBalanco & { id?: string; des
   const d = pg.detalhe
   const linha = d.linha
   const nomeDaConta = (id: unknown) => pg.contas.get(String(id ?? ''))?.nome ?? (id ? '(conta que não existe mais)' : '(sem conta)')
+  // A linha do diário não passa pelo banco: "(sem conta)" diria que falta classificar
+  const contaDoLancamento = (l: { account_id?: unknown; source?: unknown }) =>
+    String(l.source ?? '') === ORIGEM_DO_DIARIO ? 'Diário (sem banco)' : nomeDaConta(l.account_id)
   const rotulo = rotuloDaLinha(linha, linha.tipo === 'banco' ? pg.contas.get(linha.id)?.nome : undefined)
   const naFila = linha.tipo === 'aguardando'
   const doBanco = linha.tipo === 'banco'
@@ -233,7 +237,7 @@ export function htmlDoDetalhe<T extends LancamentoDoBalanco & { id?: string; des
       return `<tr${onde && (!onde.caminho || onde.avisos.length) ? ' class="alerta"' : ''}>`
         + `<td class="data">${escaparHtml(mmdd(dia(l.tx_date)))}</td>`
         + `<td>${escaparHtml(descricao || '—')}</td>`
-        + (doBanco ? `<td>${escaparHtml(l.source || '—')}</td>` : `<td>${escaparHtml(nomeDaConta(l.account_id))}</td>`)
+        + (doBanco ? `<td>${escaparHtml(l.source || '—')}</td>` : `<td>${escaparHtml(contaDoLancamento(l))}</td>`)
         + `<td>${escaparHtml(l.category || '(sem conta)')}</td>`
         + `<td>${escaparHtml(situacao(l.status))}</td>`
         + (onde ? `<td class="onde">${escaparHtml(onde.caminho || 'Não aparece no Banking')}${onde.avisos.map(a => `<div class="aviso">⚠️ ${escaparHtml(a)}</div>`).join('')}</td>` : '')

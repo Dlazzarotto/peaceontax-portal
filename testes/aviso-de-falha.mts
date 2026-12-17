@@ -75,5 +75,19 @@ eq('motivo vazio vira texto legível', mensagensDaFalha({ ...base, motivo: '', p
 eq('mensalidade também', mensagensDaFalha({ ...base, oQue: 'mensalidade: Bookkeeping', proximaTentativa: null }).equipe.includes('(mensalidade: Bookkeeping)'), true)
 eq('valor com milhar', mensagensDaFalha({ ...base, valor: 1234.5, proximaTentativa: null }).cliente.includes('$1,234.50'), true)
 
+// ── O ponto final do motivo ────────────────────────────────────────────
+// O texto do Stripe já vem com ponto; a mensagem saía "purchase..".
+{
+  const m = mensagensDaFalha({ ...base, motivo: 'Your card has insufficient funds. Use a different payment method to complete this purchase.', proximaTentativa: null })
+  tem('motivo com ponto: um ponto só', m.equipe, 'complete this purchase. O Stripe')
+  naoTem('motivo com ponto: sem ponto duplo', m.equipe, '..')
+  const s2 = mensagensDaFalha({ ...base, motivo: 'insufficient_funds', proximaTentativa: null })
+  tem('motivo sem ponto ganha o ponto', s2.equipe, 'FALHOU (parcela 2/6): insufficient_funds.')
+  const vazio = mensagensDaFalha({ ...base, motivo: '  ', proximaTentativa: null })
+  tem('motivo em branco: recusado pelo banco', vazio.equipe, ': recusado pelo banco.')
+  const so = mensagensDaFalha({ ...base, motivo: '...', proximaTentativa: null })
+  tem('motivo só de pontos: recusado pelo banco', so.equipe, ': recusado pelo banco.')
+}
+
 console.log(`aviso-de-falha: ${passou} passaram, ${falhou} falharam`)
 if (falhou) process.exit(1)

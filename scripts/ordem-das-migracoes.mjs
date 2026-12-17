@@ -49,6 +49,11 @@ export const DEPENDE_DE = {
   // O link do aceite troca os CHECKs de origem das duas tabelas do aceite
   // por clique (e acrescenta colunas nelas): sem elas, para logo no inicio.
   'sql/aceite-por-link-v1.sql':             ['sql/aceite-por-clique-v1.sql'],
+  // O razao geral: as tabelas, depois o plano de contas que leva as linhas do
+  // diario e os bens junto, e so entao as funcoes que gravam -- sem a v2 do
+  // plano, a primeira conta renomeada deixaria linhas do diario com o nome velho.
+  'sql/plano-de-contas-edicao-funcao-v2.sql': ['sql/plano-de-contas-edicao-funcao-v1.sql', 'sql/razao-geral-v1.sql'],
+  'sql/razao-geral-funcao-v1.sql':            ['sql/razao-geral-v1.sql', 'sql/plano-de-contas-edicao-funcao-v2.sql'],
 }
 
 /**

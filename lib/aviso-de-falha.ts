@@ -53,7 +53,10 @@ export function mensagensDaFalha(args: {
   const { situacao, data } = novaTentativa(args.proximaTentativa, args.agora)
   const feitas = Number(args.tentativasFeitas)
   const valor = money(args.valor)
-  const cabeca = `⚠️ Débito de ${valor} de ${args.cliente} FALHOU (${args.oQue}): ${args.motivo || 'recusado pelo banco'}.`
+  // O texto do Stripe já termina em ponto ("…to complete this purchase."):
+  // com o ponto daqui, a central mostrava "purchase..".
+  const motivo = String(args.motivo || '').trim().replace(/[.!?\s]+$/, '') || 'recusado pelo banco'
+  const cabeca = `⚠️ Débito de ${valor} de ${args.cliente} FALHOU (${args.oQue}): ${motivo}.`
   const jaFeitas = Number.isFinite(feitas) && feitas > 0 ? ` Tentativas feitas: ${feitas}.` : ''
 
   if (situacao === 'agendada') {

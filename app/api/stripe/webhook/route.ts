@@ -53,6 +53,7 @@ import { marcarAchEmTransito, limparAchEmTransito, faturaDaSessaoAch } from '@/l
 import { filtroDeRecebimento, lancarRecebimentoStripe } from '@/lib/recebimento-stripe'
 import { assinaturaDaInvoice, planoDaInvoice, intentDaInvoice, dataDaCompetencia, emissaoDaInvoice, vencimentoDaInvoice, pagaForaDoStripe, motivoDaFalha } from '@/lib/stripe-invoice'
 import { mensagensDaFalha, novaTentativa } from '@/lib/aviso-de-falha'
+import { gravarAlertaDeCobranca } from '@/lib/alertas-servidor'
 import { linhasDaMensalidade, rotuloDoPeriodo, competenciaDoPeriodo } from '@/lib/contrato-unico'
 import { enviarAoCliente } from '@/lib/aviso-da-fatura'
 import { gravarFormaSalva, aceitesDoCliente } from '@/lib/aceite-servidor'
@@ -664,10 +665,15 @@ export async function POST(req: NextRequest) {
         proximaTentativa: (invoice as any).next_payment_attempt,
         tentativasFeitas: (invoice as any).attempt_count,
       })
-      await db.from('plan_alerts').insert({
+      // Com a COBRANÇA do Stripe: cada tentativa grava um aviso, e a central
+      // mostra só o mais novo de cada cobrança — e nenhum depois que ela é paga
+      // (lib/alertas-de-cobranca.ts). Sem a cobrança, quatro tentativas viravam
+      // quatro avisos que ficavam lá depois de o cliente pagar.
+      const errAlerta = await gravarAlertaDeCobranca(db, {
         plan_id: plan.id, client_id: plan.client_id, type: 'payment_failed',
-        message: aviso.equipe,
+        message: aviso.equipe, stripe_invoice: (invoice.id as string) || null,
       })
+      if (errAlerta) console.error('[webhook] alerta de débito que falhou:', errAlerta)
 
       await notifyClient(db, plan.client_id, aviso.cliente)
       return NextResponse.json({ received: true })
