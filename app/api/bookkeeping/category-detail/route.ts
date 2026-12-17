@@ -3,6 +3,11 @@
 // Drill-down do P&L: todos os lançamentos DO REGISTRO daquela categoria,
 // para conferência. Abre na mesma aba a partir da linha do P&L; a barra
 // fixa tem "Voltar ao P&L" e "Print / Save PDF" (some na impressão).
+//
+// O LANÇAMENTO DE DIÁRIO da conta entra também (depreciação, baixa de bem,
+// ajuste), pela leitura única do razão (lib/razao-servidor.ts) — a mesma do
+// P&L: sem ele, a linha "Depreciation Expense" do P&L abriria um detalhe
+// vazio, ou com outro total.
 
 import { NextRequest, NextResponse } from 'next/server'
 import { getAuth, canAccessClient, serviceDb } from '@/lib/api-auth'
@@ -10,6 +15,8 @@ import { getUser } from '@/lib/supabase-server'
 import { barraDoRelatorio, escaparHtml, META_RELATORIO } from '@/lib/relatorio-barra'
 import { periodoDosParametros, rotuloDoPeriodo } from '@/lib/periodo-relatorio'
 import { todasAsLinhas } from '@/lib/paginar'
+import { lerDiarioComoLivro } from '@/lib/razao-servidor'
+import { ORIGEM_DO_DIARIO } from '@/lib/razao'
 
 const FIRM = {
   name: 'Peace on Tax Corp',
@@ -63,11 +70,13 @@ export async function GET(req: NextRequest) {
       .gte('tx_date', de).lte('tx_date', ate)
       .eq('category', category)
       .in('status', ['approved', 'reviewed']))
-  if (qErr) {
+  const diario = await lerDiarioComoLivro(db, clientId, { de, ate, conta: category })
+  const erroDaLeitura = qErr ? qErr.message : 'erro' in diario ? diario.erro : null
+  if (erroDaLeitura) {
     return new NextResponse(
       `<html><body style="font-family:Georgia,serif;max-width:700px;margin:40px auto;padding:0 20px">
         <h2 style="color:#b02020">Erro ao carregar o detalhe da conta</h2>
-        <p style="font-size:14px;color:#4a5a70">${escaparHtml(qErr.message)}</p>
+        <p style="font-size:14px;color:#4a5a70">${escaparHtml(erroDaLeitura)}</p>
         <p style="font-size:12px;color:#9aaab0">Conta: ${escaparHtml(category)} · Período: ${de} – ${ate}</p>
       </body></html>`,
       { status: 500, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } })
@@ -79,7 +88,8 @@ export async function GET(req: NextRequest) {
   const nomeConta = new Map((contas || []).map((a: any) => [a.id, a.name]))
 
   // A paginação ordena por id; o extrato se lê por data
-  const list = (txs || []).slice().sort((a: any, b: any) => String(a.tx_date).localeCompare(String(b.tx_date)))
+  const doDiario = 'movimentos' in diario ? diario.movimentos : []
+  const list = [...(txs || []), ...doDiario].sort((a: any, b: any) => String(a.tx_date).localeCompare(String(b.tx_date)))
 
   // Vazio? Descobre ONDE estão os lançamentos desta conta (ano e status)
   let diagnostico = ''
@@ -188,7 +198,7 @@ export async function GET(req: NextRequest) {
         <td style="white-space:nowrap">${fmtDate(t.tx_date)}</td>
         <td>${escaparHtml(String(t.description).slice(0, 90))}</td>
         <td>${t.payee ? escaparHtml(t.payee) : '<span class="muted">—</span>'}</td>
-        <td class="muted">${escaparHtml(nomeConta.get((t as any).account_id) || '—')}</td>
+        <td class="muted">${escaparHtml(t.source === ORIGEM_DO_DIARIO ? 'Diário' : nomeConta.get((t as any).account_id) || '—')}</td>
         <td class="r ${amt < 0 ? 'neg' : 'pos'}">${money(amt)}</td>
       </tr>`
     }).join('') || '<tr><td colspan="5" class="muted">No approved entries in this account for the period.</td></tr>'}

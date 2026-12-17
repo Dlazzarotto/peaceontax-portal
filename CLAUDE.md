@@ -1790,6 +1790,112 @@ Vêm da seção 2 da especificação. Toda mudança de código precisa respeitá
   `sql/lancamentos-ano-fiscal-v1.sql` preenche o ano que falta e só LISTA o
   ano diferente da data (trocar ano gravado muda onde o Banking mostra —
   decide gente); testada no PG 16 com as colunas inteiras e em texto.
+- **O razão geral: lançamento de diário SEM banco, e os bens depreciam por
+  ele** (decisão do sócio, 12/2026: "escrever o módulo de depreciação como um
+  general ledger"; `lib/razao.ts` e `lib/depreciacao.ts`, puros;
+  `lib/bens-formulario.ts`, puro; `lib/razao-servidor.ts`,
+  `lib/bens-servidor.ts`, `lib/senha-da-pessoa.ts`, `lib/razao-impresso.ts`;
+  rotas `/api/bookkeeping/razao` e `/api/bookkeeping/bens`, com os impressos
+  em `/relatorio` de cada uma; telas `components/DiarioDoCliente.tsx` e
+  `components/BensDoCliente.tsx`, as vistas 📓 Diário e 🏗️ Bens do
+  `BookkeepingTab`; migrações `sql/razao-geral-v1.sql` →
+  `sql/plano-de-contas-edicao-funcao-v2.sql` → `sql/razao-geral-funcao-v1.sql`,
+  nessa ordem, declarada em `DEPENDE_DE`). Todo lançamento do livro era
+  "banco × conta"; o que não passa pelo banco não tinha como entrar — a
+  depreciação é o caso clássico, e também o saldo de um bem anterior ao
+  sistema e a baixa dele. **Como entra nos relatórios:** UMA leitura
+  (`lerDiarioComoLivro`) transforma cada linha num lançamento do livro
+  (`movimentoDaLinha`: valor = crédito − débito, o sinal do extrato; conta =
+  a da linha; `source: 'diario'`; sem `account_id`; `approved`), e o P&L, o
+  Balanço (e o detalhe dele) e o Detalhe por conta somam por ela — leitura
+  que falha RECUSA o relatório (sem o diário seria demonstrativo errado, não
+  incompleto); antes da migração as tabelas não existem e a leitura devolve
+  "indisponível" com a lista vazia, os relatórios como eram. No Balanço a
+  linha do diário não tem perna de banco (`temPernaDeBanco`, nos três
+  lugares: o caixa, "Transactions Without a Bank Account" e o detalhe dela);
+  o lançamento fecha, então o Balanço continua fechando. **Nada se apaga nem
+  se edita:** estorno é outro lançamento, NA MESMA DATA, com os lados
+  trocados (muda o período do original, inclusive ano fechado — com senha e
+  motivo). O servidor só tem SELECT nas quatro tabelas
+  (`journal_entries`, `journal_entry_lines`, `fixed_assets`,
+  `fixed_asset_audit`); quem grava são cinco funções `security definer`
+  (`lancar_no_razao`, `estornar_lancamento_do_razao`, `cadastrar_bem`,
+  `editar_bem`, `excluir_bem`), com a trava do cliente
+  (`pg_advisory_xact_lock`), o "nada mudou" (`ultimo_numero`, o último
+  número do razão que a tela leu) e a versão de cada bem (`versoes`,
+  `atualizado_em` cru, como o PostgREST devolve). Não se lança em conta do
+  sistema nem em sub-conta dela (a lista `v_sistema` das três funções é a de
+  `CONTAS_DO_SISTEMA`, conferida pela auditoria), e a conta é do PLANO, pelo
+  nome — conta bancária não entra (o caixa vem do banco). **Quem:** sócio e
+  gerente por NÍVEL (`podeLancarNoRazao`, não é chave de `perms`), com a
+  PRÓPRIA senha e o motivo, e `canAccessClient`; ver é da equipe com acesso
+  ao cliente; o GET manda `podeLancar` pronto. **A depreciação** é linha
+  reta, mês a mês: o mês da entrada em uso conta inteiro, o da baixa não;
+  cada ano leva o que falta × os meses do ano ÷ a vida que falta (no último
+  ano dá exatamente o que sobrou); dentro do ano o acumulado até o mês k é
+  o valor do ano × k ÷ n, arredondado. MACRS, Section 179 e bônus NÃO se
+  calculam: o "valor da declaração" de cada ano substitui o da linha reta
+  naquele ano (duas fontes para o mesmo número é o que se evita). Lançar é
+  ALVO MENOS LANÇADO (estornos inclusive): dois cliques no mesmo mês dão
+  zero, mudar o cadastro entra como ajuste no lançamento seguinte, e o bem
+  com lançamento vivo DEPOIS da data fica de fora (`pulados`, o banco
+  recusa igual: `lancamento_posterior`) — mas o mês sem nada a lançar (já
+  lançado, antes do uso, coberto pela abertura) NÃO é pulado: a primeira
+  versão mandava "estornar" uma abertura, que não se estorna sozinha. A
+  rota RECALCULA e só lança se o total for o que a tela mostrou (409). **O
+  bem anterior ao sistema:** o custo entra como abertura (contra Opening
+  Balance Equity, que o Balanço compõe no Retained Earnings) ou a compra já
+  está no livro (`compra_tx_id`, na conta do bem, uma compra por bem — as
+  duas juntas é custo em dobro e é recusado); a acumulada do contador
+  anterior até um mês também é abertura. Abertura viva trava custo e datas;
+  qualquer lançamento vivo trava a conta do bem e a da acumulada
+  (`travasDoBem` = o que `editar_bem` recusa). **A baixa** lança o que
+  faltava até o mês ANTERIOR, tira o custo e a acumulada e manda o valor
+  contábil para a conta de ganho ou perda (o dinheiro da venda entra pelo
+  extrato, na mesma conta). Bloqueia a depreciação viva no mês da baixa ou
+  depois e a abertura DEPOIS da data — a abertura no mesmo mês não (o bem que
+  entrou e saiu no mês; a regra pura recusava, o banco não, e agora são a
+  mesma). **A conferência com o Balanço** (`conferirComOLivro`) usa o saldo
+  do Balanço MONTADO (`saldosNoBalanco` → `montarBalanco`), nunca uma soma
+  paralela: a conta da acumulada bate ao centavo; diferença na conta do bem
+  é compra sem cadastro (nunca deprecia) ou custo em dobro. **O plano de
+  contas leva o diário e os bens** ao renomear e mudar o grupo
+  (`plano-de-contas-edicao-funcao-v2.sql`), recusa desativar conta de bem
+  ativo e exige destino para apagar a que bem usa. Impressos: Fixed Asset
+  Register (numa data) e Journal (período), escapados por lista FECHADA de
+  interpolação. **Cada parte numa língua só**: o que IMPRIME e o que o
+  sistema GRAVA no livro saem em inglês, como o nome das contas e os
+  demonstrativos (o impresso pode ir ao contador do cliente) — o grupo do
+  cadastro e o tipo do lançamento têm rótulo próprio do impresso
+  (`CATEGORIA_NO_IMPRESSO`, `TIPO_NO_IMPRESSO`; os da tela seguem em
+  português), e os históricos automáticos são "Depreciation through MM/YYYY
+  (N assets)", "Opening balance: …", "Disposal: …", "Reversal of #N — …" e,
+  nos relatórios, "Journal #N — …". O que é só da tela (`.so-tela`: a
+  conferência com o Balanço, o pendente, o motivo e quem lançou) sai em
+  português. A primeira versão misturava: grupos e tipos em português no
+  impresso em inglês, e a conferência da tela com cabeçalho em inglês. A tela chama as mesmas funções da rota (`pedidoDoFormulario`,
+  `validarBem`, `cronograma`, `linhasDaBaixa`; `validarLancamento` com
+  `conferirMotivo: false` só na prévia, antes de o quadro pedir o motivo).
+  141 casos em `testes/depreciacao.mts` (varredura: a depreciação lançada
+  não abre diferença na conferência, 200 bens), 99 em `testes/razao.mts`
+  (varredura: o diário nunca mexe no caixa e o Balanço fecha), 27 em
+  `testes/bens-formulario.mts` (varredura: bem → formulário → pedido devolve
+  o mesmo bem, 500 bens; toda chave que a tela manda é lida pelo banco) e 41
+  em `testes/razao-impresso.mts` (separa o que imprime do que é só da tela e
+  confere a língua de cada um; sabotados de 8 jeitos); 23 conferências na
+  auditoria, sabotadas de 38 jeitos. As migrações foram testadas no PG 16 (ordem, segunda rodada,
+  privilégios, lançar e recusar, depreciação, estorno, baixa, edição,
+  exclusão, o plano de contas com o diário, duas sessões simultâneas, o
+  arquivo numa consulta só, nome de tabela ocupado e ordem errada). E no
+  build de produção, com o SQL de verdade no PG 16 atrás do PostgREST
+  simulado: 92 conferências nas rotas (os quatro perfis, a senha da própria
+  pessoa, lançar e recusar, a depreciação, o estorno, a baixa, a exclusão,
+  P&L, Balanço, Detalhe por conta, os dois impressos e a leitura do diário
+  que falha), 10 de concorrência e volume (dois cliques simultâneos na
+  depreciação; 1.400 linhas de diário com o teto de mil) e 26 nas telas,
+  inclusive no celular. Três defeitos saíram daí, nenhum visível lendo: o
+  plural ("3 bemns"), a coluna Situação colada na anterior e o período do
+  Diário que filtrava o impresso e não a lista.
 - **Todo relatório é clicável, e o detalhe é a MESMA conta, lida pelo MESMO
   leitor** (decisão do sócio, 12/2026: "todos os relatórios, TODOS,
   clicáveis"; `lib/relatorios-financeiro.ts` + `-servidor.ts`, rota
@@ -2449,6 +2555,14 @@ middleware.ts        controle de acesso por rota
   Latente (a carteira inteira tem perto de mil cadastros; achado em 12/2026,
   ao revisar os alertas). O conserto é `todasAsLinhas`, num commit próprio:
   o funil é usado por dezenas de rotas.
+- **Razão geral, o que ficou de fora de propósito:** o relatório **General
+  Ledger** completo (todas as contas, todos os movimentos, com saldo
+  corrido) — o diário e o Detalhe por conta cobrem o caso da depreciação, e o
+  GL é o passo seguinte; **trava de período** (não há data de fechamento no
+  sistema: o estorno e o lançamento manual mexem em ano já declarado, com
+  senha e motivo, como o resto do livro); e o **MACRS**, de propósito (o
+  valor da declaração por ano). O "Incluir lançamento" da Conciliação segue
+  sendo o lançamento MANUAL com banco (`manual-entry`), não o diário.
 - Avisos de lint `react-hooks/exhaustive-deps` e `no-img-element`: conhecidos,
   não bloqueiam.
 - **Consulta de faturas além do dia** (`lib/escopo-faturas.ts`,

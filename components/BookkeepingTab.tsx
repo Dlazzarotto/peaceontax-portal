@@ -8,6 +8,8 @@ import { posicionarLista, type PosicaoDaLista } from '@/lib/lista-flutuante'
 import { historicoDoPayee, avisoDeVariacao, type HistoricoDoPayee } from '@/lib/payee-contas'
 import { sugerirTexto } from '@/lib/regra-texto'
 import ReconcileTab from '@/components/ReconcileTab'
+import BensDoCliente from '@/components/BensDoCliente'
+import DiarioDoCliente from '@/components/DiarioDoCliente'
 import SeletorPeriodo from '@/components/SeletorPeriodo'
 import { periodoDoPreset, periodoValido, anoDe, type Periodo } from '@/lib/periodo-relatorio'
 import { dataDaFirma } from '@/lib/dia-da-firma'
@@ -26,7 +28,8 @@ const NOVA_CONTA = '__nova__'
 
 // As abas do livro. A aba vai para a URL (`vista`): é por ela que o Voltar de
 // um relatório devolve à aba Relatórios em vez da inicial (lib/url-da-tela.ts).
-const VISTAS = ['banking', 'register', 'statements', 'payees', 'rules', 'reports', 'reconcile'] as const
+// 'bens' e 'diario': o razão geral (lib/razao.ts) — lançamentos sem banco e a depreciação.
+const VISTAS = ['banking', 'register', 'statements', 'payees', 'rules', 'reports', 'reconcile', 'bens', 'diario'] as const
 type Vista = (typeof VISTAS)[number]
 const ehVista = (v: unknown): v is Vista => typeof v === 'string' && (VISTAS as readonly string[]).includes(v)
 
@@ -181,7 +184,7 @@ const STATUS_LABEL: Record<string,string> = {
   pending:'⏳ Em aberto', auto:'🤖 Auto', reviewed:'✅ Revisada', excluded:'🚫 Excluída',
 }
 
-export default function BookkeepingTab({ clientId }: Props) {
+export default function BookkeepingTab({ clientId, clientName }: Props) {
   const [txs, setTxs] = useState<Tx[]>([])
   // Contas que o payee escolhido já usou, por linha. É SUGESTÃO: nada é
   // gravado até alguém clicar. Some quando a linha ganha conta.
@@ -1252,6 +1255,8 @@ export default function BookkeepingTab({ clientId }: Props) {
     ['payees', '🏪 Payees'],
     ['rules', '⚙️ Regras'],
     ['reconcile', '✅ Conciliação'],
+    ['bens', '🏗️ Bens'],
+    ['diario', '📓 Diário'],
     ['reports', '📑 Relatórios'],
   ]
 
@@ -2009,6 +2014,9 @@ export default function BookkeepingTab({ clientId }: Props) {
       {view === 'reconcile' && (
         <ReconcileTab clientId={clientId} accounts={accounts} />
       )}
+
+      {view === 'bens' && <BensDoCliente clientId={clientId} clientName={clientName} />}
+      {view === 'diario' && <DiarioDoCliente clientId={clientId} clientName={clientName} />}
 
       {/* Modal: editar conta bancária */}
       {editAcc && (

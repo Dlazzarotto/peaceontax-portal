@@ -21,7 +21,7 @@ import {
   type ContaDoPlano,
 } from '@/lib/plano-de-contas'
 
-interface Cat { id: string; name: string; kind: string; active: boolean; usos?: number; regras?: number; form_1099?: string | null }
+interface Cat { id: string; name: string; kind: string; active: boolean; usos?: number; regras?: number; form_1099?: string | null; diario?: number; bens?: number; bensAtivos?: number }
 
 const COR: Record<string, string> = {
   income: '#1A6B4A', cogs: '#C06010', expense: '#2D3278', other_income: '#0A6A8A',
@@ -135,6 +135,8 @@ export default function ChartOfAccountsPage() {
   const desativar = (c: Cat) => {
     const recusa = recusaDaDesativacao(contaDe(c), c.usos || 0, c.regras || 0)
     if (recusa) { setMsg(`⚠️ ${recusa}`); return }
+    // Bem ativo nesta conta: a depreciação seguinte cairia numa conta inativa (a rota recusa igual)
+    if ((c.bensAtivos ?? 0) > 0) { setMsg(`⚠️ ${c.bensAtivos} bem(ns) do cadastro de bens usa(m) esta conta. Troque a conta no cadastro do bem antes de desativar.`); return }
     patch({ id: c.id, active: false })
   }
 
@@ -448,6 +450,8 @@ export default function ChartOfAccountsPage() {
                   <span style={{ fontSize: 12.5, color: '#6A7A9A', minWidth: 78, textAlign: 'right' as const }}>
                     {(c.usos ?? 0) > 0 ? `${c.usos} lanç.` : 'sem uso'}
                     {(c.regras ?? 0) > 0 ? ` · ${c.regras} regra(s)` : ''}
+                    {(c.diario ?? 0) > 0 ? ` · ${c.diario} no diário` : ''}
+                    {(c.bens ?? 0) > 0 ? ` · ${c.bens} bem(ns)` : ''}
                   </span>
                   {!migracao1099 && ehContaDeDespesa(c.kind) && (c.form_1099 ? (
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
