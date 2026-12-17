@@ -1643,6 +1643,77 @@ Vêm da seção 2 da especificação. Toda mudança de código precisa respeitá
   recusa a lista fixa e o limite no código da rota, recusa texto do banco
   cru nos quatro impressos, recusa tirar a plataforma do total e exige a nota
   da plataforma na linha. 61 casos em `testes/relatorio-1099.mts`.
+- **O W-9 do prestador se pede pela linha do 1099, por um link pessoal, e o
+  número fiscal é gravado CIFRADO** (decisão do sócio, 12/2026: "na tabela de
+  1099, um link para preencher uma W9 que também será gravada para futuros
+  lançamentos"; `lib/w9.ts`, `lib/w9-cripto.ts`, `lib/w9-prova.ts` e
+  `lib/w9-impresso.ts`, puros; `lib/w9-servidor.ts`; rotas
+  `/api/bookkeeping/w9` (e `/impresso`) e `/api/w9/link`, pública; telas
+  `/dashboard/w9` e `/portal/w9` (`components/W9DoPrestador.tsx`) e a página
+  pública `/w9` (`components/FormularioW9.tsx`); migração
+  `sql/w9-prestador-v1.sql`; variável `W9_CHAVE`). O W-9 é do CLIENTE pagador
+  e do prestador pela MESMA chave com que o 1099 junta as grafias
+  (`chaveDoPrestadorW9` = `chaveDoNome` do nome no livro — a auditoria confere
+  que é a mesma): "J RIVERA" e "J. Rivera" dividem o W-9, e o 1099 dos anos
+  seguintes o acha sem pedir de novo. **O link** é o desenho do aceite por
+  link: 32 bytes aleatórios no FRAGMENTO (`/w9?lang=xx#token`), o banco guarda
+  só o sha256, a rota pública é só POST e `linkDoW9` é a conferência de quem
+  chama (forma → impressão digital → cliente → W-9 já enviado por ESTE link →
+  `situacaoDoLinkW9`; a auditoria aceita `linkDoW9(` só ali). Vale 30 dias; um
+  link aberto por (cliente, prestador) — pedir de novo encerra o anterior — e
+  um W-9 por link (reabrir diz "já enviado"). **A assinatura segue o
+  Announcement 2026-20 do IRS** (12/2026; vale para W-9 a partir de
+  12/07/2026): quem assina é a pessoa da linha 1 ou quem pode por ela (a
+  página pede essa declaração), a assinatura se AUTENTICA (o link pessoal —
+  prova de acesso ao e-mail, como no DocuSign), é a ÚLTIMA entrada, e o
+  documento mostra que foi assinado eletronicamente (nome, data e hora,
+  declaração: `carimboDaAssinatura`, no fuso de Malden, com o IP). Nome
+  digitado sozinho não serve. A certificação usa o texto do formulário
+  (Announcement 98-27), e a rota confere o sha256 do texto que a página
+  mostrou (`shaDoTextoW9`): texto mudado no meio → 409, "recarregue".
+  **O número** vai cifrado em AES-256-GCM com `W9_CHAVE` (32 bytes em base64,
+  `openssl rand -base64 32`), com o cliente no AAD (`payee_w9|<clientId>`: o
+  cifrado copiado para a linha de outro cliente não abre) e a versão da chave
+  na linha (`W9_CHAVE_V2…V9` para trocar; o número novo usa a maior). Em
+  claro, só os quatro últimos (`tin_final`). **Sem a chave — ou com a chave
+  torta, e `problemaDaChaveDoW9` diz qual — nada se pede nem se grava, nunca
+  em claro "por enquanto"**; e chave perdida não tem volta (cofre fora da
+  Vercel). **Ver o número inteiro** é `podeRevelarW9`, por NÍVEL (sócio e
+  gerente; não é chave de `perms`), com a PRÓPRIA senha e o motivo; a trilha
+  (`payee_w9_views`: quem, quando, o motivo e se foi para a tela ou o
+  impresso) é gravada ANTES de decifrar, e trilha que falha não mostra o
+  número. Só `revelarTin` decifra; a tela esconde o número em 60 s; o
+  impresso com o número é POST (senha no corpo, nunca na URL), e o GET sai
+  mascarado e não decifra. `COLUNAS_DO_W9` não lê `tin_cifrado` (a auditoria
+  lê a lista inteira, em várias linhas, e recusa `*`) e `paraATela` não leva
+  o número. **Quem:** a equipe com `canAccessClient` pede e digita o papel; o
+  cliente empresa, pelo portal, vê mascarado, pede e encerra o pedido — e a
+  tela obedece `pode`, pronto do servidor. **Nada se apaga nem se edita:**
+  errado se ANULA com motivo (sócio e gerente, com senha), a service role só
+  altera as colunas da anulação e do encerramento (o resto e o delete dão
+  42501) e o anterior volta a valer (`w9Atual`, pelo instante da
+  assinatura). **No 1099**, a coluna W-9 lê `situacaoDosW9` em try/catch:
+  leitura que falha é "? not read" e o aviso diz que falhou — nunca "No W-9
+  on file", que é uma afirmação —; antes da migração (tabelas ausentes) o
+  1099 sai como era. A célula marca a corporação (em geral fora do 1099) e a
+  retenção reserva (24%). `validarTin` recusa o que nunca existe (SSN com
+  área 000 ou 666, grupo 00, série 0000; EIN com prefixo 00) e avisa o
+  improvável; **não** confere com o IRS se nome e número batem. O impresso
+  (`htmlDoW9`) recalcula o sha256 do documento: linha mudada no banco depois
+  de gravada sai "✗ DOES NOT MATCH". **De passagem, uma armadilha:**
+  `barraDoRelatorio` devolve `{ css, html }`, e interpolar o objeto inteiro
+  imprimiu "[object Object]" no lugar da barra — nenhuma leitura pegou, só o
+  teste no navegador; a auditoria recusa `${barraDoRelatorio(` em qualquer
+  arquivo. 217 casos em `testes/w9.mts` e 23 em `testes/w9-cripto.mts`; 20
+  conferências na auditoria, sabotadas de 37 jeitos; a migração no PG 16
+  (RLS, os privilégios por coluna); 93 conferências nas rotas e 26 nas telas,
+  no build de produção com o SQL de verdade atrás do PostgREST simulado (os
+  quatro perfis, o link, o cifrado com o AAD certo e o errado, o papel,
+  revelar, imprimir e anular com a trilha, a coluna do 1099 e a leitura que
+  falha, o celular). **Não testado daqui**: a `W9_CHAVE` de verdade na
+  Vercel, o Resend mandando o pedido, o TIN Matching do IRS (não ligado) e
+  os rótulos e a certificação comparados palavra a palavra com o PDF do IRS
+  (Rev. March 2024; o irs.gov não abre do container).
 - **Plano de contas: editar é UMA transação, e a conta que o código grava
   não muda** (`lib/plano-de-contas.ts`, `/api/bookkeeping/categories`, tela
   `/dashboard/accounts`, migrações `sql/plano-de-contas-edicao-v1.sql` e
@@ -2065,8 +2136,10 @@ Vêm da seção 2 da especificação. Toda mudança de código precisa respeitá
   descendente ou classe. A auditoria lê todo `<style>{…}</style>` (literal ou
   `const` do mesmo arquivo) e âncora perdida é FALHA.
 - **Todo impresso leva `META_RELATORIO` e `barraDoRelatorio`** (de
-  `lib/relatorio-barra.ts`). Sem o viewport o celular desenha a página a
-  ~980px e a barra sai do alcance. A barra tem Voltar (contextual), um
+  `lib/relatorio-barra.ts`). A barra é um objeto `{ css, html }`: o `css` vai no
+  `<style>` e o `html` no `<body>` — interpolada inteira, sai "[object Object]".
+  Sem o viewport o celular desenha a página a ~980px e a barra sai do
+  alcance. A barra tem Voltar (contextual), um
   destino FIXO (Dashboard, ou Meu portal no relatório do cliente) e
   Imprimir — o Voltar sozinho depende do histórico e de o navegador deixar
   fechar a aba.
@@ -2620,6 +2693,12 @@ middleware.ts        controle de acesso por rota
   Latente (a carteira inteira tem perto de mil cadastros; achado em 12/2026,
   ao revisar os alertas). O conserto é `todasAsLinhas`, num commit próprio:
   o funil é usado por dezenas de rotas.
+- **W-9, o que ficou para depois:** conferir nome e número com o IRS (TIN
+  Matching, no e-Services, com cadastro da firma) antes de enviar o 1099; o
+  selo do W-9 na lista de Payees (hoje a situação aparece no 1099 e na tela do
+  prestador); o envio do 1099 ao IRS (e-file) a partir do W-9 guardado; e a
+  comparação palavra a palavra da página com o PDF oficial do IRS — mudou o
+  texto da certificação, muda o sha e o link aberto pede para recarregar.
 - **Razão geral, o que ficou de fora de propósito:** o relatório **General
   Ledger** completo (todas as contas, todos os movimentos, com saldo
   corrido) — o diário e o Detalhe por conta cobrem o caso da depreciação, e o
