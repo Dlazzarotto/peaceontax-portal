@@ -54,6 +54,9 @@ export const DEPENDE_DE = {
   // plano, a primeira conta renomeada deixaria linhas do diario com o nome velho.
   'sql/plano-de-contas-edicao-funcao-v2.sql': ['sql/plano-de-contas-edicao-funcao-v1.sql', 'sql/razao-geral-v1.sql'],
   'sql/razao-geral-funcao-v1.sql':            ['sql/razao-geral-v1.sql', 'sql/plano-de-contas-edicao-funcao-v2.sql'],
+  // O W-9 preenchido pelo pagador troca os CHECKs e acrescenta a coluna nas
+  // tabelas da v1: sem elas, para logo no inicio.
+  'sql/w9-prestador-v2.sql':                  ['sql/w9-prestador-v1.sql'],
 }
 
 /**

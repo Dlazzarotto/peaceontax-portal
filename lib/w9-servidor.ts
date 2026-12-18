@@ -2,36 +2,37 @@
 //
 // As regras moram em lib/w9.ts (puro, com teste), a prova em lib/w9-prova.ts
 // e a cifra em lib/w9-cripto.ts. Aqui fica só o que fala com o banco:
-//   * criar o link (a equipe ou o cliente pede o W-9 de um prestador);
-//   * RESOLVER o link (`linkDoW9`: a conferência de QUEM CHAMA da rota
-//     pública /api/w9/link — ali não há sessão, quem identifica é o link);
-//   * gravar o W-9 (do link ou do papel), sempre com o número CIFRADO;
+//   * gravar o W-9 que o pagador preencheu (a equipe, ou o cliente empresa
+//     pelo portal), sempre com o número CIFRADO;
 //   * ler o que vale de cada prestador (o 1099 e a tela);
 //   * mostrar o número inteiro, com a trilha ANTES (`revelarTin`);
 //   * anular um W-9 errado, com motivo.
 //
 // Antes da migração (sql/w9-prestador-v1.sql) as tabelas não existem: quem
 // lê recebe `null` (o 1099 sai como antes, sem a coluna), quem grava recebe
-// `FaltaMigracaoDoW9`. Leitura que falha por outro motivo LANÇA: "sem W-9"
-// dito por uma leitura que falhou mandaria pedir de novo o que já está lá.
+// `FaltaMigracaoDoW9`. Salvar pede também a sql/w9-prestador-v2.sql (a origem
+// 'cliente', o `user_id` e o W-9 que ainda não voltou assinado): sem ela,
+// `FaltaMigracaoDoW9Portal`. Leitura que falha por outro motivo LANÇA: "sem
+// W-9" dito por uma leitura que falhou mandaria preencher de novo o que já
+// está lá.
 
 import {
-  chaveDoPrestadorW9, situacaoDoLinkW9, w9sAtuaisPorChave, MOTIVO_RECEBIDO, MOTIVO_SUBSTITUIDO,
-  VERSAO_DO_TEXTO_W9, finalDoTin, tinFormatado, type DadosDoW9, type SituacaoDoLinkW9, type TipoDeTin,
+  chaveDoPrestadorW9, w9sAtuaisPorChave, VERSAO_DO_TEXTO_W9, MIGRACAO_DO_W9, MIGRACAO_DO_W9_PORTAL,
+  finalDoTin, tinFormatado, type DadosDoW9, type TipoDeTin,
 } from '@/lib/w9'
-import { gerarToken, tokenBemFormado, shaDoToken, expiraEmW9, shaDoTextoW9, shaDoDocumentoW9 } from '@/lib/w9-prova'
+import { shaDoTextoW9, shaDoDocumentoW9 } from '@/lib/w9-prova'
 import { cifrarTin, decifrarTin } from '@/lib/w9-cripto'
+import { colunaAusente } from '@/lib/caixa-firma'
 import { todasAsLinhas } from '@/lib/paginar'
 
-export const MIGRACAO_W9 = 'Falta rodar sql/w9-prestador-v1.sql no Supabase: o W-9 ainda não está disponível.'
+export const MIGRACAO_W9 = `Falta rodar ${MIGRACAO_DO_W9} no Supabase: o W-9 ainda não está disponível.`
+export const MIGRACAO_W9_PORTAL = `Falta rodar ${MIGRACAO_DO_W9_PORTAL} no Supabase: dá para preencher e imprimir o W-9, mas ainda não para salvar.`
 
 export class FaltaMigracaoDoW9 extends Error {
   constructor() { super(MIGRACAO_W9) }
 }
-
-/** O W-9 deste link já chegou (o índice único de payee_w9.link_id recusou o segundo). */
-export class W9JaRecebido extends Error {
-  constructor() { super('Este link já trouxe um W-9.') }
+export class FaltaMigracaoDoW9Portal extends Error {
+  constructor() { super(MIGRACAO_W9_PORTAL) }
 }
 
 /**
@@ -44,57 +45,63 @@ export function semTabelaDoW9(e: any): boolean {
   return code === '42P01' || code === 'PGRST205' || /does not exist|could not find the table/i.test(m)
 }
 
-const falhou = (e: any, oQue: string) => (semTabelaDoW9(e) ? new FaltaMigracaoDoW9() : new Error(`${oQue}: ${e?.message || e}`))
+/**
+ * A recusa é "a v2 ainda não rodou"? A coluna `user_id` que o PostgREST não
+ * conhece, ou um dos dois CHECKs que a v2 troca (a origem 'cliente' e o W-9
+ * sem a data do papel). Outro 23514 — o tamanho do código, a classificação —
+ * é defeito do pedido e não pode virar "falta a migração".
+ */
+export function semMigracaoDoPortal(e: any): boolean {
+  if (colunaAusente(e) === 'user_id') return true
+  return String(e?.code || '') === '23514' && /payee_w9_(origem|quem)_ck/.test(String(e?.message || ''))
+}
 
-/** O que se lê do W-9 para a tela e o 1099: tudo, MENOS o número cifrado. */
+const falhou = (e: any, oQue: string) => (semTabelaDoW9(e) ? new FaltaMigracaoDoW9()
+  : semMigracaoDoPortal(e) ? new FaltaMigracaoDoW9Portal() : new Error(`${oQue}: ${e?.message || e}`))
+
+/**
+ * O que se lê do W-9 para a tela e o 1099: tudo, MENOS o número cifrado. Sem
+ * `user_id` de propósito: antes da v2 a coluna não existe, e a leitura do
+ * 1099 falharia inteira por causa dela (a origem 'cliente' já diz que foi o
+ * portal).
+ */
 export const COLUNAS_DO_W9 = 'id, criado_em, client_id, chave_prestador, prestador, origem, link_id, staff_id, nome, nome_empresa, '
   + 'classificacao, llc_tipo, outra_classificacao, socios_estrangeiros, codigo_isencao, codigo_fatca, endereco, '
   + 'cidade_estado_cep, numeros_conta, tin_tipo, tin_final, retencao_backup, assinatura, assinado_em, data_do_papel, '
   + 'papel_assinado, ip, texto_versao, anulado_em, anulado_por, motivo_anulacao'
-const COLUNAS_DO_LINK = 'id, criado_em, client_id, chave_prestador, prestador, email, expira_em, criado_por, encerrado_em, motivo_encerramento'
 
 /**
- * A migração rodou? Uma leitura de uma linha (GET: a resposta HEAD não traz o
- * corpo do erro, e sem ele não se distingue "a tabela não existe" de outra
- * falha).
+ * Dá para SALVAR? As duas migrações rodaram: a tabela existe (v1) e tem a
+ * coluna `user_id` (v2). Uma leitura de uma linha (GET: a resposta HEAD não
+ * traz o corpo do erro, e sem ele não se distingue "falta a coluna" de outra
+ * falha). Outra falha LANÇA.
  */
-export async function w9Disponivel(db: any): Promise<boolean> {
-  const { error } = await db.from('payee_w9').select('id').limit(1)
-  if (!error) return true
-  if (semTabelaDoW9(error)) return false
+export async function salvarW9Disponivel(db: any): Promise<{ ok: true } | { ok: false; motivo: string }> {
+  const { error } = await db.from('payee_w9').select('id, user_id').limit(1)
+  if (!error) return { ok: true }
+  if (semTabelaDoW9(error)) return { ok: false, motivo: MIGRACAO_W9 }
+  if (colunaAusente(error) === 'user_id') return { ok: false, motivo: MIGRACAO_W9_PORTAL }
   throw new Error(`W-9: ${error.message}`)
 }
 
 /**
- * O W-9 que vale e o link aberto de cada prestador do cliente — o que o 1099
- * mostra. `null` = a migração ainda não rodou. Lê em páginas (o PostgREST
- * corta em mil) e sem o número cifrado.
+ * O W-9 que vale de cada prestador do cliente — o que o 1099 mostra. `null` =
+ * a migração ainda não rodou. Lê em páginas (o PostgREST corta em mil) e sem
+ * o número cifrado.
  */
-export async function situacaoDosW9(db: any, clientId: string): Promise<{
-  atuais: Map<string, any>
-  links: Map<string, any>
-} | null> {
+export async function situacaoDosW9(db: any, clientId: string): Promise<{ atuais: Map<string, any> } | null> {
   const { data: registros, error } = await todasAsLinhas(() => db.from('payee_w9').select(COLUNAS_DO_W9).eq('client_id', clientId))
   if (error) {
     if (semTabelaDoW9(error)) return null
     throw new Error(`W-9 do cliente: ${error.message}`)
   }
-  const { data: abertos, error: eLinks } = await todasAsLinhas(() => db.from('payee_w9_links').select(COLUNAS_DO_LINK)
-    .eq('client_id', clientId).is('encerrado_em', null))
-  if (eLinks) {
-    if (semTabelaDoW9(eLinks)) return null
-    throw new Error(`Links do W-9: ${eLinks.message}`)
-  }
-  const links = new Map<string, any>()
-  for (const l of abertos as any[]) links.set(String(l.chave_prestador), l)
-  return { atuais: w9sAtuaisPorChave(registros as any[]), links }
+  return { atuais: w9sAtuaisPorChave(registros as any[]) }
 }
 
-/** Tudo de UM prestador do cliente: os W-9 (o mais novo primeiro) e os links. */
+/** Tudo de UM prestador do cliente: os W-9, o mais novo primeiro. `null` = a migração ainda não rodou. */
 export async function historicoDoPrestador(db: any, clientId: string, prestador: string): Promise<{
   chave: string
   registros: any[]
-  links: any[]
 } | null> {
   const chave = chaveDoPrestadorW9(prestador)
   const { data: registros, error } = await db.from('payee_w9').select(COLUNAS_DO_W9)
@@ -103,112 +110,29 @@ export async function historicoDoPrestador(db: any, clientId: string, prestador:
     if (semTabelaDoW9(error)) return null
     throw new Error(`W-9 do prestador: ${error.message}`)
   }
-  const { data: links, error: eLinks } = await db.from('payee_w9_links').select(COLUNAS_DO_LINK)
-    .eq('client_id', clientId).eq('chave_prestador', chave).order('criado_em', { ascending: false }).limit(50)
-  if (eLinks) {
-    if (semTabelaDoW9(eLinks)) return null
-    throw new Error(`Links do W-9: ${eLinks.message}`)
-  }
-  return { chave, registros: registros || [], links: links || [] }
+  return { chave, registros: registros || [] }
 }
 
 /**
- * O link novo de UM prestador do cliente. Encerra ANTES o aberto dele — o
- * banco só admite um aberto por prestador (índice único parcial), então dois
- * pedidos ao mesmo tempo não deixam dois links valendo: o segundo recebe
- * 23505. Grava a impressão digital, nunca o token; devolve o token, que só
- * existe aqui e no e-mail (ou na tela de quem pediu, para copiar). Falhou →
- * LANÇA: sem o link gravado, o e-mail levaria uma chave que não abre nada.
- */
-export async function criarLinkDoW9(db: any, p: {
-  clientId: string
-  prestador: string
-  email: string | null
-  por: string | null
-  agora?: Date
-}): Promise<{ token: string; id: string; expiraEm: string }> {
-  const agora = p.agora || new Date()
-  const chave = chaveDoPrestadorW9(p.prestador)
-  const prestador = String(p.prestador || '').replace(/\s+/g, ' ').trim()
-  if (!chave || !prestador) throw new Error('Prestador sem nome: o W-9 é pedido pelo nome que está no livro.')
-  const { error: eFecha } = await db.from('payee_w9_links')
-    .update({ encerrado_em: agora.toISOString(), motivo_encerramento: MOTIVO_SUBSTITUIDO })
-    .eq('client_id', p.clientId).eq('chave_prestador', chave).is('encerrado_em', null)
-  if (eFecha) throw falhou(eFecha, 'O link anterior não foi encerrado')
-  const token = gerarToken()
-  const expira = expiraEmW9(agora)
-  const { data, error } = await db.from('payee_w9_links').insert({
-    client_id: p.clientId, chave_prestador: chave, prestador, email: p.email,
-    token_sha256: shaDoToken(token), expira_em: expira, criado_por: p.por,
-  }).select('id').single()
-  if (error) {
-    if (String(error.code) === '23505') throw new Error('Outro pedido deste W-9 acabou de acontecer. Atualize a tela antes de pedir de novo.')
-    throw falhou(error, 'O link não foi criado')
-  }
-  return { token, id: data.id, expiraEm: expira }
-}
-
-/** Encerra o link aberto do prestador (a equipe desistiu do pedido, ou o mandou ao endereço errado). */
-export async function encerrarLinkDoW9(db: any, p: { clientId: string; prestador: string; motivo: string; agora?: Date }): Promise<number> {
-  const chave = chaveDoPrestadorW9(p.prestador)
-  const { data, error } = await db.from('payee_w9_links')
-    .update({ encerrado_em: (p.agora || new Date()).toISOString(), motivo_encerramento: p.motivo })
-    .eq('client_id', p.clientId).eq('chave_prestador', chave).is('encerrado_em', null).select('id')
-  if (error) throw falhou(error, 'O link não foi encerrado')
-  return (data || []).length
-}
-
-export type LinkDoW9Resolvido =
-  | { situacao: Exclude<SituacaoDoLinkW9, 'valido'>; cliente: any | null }
-  | { situacao: 'valido'; link: { id: string; client_id: string; chave_prestador: string; prestador: string; email: string | null; expira_em: string }; cliente: any }
-
-/**
- * QUEM CHAMA a rota pública: o token do link, nesta ordem —
- *   1. a FORMA, antes de ir ao banco (lixo não vira consulta);
- *   2. a busca pela IMPRESSÃO DIGITAL (o banco não tem o token);
- *   3. o cliente do link tem de existir;
- *   4. a situação: já trouxe um W-9, encerrado ou vencido.
- * Leitura que falha LANÇA: "link inexistente" mandaria o prestador pedir
- * outro sem motivo.
- */
-export async function linkDoW9(db: any, token: unknown, agora: Date = new Date()): Promise<LinkDoW9Resolvido> {
-  if (!tokenBemFormado(token)) return { situacao: 'inexistente', cliente: null }
-  const { data: link, error } = await db.from('payee_w9_links').select(COLUNAS_DO_LINK)
-    .eq('token_sha256', shaDoToken(token)).maybeSingle()
-  if (error) throw falhou(error, 'Link do W-9')
-  if (!link) return { situacao: 'inexistente', cliente: null }
-  const { data: cliente, error: eCli } = await db.from('clients').select('id, name, business_name').eq('id', link.client_id).maybeSingle()
-  if (eCli) throw new Error(`Cliente do link do W-9: ${eCli.message}`)
-  if (!cliente) return { situacao: 'inexistente', cliente: null }
-  const { data: jaTem, error: eJa } = await db.from('payee_w9').select('id').eq('link_id', link.id).limit(1)
-  if (eJa) throw falhou(eJa, 'W-9 do link')
-  const situacao = situacaoDoLinkW9(link, agora, (jaTem || []).length > 0)
-  if (situacao !== 'valido') return { situacao, cliente }
-  return { situacao, link, cliente }
-}
-
-/**
- * Grava o W-9: o número vai CIFRADO (sem a chave na Vercel, `cifrarTin`
- * recusa — nunca em claro "por enquanto"), com os 4 últimos dígitos, a
- * versão e o sha256 do texto e o sha256 do documento. Pelo link, o link se
- * encerra DEPOIS ("w9 recebido"); se o encerramento falhar, o índice único
- * de `link_id` já impede o segundo W-9 pelo mesmo link.
+ * Grava o W-9 que o pagador preencheu: o número vai CIFRADO (sem a chave na
+ * Vercel, `cifrarTin` recusa — nunca em claro "por enquanto"), com os 4
+ * últimos dígitos, a versão e o sha256 do texto do formulário e o sha256 do
+ * documento. QUEM salvou vem da sessão, nunca do corpo: a equipe (`staff_id`)
+ * ou o cliente pelo portal (`user_id`). A data do papel só existe se o papel
+ * voltou assinado (a validação garante).
  */
 export async function gravarW9(db: any, p: {
   clientId: string
   prestador: string
-  origem: 'link' | 'equipe'
-  linkId?: string | null
+  origem: 'equipe' | 'cliente'
   staffId?: string | null
+  userId?: string | null
   dados: DadosDoW9
-  assinatura?: string | null
-  dataDoPapel?: string | null
-  papelAssinado?: boolean | null
+  papelAssinado: boolean
+  dataDoPapel: string | null
   ip?: string | null
   navegador?: string | null
-  agora?: Date
 }): Promise<{ id: string; documentoSha: string }> {
-  const agora = p.agora || new Date()
   const d = p.dados
   const cifra = cifrarTin(d.tin, p.clientId)
   const vazio = (s: string) => (s ? s : null)
@@ -217,7 +141,7 @@ export async function gravarW9(db: any, p: {
     chave_prestador: chaveDoPrestadorW9(p.prestador),
     prestador: String(p.prestador || '').replace(/\s+/g, ' ').trim(),
     origem: p.origem,
-    link_id: p.origem === 'link' ? p.linkId : null,
+    link_id: null,
     staff_id: p.origem === 'equipe' ? p.staffId : null,
     nome: d.nome,
     nome_empresa: vazio(d.nomeEmpresa),
@@ -235,28 +159,21 @@ export async function gravarW9(db: any, p: {
     tin_chave_versao: cifra.versao,
     tin_final: finalDoTin(d.tin),
     retencao_backup: d.retencaoBackup,
-    assinatura: p.origem === 'link' ? p.assinatura : null,
-    assinado_em: p.origem === 'link' ? agora.toISOString() : null,
-    data_do_papel: p.origem === 'equipe' ? p.dataDoPapel : null,
-    papel_assinado: p.origem === 'equipe' ? (p.papelAssinado === true ? true : p.papelAssinado === false ? false : null) : null,
+    assinatura: null,
+    assinado_em: null,
+    data_do_papel: p.papelAssinado ? p.dataDoPapel : null,
+    papel_assinado: p.papelAssinado === true,
     ip: p.ip || null,
     navegador: p.navegador ? String(p.navegador).slice(0, 400) : null,
     texto_versao: VERSAO_DO_TEXTO_W9,
     texto_sha256: shaDoTextoW9(),
   }
+  // `user_id` só na linha do portal: antes da v2 a coluna não existe, e o
+  // PostgREST recusa a gravação inteira por uma coluna que ele não conhece.
+  if (p.origem === 'cliente') linha.user_id = p.userId
   linha.documento_sha256 = shaDoDocumentoW9(linha)
   const { data, error } = await db.from('payee_w9').insert(linha).select('id').single()
-  if (error) {
-    if (String(error.code) === '23505') throw new W9JaRecebido()
-    throw falhou(error, 'O W-9 não foi gravado')
-  }
-  if (p.origem === 'link' && p.linkId) {
-    const { error: eFecha } = await db.from('payee_w9_links')
-      .update({ encerrado_em: agora.toISOString(), motivo_encerramento: MOTIVO_RECEBIDO })
-      .eq('id', p.linkId).is('encerrado_em', null)
-    // O W-9 está gravado; o índice único de link_id segura o segundo envio.
-    if (eFecha) console.error('W-9: o link não foi encerrado depois do recebimento', p.linkId, eFecha.message)
-  }
+  if (error) throw falhou(error, 'O W-9 não foi gravado')
   return { id: data.id, documentoSha: linha.documento_sha256 }
 }
 
@@ -295,7 +212,7 @@ export async function w9ParaImprimir(db: any, id: string): Promise<any | null> {
   return data || null
 }
 
-/** Anula um W-9 errado (o prestador errado, o papel de outro), com motivo. Nunca apaga. */
+/** Anula um W-9 errado (o prestador errado, o número errado), com motivo. Nunca apaga. */
 export async function anularW9(db: any, p: { id: string; por: string; motivo: string; agora?: Date }): Promise<void> {
   const { data, error } = await db.from('payee_w9')
     .update({ anulado_em: (p.agora || new Date()).toISOString(), anulado_por: p.por, motivo_anulacao: String(p.motivo || '').trim() })

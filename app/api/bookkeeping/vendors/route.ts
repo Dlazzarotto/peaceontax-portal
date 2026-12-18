@@ -100,12 +100,10 @@ export async function GET(req: NextRequest) {
     try { w9 = await situacaoDosW9(db, clientId) } catch (e: any) { w9Falhou = String(e?.message || e) || 'erro desconhecido' }
   }
   const comW9 = !!w9 || !!w9Falhou
-  const agora = new Date()
   const situacaoW9 = (prestador: string) => {
     if (!w9) return null
     const chave = chaveDoPrestadorW9(prestador)
-    const lk = w9.links.get(chave)
-    return resumoDoW9({ atual: w9.atuais.get(chave) || null, link: lk ? { criado_em: lk.criado_em, expira_em: lk.expira_em } : null, agora })
+    return resumoDoW9({ atual: w9.atuais.get(chave) || null })
   }
 
   // O detalhe de cada linha: o período PEDIDO vai na URL (o 1099 converte de
@@ -129,16 +127,18 @@ export async function GET(req: NextRequest) {
     if (l.porCartao > 0) partes.push(`${money(l.porCartao)} by credit card not included (Form 1099-K)`)
     return partes.length ? `<div class="nota">${partes.join(' · ')}</div>` : ''
   }
-  // A célula "W-9": abre a tela do prestador (pedir o W-9 pelo link pessoal,
-  // registrar o de papel, imprimir). O portal abre a dele, sem o número inteiro.
+  // A célula "W-9": um link para a tela do prestador, onde o W-9 se preenche
+  // no modelo do IRS, se imprime e se salva (o portal abre a dele; o número
+  // inteiro de um W-9 guardado nunca vai ao portal). O convite a preencher só
+  // aparece na tela: no papel do 1099 ele não diz nada.
   const telaDoW9 = isClient ? '/portal/w9' : '/dashboard/w9'
   const celulaW9 = (l: Linha1099) => {
     if (!comW9) return ''
     const href = esc(`${telaDoW9}?${new URLSearchParams({ cliente: clientId, prestador: l.prestador })}`)
     const r = situacaoW9(l.prestador)
     if (!r) return `<td class="w9"><a class="det" href="${href}">? not read</a><div class="nota">the W-9 list could not be read</div></td>`
-    // O detalhe traz o nome que o PRESTADOR digitou no W-9: escapado.
-    return `<td class="w9 w9-${r.situacao}"><a class="det" href="${href}">${esc(r.curto)}</a>${r.detalhe ? `<div class="nota">${esc(r.detalhe)}</div>` : ''}${
+    // O detalhe traz o nome digitado no W-9: escapado.
+    return `<td class="w9 w9-${r.situacao}"><a class="det" href="${href}">${esc(r.curto)}</a>${r.detalhe ? `<div class="nota${r.situacao === 'falta' ? ' so-tela' : ''}">${esc(r.detalhe)}</div>` : ''}${
       r.notas.map(n => `<div class="nota">⚠️ ${esc(n)}</div>`).join('')}</td>`
   }
   const linhas1099 = (lista: Linha1099[], destaque: boolean) => lista.map(l => `<tr${destaque ? ' class="k1099"' : ''}>
@@ -158,10 +158,10 @@ export async function GET(req: NextRequest) {
       const motivo = !w9Falhou ? ''
         : isClient ? ' The W-9 list could not be read right now.' : ` The W-9 list could not be read (${esc(w9Falhou)}): the W-9 column shows “?”.`
       const falta = !w9Falhou && !isClient
-        ? `<div class="warn so-tela">A coluna W-9 (o link pessoal ao prestador e o W-9 de papel guardados) aparece depois de rodar a migração <b>${esc(MIGRACAO_DO_W9)}</b>.</div>` : ''
+        ? `<div class="warn so-tela">A coluna W-9 (o W-9 do prestador, no modelo do IRS, guardado no sistema) aparece depois de rodar a migração <b>${esc(MIGRACAO_DO_W9)}</b>.</div>` : ''
       return `<div class="warn">Collect Form W-9 from these payees and confirm the entity type.${motivo} ${excecao}</div>${falta}`
     }
-    const conta: Record<SituacaoDoPrestador, number> = { arquivado: 0, pedido: 0, vencido: 0, falta: 0 }
+    const conta: Record<SituacaoDoPrestador, number> = { assinado: 0, sem_assinatura: 0, falta: 0 }
     const vistos = new Set<string>()
     for (const l of apuracao.candidatos) {
       const chave = chaveDoPrestadorW9(l.prestador)
@@ -171,13 +171,13 @@ export async function GET(req: NextRequest) {
       if (r) conta[r.situacao]++
     }
     const n = vistos.size
-    const partes = [`${conta.arquivado} of ${n} payee${n === 1 ? '' : 's'} on file`]
-    if (conta.pedido) partes.push(`${conta.pedido} requested`)
-    if (conta.vencido) partes.push(`${conta.vencido} with an expired request`)
+    const partes = [`${conta.assinado + conta.sem_assinatura} of ${n} payee${n === 1 ? '' : 's'} on file`]
+    if (conta.sem_assinatura) partes.push(`${conta.sem_assinatura} not signed by the payee`)
     if (conta.falta) partes.push(`${conta.falta} missing`)
-    const pedir = conta.falta || conta.vencido
-      ? ' Open the W-9 column to request it by a personal link: the payee fills it out and signs online, and it stays on file for the next years.' : ''
-    return `<div class="warn">Form W-9: ${partes.join(' · ')}.${pedir} Confirm the entity type on each W-9. ${excecao}</div>`
+    const assinar = conta.sem_assinatura ? ' A W-9 the payee has not signed is not certified: have the payee sign the printed form and keep it.' : ''
+    const preencher = conta.falta
+      ? '<span class="so-tela"> Open the W-9 column to fill in the payee’s W-9 on the IRS form, print it for the payee to sign, and save it: it stays on file for the next years.</span>' : ''
+    return `<div class="warn">Form W-9: ${partes.join(' · ')}.${assinar}${preencher} Confirm the entity type on each W-9. ${excecao}</div>`
   })()
   const secao1099 = !apuracao ? '' : `
   <h3>1099 — calendar year ${apuracao.ano} · threshold ${dinheiroInteiro(apuracao.limite)} per payee and form</h3>
@@ -234,8 +234,8 @@ export async function GET(req: NextRequest) {
   a.det { color:inherit; text-decoration:none; border-bottom:1px dotted #777; }
   a.det:hover { border-bottom-style:solid; }
   td.w9 { min-width:150px; }
-  td.w9-arquivado a.det { color:#1a6b4a; }
-  td.w9-falta a.det, td.w9-vencido a.det { color:#8a4a08; }
+  td.w9-assinado a.det { color:#1a6b4a; }
+  td.w9-sem_assinatura a.det, td.w9-falta a.det { color:#8a4a08; }
   .dica { font-size:11.5px; color:#555; text-align:center; margin:-14px 0 14px; }
   /* No celular a tabela larga rola sozinha; a página não vai para o lado */
   .rolagem { overflow-x:auto; -webkit-overflow-scrolling:touch; }

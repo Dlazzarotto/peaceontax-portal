@@ -1,8 +1,13 @@
-// lib/w9.ts — o FORM W-9 do PRESTADOR: pedido por um link pessoal, assinado
-// eletronicamente e GUARDADO para os 1099 dos anos seguintes.
+// lib/w9.ts — o FORM W-9 do PRESTADOR, no modelo do IRS: o dono da empresa
+// (ou a equipe) preenche com os dados do prestador, imprime e SALVA. O W-9
+// fica guardado para os 1099 dos anos seguintes.
 //
-// Decisão do sócio (12/2026): "na tabela de 1099, um link para preencher uma
-// W-9 que também será gravada para futuros lançamentos".
+// Decisões do sócio (12/2026): "na tabela de 1099, um link para preencher uma
+// W-9 que também será gravada para futuros lançamentos" e, depois, "somente
+// abra um link para W-9, onde o dono da empresa terá que colocar os dados do
+// prestador de serviço no mesmo modelo do IRS; ele poderá imprimir e ao
+// salvar fica salvo no sistema". O pedido por link pessoal AO PRESTADOR (com
+// a assinatura eletrônica dele) saiu: a coluna W-9 do 1099 abre o formulário.
 //
 // DE QUEM É. O W-9 é do CLIENTE (quem paga e precisa emitir o 1099) e do
 // PRESTADOR, pela MESMA chave que o 1099 usa para juntar o prestador
@@ -12,25 +17,17 @@
 // junto e o W-9 deixa de casar — o relatório mostra "sem W-9", nunca o W-9
 // de outro.
 //
-// QUEM PREENCHE. O prestador, pelo link pessoal (`/w9#token`, o mesmo desenho
-// do aceite pelo link: o token vai depois do `#`, o banco guarda só a
-// impressão digital, 30 dias, um link aberto por prestador). Ou a equipe,
-// digitando o W-9 que o cliente entregou em papel (origem 'equipe').
-//
-// A ASSINATURA ELETRÔNICA segue o IRS:
-//   * Announcement 2026-20 (12/2026, vale para W-9 entregue a partir de
-//     12/07/2026): quem assina é a pessoa da linha 1 (ou quem pode assinar
-//     por ela); a assinatura autentica e confere o envio; é a ÚLTIMA entrada;
-//     e o formulário mostra que foi assinado eletronicamente — o nome, data e
-//     hora, e a declaração de que foi assinado assim. Nome digitado SOZINHO
-//     não vale, e por isso o carimbo (`carimboDaAssinatura`) sai no W-9
-//     guardado e no impresso.
-//   * Announcement 98-27: a declaração "under penalties of perjury" com o
-//     texto do formulário em papel (`CERTIFICACAO_W9`), e a cópia impressa
-//     para quando o IRS pedir.
-// Os textos são do Form W-9 Rev. March 2024, o vigente em 12/2026 (há um
-// rascunho de 06/2026). Mudou a redação, muda `VERSAO_DO_TEXTO_W9` — o W-9
-// guarda a versão e o sha256 do texto que a pessoa viu.
+// QUEM PREENCHE E QUEM CERTIFICA. Quem digita é o pagador: o cliente empresa
+// pelo portal (origem 'cliente') ou a equipe (origem 'equipe'). Quem
+// CERTIFICA é o prestador, assinando o papel impresso — o pagador não
+// certifica por ele. Por isso o formulário impresso sai com a Parte II
+// (`CERTIFICACAO_W9`, nas palavras do formulário oficial) e a linha da
+// assinatura em branco, e a gravação diz se o papel já voltou assinado
+// (`papelAssinado`, com a data). O IRS aceita formulário SUBSTITUTO
+// "substantially similar" ao oficial, com a certificação nas mesmas palavras
+// (Instructions for the Requester of Form W-9). Os textos são do Form W-9
+// Rev. March 2024; mudou a redação, muda `VERSAO_DO_TEXTO_W9` — o W-9 guarda
+// a versão e o sha256 do texto que saiu no formulário.
 //
 // O NÚMERO (SSN/EIN) nunca fica em claro: lib/w9-cripto.ts cifra, e só os 4
 // últimos dígitos ficam legíveis. Aqui só se CONFERE a forma: o IRS não
@@ -40,8 +37,8 @@
 // ITIN fora das faixas, todos os dígitos iguais) — recusar um número novo
 // que o IRS passou a emitir seria pior que avisar.
 //
-// Sem import do node: a página pública e a tela da equipe usam este módulo.
-// O sha256 e o token moram em lib/w9-prova.ts.
+// Sem import do node: a tela (portal e equipe) usa este módulo. O sha256
+// mora em lib/w9-prova.ts e o desenho do formulário em lib/w9-impresso.ts.
 
 import { chaveDoNome } from './import-clientes.ts'
 import { instante } from './dia-da-firma.ts'
@@ -56,10 +53,11 @@ export function idiomaDoW9(x: unknown): Idioma {
 // ── O formulário ───────────────────────────────────────────────────────────
 
 export const REVISAO_DO_W9 = 'Rev. March 2024'
-/** Mudou qualquer texto que a pessoa assina, muda a versão. */
-export const VERSAO_DO_TEXTO_W9 = 'w9-2024-03/1'
-export const VALIDADE_DO_LINK_W9_DIAS = 30
+/** Mudou qualquer texto que sai no formulário (a Parte II e o que vem com ela), muda a versão. */
+export const VERSAO_DO_TEXTO_W9 = 'w9-2024-03/2'
 export const MIGRACAO_DO_W9 = 'sql/w9-prestador-v1.sql'
+/** A que deixa o CLIENTE salvar pelo portal (origem 'cliente', `user_id`). */
+export const MIGRACAO_DO_W9_PORTAL = 'sql/w9-prestador-v2.sql'
 
 /** Linha 3a: as sete caixas. A MESMA lista está no CHECK da migração. */
 export const CLASSIFICACOES = ['individual', 'c_corp', 's_corp', 'partnership', 'trust_estate', 'llc', 'outra'] as const
@@ -78,34 +76,48 @@ export const ROTULO_DA_CLASSIFICACAO: Record<Classificacao, string> = {
   outra: 'Other (see instructions)',
 }
 
-/** Os rótulos do formulário, em inglês, como no papel. */
+/**
+ * Os textos do formulário, em inglês, como no papel (Form W-9 Rev. March
+ * 2024). Onde o oficial manda às instruções da página 3 ("later", "below"),
+ * aqui se manda às instruções do IRS — o formulário substituto não as traz.
+ */
 export const ROTULOS_W9 = {
-  titulo: 'Form W-9 — Request for Taxpayer Identification Number and Certification',
+  revisao: '(Rev. March 2024)',
+  departamento: 'Department of the Treasury Internal Revenue Service',
+  titulo: 'Request for Taxpayer Identification Number and Certification',
+  instrucoes: 'Go to www.irs.gov/FormW9 for instructions and the latest information.',
+  entregue: 'Give form to the requester. Do not send to the IRS.',
+  substituto: 'Substitute Form W-9, substantially similar to the official IRS Form W-9 (Rev. March 2024), with the certification in the same words.',
   linha1: '1 Name of entity/individual. An entry is required. (For a sole proprietor or disregarded entity, enter the owner’s name on line 1, and enter the business/disregarded entity’s name on line 2.)',
   linha2: '2 Business name/disregarded entity name, if different from above.',
   linha3a: '3a Check the appropriate box for federal tax classification of the entity/individual whose name is entered on line 1. Check only one of the following seven boxes.',
   llc: 'LLC. Enter the tax classification (C = C corporation, S = S corporation, P = Partnership)',
   notaLlc: 'Note: Check the “LLC” box above and, in the entry space, enter the appropriate code (C, S, or P) for the tax classification of the LLC, unless it is a disregarded entity. A disregarded entity should instead check the appropriate box for the tax classification of its owner.',
   outra: 'Other (see instructions)',
-  linha3b: '3b If on line 3a you checked “Partnership” or “Trust/estate,” or checked “LLC” and entered “P” as its tax classification, and you are providing this form to a partnership, trust, or estate in which you have an ownership interest, check this box if you have any foreign partners, owners, or beneficiaries.',
-  linha4: '4 Exemptions (codes apply only to certain entities, not individuals):',
+  linha3b: '3b If on line 3a you checked “Partnership” or “Trust/estate,” or checked “LLC” and entered “P” as its tax classification, and you are providing this form to a partnership, trust, or estate in which you have an ownership interest, check this box if you have any foreign partners, owners, or beneficiaries. See instructions.',
+  linha4: '4 Exemptions (codes apply only to certain entities, not individuals; see instructions):',
   isencao: 'Exempt payee code (if any)',
   fatca: 'Exemption from Foreign Account Tax Compliance Act (FATCA) reporting code (if any)',
   fatcaNota: '(Applies to accounts maintained outside the United States.)',
-  linha5: '5 Address (number, street, and apt. or suite no.)',
+  linha5: '5 Address (number, street, and apt. or suite no.). See instructions.',
   linha6: '6 City, state, and ZIP code',
   linha7: '7 List account number(s) here (optional)',
   solicitante: 'Requester’s name and address (optional)',
-  parte1: 'Part I — Taxpayer Identification Number (TIN)',
-  parte1Texto: 'Enter your TIN in the appropriate box. The TIN provided must match the name given on line 1 to avoid backup withholding. For individuals, this is generally your social security number (SSN). However, for a resident alien, sole proprietor, or disregarded entity, see the instructions for Part I. For other entities, it is your employer identification number (EIN).',
+  parte1: 'Part I',
+  parte1Titulo: 'Taxpayer Identification Number (TIN)',
+  parte1Texto: 'Enter your TIN in the appropriate box. The TIN provided must match the name given on line 1 to avoid backup withholding. For individuals, this is generally your social security number (SSN). However, for a resident alien, sole proprietor, or disregarded entity, see the instructions for Part I. For other entities, it is your employer identification number (EIN). If you do not have a number, see How to get a TIN in the instructions.',
+  parte1Nota: 'Note: If the account is in more than one name, see the instructions for line 1. See also What Name and Number To Give the Requester for guidelines on whose number to enter.',
   ssn: 'Social security number',
+  ou: 'or',
   ein: 'Employer identification number',
-  parte2: 'Part II — Certification',
-  assine: 'Sign Here — Signature of U.S. person',
+  parte2: 'Part II',
+  parte2Titulo: 'Certification',
+  assineAqui: 'Sign Here',
+  assinatura: 'Signature of U.S. person',
   data: 'Date',
 } as const
 
-/** Parte II, como no formulário em papel (Announcement 98-27). */
+/** Parte II, nas palavras do formulário oficial (o substituto tem de repetir a certificação). */
 export const CERTIFICACAO_W9 = [
   'Under penalties of perjury, I certify that:',
   '1. The number shown on this form is my correct taxpayer identification number (or I am waiting for a number to be issued to me); and',
@@ -118,49 +130,43 @@ export const INSTRUCOES_DA_CERTIFICACAO = 'Certification instructions. You must 
 
 export const DEFINICAO_DE_PESSOA_DOS_EUA = 'Definition of a U.S. person. For federal tax purposes, you are considered a U.S. person if you are: an individual who is a U.S. citizen or U.S. resident alien; a partnership, corporation, company, or association created or organized in the United States or under the laws of the United States; an estate (other than a foreign estate); or a domestic trust (as defined in Regulations section 301.7701-7).'
 
-/** O que a pessoa declara ao assinar no link (Announcement 2026-20 e E-SIGN). */
-export const DECLARACAO_ELETRONICA = 'Electronic signature. By typing my name below and selecting “Sign and submit”, I sign this Form W-9 electronically, under penalties of perjury, and agree that my electronic signature has the same effect as a handwritten signature (E-SIGN Act, 15 U.S.C. 7001; Massachusetts Uniform Electronic Transactions Act, M.G.L. c. 110G). I am the person named on line 1, or I am authorized to sign this form on its behalf. My signature is the last entry of this form.'
-
-/** O texto exato que se assina: é dele que se tira o sha256 (lib/w9-prova.ts). */
+/** O texto que sai no formulário para o prestador assinar: é dele que se tira o sha256 (lib/w9-prova.ts). */
 export function textoAssinadoDoW9(): string {
-  return [CERTIFICACAO_W9, INSTRUCOES_DA_CERTIFICACAO, DEFINICAO_DE_PESSOA_DOS_EUA, DECLARACAO_ELETRONICA].join('\n\n')
+  return [CERTIFICACAO_W9, INSTRUCOES_DA_CERTIFICACAO, DEFINICAO_DE_PESSOA_DOS_EUA].join('\n\n')
 }
 
-/** Resumo informativo da Parte II. Vale o texto em inglês. */
+/** Resumo informativo da Parte II, para quem preenche. Vale o texto em inglês. */
 export const RESUMO_DA_CERTIFICACAO: Record<Idioma, string> = {
-  en: '',
-  pt: 'Resumo informativo (vale o texto em inglês): você declara, sob pena de perjúrio, que (1) o número informado é o seu número fiscal correto; (2) você não está sujeito à retenção reserva (backup withholding) — se o IRS avisou que está, marque a caixa da retenção; (3) você é cidadão ou residente dos EUA, ou entidade americana; e (4) o código FATCA, se houver, está correto.',
-  es: 'Resumen informativo (vale el texto en inglés): usted declara, bajo pena de perjurio, que (1) el número indicado es su número de identificación fiscal correcto; (2) no está sujeto a la retención adicional (backup withholding) — si el IRS le avisó que lo está, marque la casilla de retención; (3) es ciudadano o residente de EE. UU., o una entidad estadounidense; y (4) el código FATCA, si lo hay, es correcto.',
+  en: 'The payee certifies Part II by signing the printed form: the requester cannot sign it for the payee.',
+  pt: 'Resumo informativo (vale o texto em inglês): ao assinar, o prestador declara, sob pena de perjúrio, que (1) o número informado é o número fiscal correto dele; (2) ele não está sujeito à retenção reserva (backup withholding) — se o IRS avisou que está, o item 2 é riscado; (3) ele é cidadão ou residente dos EUA, ou entidade americana; e (4) o código FATCA, se houver, está correto. Quem assina é o prestador, no papel impresso: o pagador não assina por ele.',
+  es: 'Resumen informativo (vale el texto en inglés): al firmar, el proveedor declara, bajo pena de perjurio, que (1) el número indicado es su número de identificación fiscal correcto; (2) no está sujeto a la retención adicional (backup withholding) — si el IRS le avisó que lo está, se tacha el punto 2; (3) es ciudadano o residente de EE. UU., o una entidad estadounidense; y (4) el código FATCA, si lo hay, es correcto. Quien firma es el proveedor, en el papel impreso: el pagador no firma por él.',
 }
 
 /** A ajuda de cada campo, na língua de quem preenche (o rótulo fica em inglês, como no papel). */
 export const AJUDA_W9: Record<Idioma, Record<string, string>> = {
   en: {
-    linha1: 'Your name as shown on your income tax return. A sole proprietor or single-member LLC: the owner’s name here and the business name on line 2.',
+    linha1: 'The payee’s name as shown on the payee’s income tax return. Sole proprietor or single-member LLC: the owner’s name here and the business name on line 2.',
     linha2: 'Only if the business name is different from line 1.',
-    linha3a: 'A single-member LLC that is disregarded checks the box of its owner (usually “Individual/sole proprietor”).',
+    linha3a: 'A single-member LLC that is disregarded checks the box of its owner (usually “Individual/sole proprietor”). If unsure, ask the payee.',
     linha4: 'Most people and small businesses leave both codes blank.',
-    tin: 'Individuals and sole proprietors: SSN or ITIN (or the business EIN). Corporations, partnerships and LLCs taxed as such: EIN.',
-    retencao: 'Check ONLY if the IRS notified you that you are currently subject to backup withholding. This crosses out item 2.',
-    assinatura: 'Type your full name. This is your signature.',
+    tin: 'Individuals and sole proprietors: SSN or ITIN (or the business EIN). Corporations, partnerships and LLCs taxed as such: EIN. The number must belong to the name on line 1.',
+    retencao: 'Check ONLY if the IRS notified the payee that the payee is currently subject to backup withholding. This crosses out item 2.',
   },
   pt: {
-    linha1: 'Seu nome como aparece na declaração de imposto. Empresa individual ou LLC de um sócio só: o nome do dono aqui e o da empresa na linha 2.',
+    linha1: 'O nome do prestador como aparece na declaração de imposto dele. Empresa individual ou LLC de um sócio só: o nome do dono aqui e o da empresa na linha 2.',
     linha2: 'Só se o nome da empresa for diferente da linha 1.',
-    linha3a: 'LLC de um sócio só (disregarded) marca a caixa do dono — em geral “Individual/sole proprietor”.',
+    linha3a: 'LLC de um sócio só (disregarded) marca a caixa do dono — em geral “Individual/sole proprietor”. Na dúvida, pergunte ao prestador.',
     linha4: 'Pessoa física e empresa pequena deixam os dois códigos em branco.',
-    tin: 'Pessoa física e empresa individual: SSN ou ITIN (ou o EIN da empresa). Corporação, sociedade e LLC tributada como tal: EIN.',
-    retencao: 'Marque SÓ se o IRS avisou que você está sujeito à retenção reserva (backup withholding). Isso risca o item 2.',
-    assinatura: 'Digite o seu nome completo. Esta é a sua assinatura.',
+    tin: 'Pessoa física e empresa individual: SSN ou ITIN (ou o EIN da empresa). Corporação, sociedade e LLC tributada como tal: EIN. O número tem de ser o do nome da linha 1.',
+    retencao: 'Marque SÓ se o IRS avisou o prestador que ele está sujeito à retenção reserva (backup withholding). Isso risca o item 2.',
   },
   es: {
-    linha1: 'Su nombre como aparece en su declaración de impuestos. Negocio individual o LLC de un solo dueño: el nombre del dueño aquí y el del negocio en la línea 2.',
+    linha1: 'El nombre del proveedor como aparece en su declaración de impuestos. Negocio individual o LLC de un solo dueño: el nombre del dueño aquí y el del negocio en la línea 2.',
     linha2: 'Solo si el nombre del negocio es distinto de la línea 1.',
-    linha3a: 'Una LLC de un solo dueño (disregarded) marca la casilla de su dueño — normalmente “Individual/sole proprietor”.',
+    linha3a: 'Una LLC de un solo dueño (disregarded) marca la casilla de su dueño — normalmente “Individual/sole proprietor”. Si tiene dudas, pregunte al proveedor.',
     linha4: 'Las personas y los negocios pequeños dejan ambos códigos en blanco.',
-    tin: 'Personas y negocios individuales: SSN o ITIN (o el EIN del negocio). Corporaciones, sociedades y LLC tributadas como tales: EIN.',
-    retencao: 'Marque SOLO si el IRS le avisó que está sujeto a la retención adicional (backup withholding). Esto tacha el punto 2.',
-    assinatura: 'Escriba su nombre completo. Esta es su firma.',
+    tin: 'Personas y negocios individuales: SSN o ITIN (o el EIN del negocio). Corporaciones, sociedades y LLC tributadas como tales: EIN. El número debe ser el del nombre de la línea 1.',
+    retencao: 'Marque SOLO si el IRS avisó al proveedor que está sujeto a la retención adicional (backup withholding). Esto tacha el punto 2.',
   },
 }
 
@@ -228,6 +234,18 @@ export function tinFormatado(tipo: TipoDeTin, tin: string): string {
   return tipo === 'ein' ? `${d.slice(0, 2)}-${d.slice(2)}` : `${d.slice(0, 3)}-${d.slice(3, 5)}-${d.slice(5)}`
 }
 
+/**
+ * O número enquanto se digita: só dígitos, no máximo 9, com os hífens no
+ * lugar do formulário (123-45-6789 no SSN, 12-3456789 no EIN). Vazio fica
+ * vazio — é o que diz à tela que a caixa foi apagada.
+ */
+export function tinDigitado(tipo: TipoDeTin, bruto: unknown): string {
+  const d = String(bruto ?? '').replace(/\D/g, '').slice(0, 9)
+  if (tipo === 'ein') return d.length > 2 ? `${d.slice(0, 2)}-${d.slice(2)}` : d
+  if (d.length > 5) return `${d.slice(0, 3)}-${d.slice(3, 5)}-${d.slice(5)}`
+  return d.length > 3 ? `${d.slice(0, 3)}-${d.slice(3)}` : d
+}
+
 /** O que a tela e o relatório mostram: só os 4 últimos dígitos. */
 export function tinMascarado(tipo: TipoDeTin, final4: string): string {
   const f = String(final4 || '').replace(/\D/g, '').slice(-4).padStart(4, '•')
@@ -237,7 +255,8 @@ export function tinMascarado(tipo: TipoDeTin, final4: string): string {
 /**
  * Ver o número INTEIRO (na tela ou no impresso) e anular um W-9: sócio e
  * gerente, por NÍVEL — não é chave de `perms` e não se concede a uma pessoa.
- * Pedir o W-9 e digitar o de papel é de quem abre o cliente.
+ * Preencher, imprimir e salvar é de quem abre o cliente (a equipe) e do
+ * próprio cliente empresa, pelo portal.
  */
 export function podeRevelarW9(nivel: unknown): boolean {
   return nivel === 'owner' || nivel === 'manager'
@@ -276,7 +295,7 @@ export interface DadosDoW9 {
 export type CodigoDoErro =
   | 'nome' | 'classificacao' | 'llc' | 'outra' | 'socios' | 'endereco' | 'cidade'
   | 'tin_tipo' | 'tin_formato' | 'tin_estrutura' | 'isencao' | 'fatca' | 'tamanho'
-  | 'assinatura' | 'autoridade' | 'data' | 'data_futura'
+  | 'data' | 'data_futura'
 
 const ERROS: Record<Idioma, Record<CodigoDoErro, string>> = {
   en: {
@@ -293,9 +312,7 @@ const ERROS: Record<Idioma, Record<CodigoDoErro, string>> = {
     isencao: 'Line 4: the exempt payee code is a number from 1 to 13 (most people leave it blank).',
     fatca: 'Line 4: the FATCA code is one letter from A to M (most people leave it blank).',
     tamanho: 'A field is too long (up to 200 characters).',
-    assinatura: 'Type your full name to sign.',
-    autoridade: 'Confirm that you are the person on line 1, or authorized to sign for it.',
-    data: 'Enter the date of the signature (MM/DD/YYYY).',
+    data: 'Enter the date the payee signed the form (MM/DD/YYYY).',
     data_futura: 'The signature date cannot be after today.',
   },
   pt: {
@@ -312,9 +329,7 @@ const ERROS: Record<Idioma, Record<CodigoDoErro, string>> = {
     isencao: 'Linha 4: o código de isenção é um número de 1 a 13 (quase todos deixam em branco).',
     fatca: 'Linha 4: o código FATCA é uma letra de A a M (quase todos deixam em branco).',
     tamanho: 'Um campo passou do tamanho (até 200 caracteres).',
-    assinatura: 'Digite o seu nome completo para assinar.',
-    autoridade: 'Confirme que você é a pessoa da linha 1, ou que pode assinar por ela.',
-    data: 'Informe a data da assinatura (MM/DD/YYYY).',
+    data: 'Informe a data em que o prestador assinou (MM/DD/YYYY).',
     data_futura: 'A data da assinatura não pode ser depois de hoje.',
   },
   es: {
@@ -331,9 +346,7 @@ const ERROS: Record<Idioma, Record<CodigoDoErro, string>> = {
     isencao: 'Línea 4: el código de exención es un número del 1 al 13 (casi todos lo dejan en blanco).',
     fatca: 'Línea 4: el código FATCA es una letra de la A a la M (casi todos lo dejan en blanco).',
     tamanho: 'Un campo es demasiado largo (hasta 200 caracteres).',
-    assinatura: 'Escriba su nombre completo para firmar.',
-    autoridade: 'Confirme que usted es la persona de la línea 1, o que puede firmar por ella.',
-    data: 'Indique la fecha de la firma (MM/DD/YYYY).',
+    data: 'Indique la fecha en que el proveedor firmó (MM/DD/YYYY).',
     data_futura: 'La fecha de la firma no puede ser posterior a hoy.',
   },
 }
@@ -385,22 +398,20 @@ export function dataValidaDoW9(s: unknown): boolean {
 }
 
 export type ValidacaoDoW9 =
-  | { ok: true; dados: DadosDoW9; assinatura: string | null; dataDoPapel: string | null; avisos: { codigo: CodigoDoAviso; texto: string }[] }
+  | { ok: true; dados: DadosDoW9; papelAssinado: boolean; dataDoPapel: string | null; avisos: { codigo: CodigoDoAviso; texto: string }[] }
   | { ok: false; erros: { codigo: CodigoDoErro; texto: string }[] }
 
 /**
  * O que veio do formulário vira um W-9 — ou a lista do que falta, na língua
- * de quem preenche. A MESMA função na página (antes de enviar), na rota
- * pública e na rota da equipe.
+ * de quem preenche. A MESMA função na tela (antes de salvar) e na rota.
  *
- * origem 'link': a assinatura (o nome digitado) e a confirmação de que a
- *   pessoa é a da linha 1 são obrigatórias; a data é a do servidor.
- * origem 'equipe': o W-9 veio em papel — não há assinatura digitada, e a
- *   data do papel (a da assinatura, ou a do recebimento se veio sem data) é
- *   obrigatória e não passa de `hoje`. É só uma DATA: gravada como instante,
- *   a meia-noite UTC cairia no dia anterior em Malden.
+ * A assinatura é do PRESTADOR, no papel: quem preenche só diz se o papel já
+ * voltou assinado. Assinado, a data da assinatura é obrigatória e não passa
+ * de `hoje` (o dia do escritório); ainda não, a data não se grava (uma data
+ * de assinatura num W-9 que ninguém assinou seria falsa). É só uma DATA:
+ * gravada como instante, a meia-noite UTC cairia no dia anterior em Malden.
  */
-export function validarW9(entrada: any, opts: { origem: 'link' | 'equipe'; lang?: Idioma; hoje?: string }): ValidacaoDoW9 {
+export function validarW9(entrada: any, opts: { lang?: Idioma; hoje?: string } = {}): ValidacaoDoW9 {
   const lang = opts.lang || 'en'
   const e = entrada || {}
   const erros: CodigoDoErro[] = []
@@ -409,7 +420,7 @@ export function validarW9(entrada: any, opts: { origem: 'link' | 'equipe'; lang?
   const nome = texto(e.nome), nomeEmpresa = texto(e.nomeEmpresa)
   const outraClassificacao = texto(e.outraClassificacao)
   const endereco = texto(e.endereco), cidadeEstadoCep = texto(e.cidadeEstadoCep), numerosConta = texto(e.numerosConta)
-  for (const v of [nome, nomeEmpresa, outraClassificacao, endereco, cidadeEstadoCep, numerosConta, texto(e.assinatura)]) {
+  for (const v of [nome, nomeEmpresa, outraClassificacao, endereco, cidadeEstadoCep, numerosConta]) {
     if (v.length > TAMANHO_MAXIMO) falta('tamanho')
   }
   if (!/\p{L}/u.test(nome)) falta('nome')
@@ -434,13 +445,9 @@ export function validarW9(entrada: any, opts: { origem: 'link' | 'equipe'; lang?
   const t = validarTin(e.tinTipo, e.tin)
   if (t.ok === false) falta(t.codigo)
 
-  let assinatura: string | null = null
+  const papelAssinado = e.papelAssinado === true
   let dataDoPapel: string | null = null
-  if (opts.origem === 'link') {
-    assinatura = texto(e.assinatura)
-    if (!/\p{L}.*\p{L}/u.test(assinatura)) falta('assinatura')
-    if (e.autoridade !== true) falta('autoridade')
-  } else {
+  if (papelAssinado) {
     const d = String(e.dataDoPapel ?? '').trim()
     if (!dataValidaDoW9(d)) falta('data')
     else if (opts.hoje && d > opts.hoje) falta('data_futura')
@@ -462,7 +469,7 @@ export function validarW9(entrada: any, opts: { origem: 'link' | 'equipe'; lang?
       sociosEstrangeiros, codigoIsencao, codigoFatca, endereco, cidadeEstadoCep, numerosConta,
       tinTipo: t.tipo, tin: t.tin, retencaoBackup: e.retencaoBackup === true,
     },
-    assinatura, dataDoPapel,
+    papelAssinado, dataDoPapel,
     avisos: avisos.map(codigo => ({ codigo, texto: textoDoAviso(codigo, lang) })),
   }
 }
@@ -478,39 +485,25 @@ export interface RegistroDoW9 {
   id: string
   criado_em: string
   chave_prestador: string
-  /** O instante da assinatura eletrônica (origem 'link'). */
-  assinado_em?: string | null
-  /** A data do W-9 em papel (origem 'equipe'), AAAA-MM-DD. */
-  data_do_papel?: string | null
   anulado_em?: string | null
-}
-
-/** Quando o W-9 foi assinado: o instante do link, ou o meio-dia (UTC) da data do papel. */
-function quandoAssinou(r: RegistroDoW9): number {
-  if (r.assinado_em) {
-    const a = instante(r.assinado_em)
-    if (Number.isFinite(a)) return a
-  }
-  if (r.data_do_papel && DATA.test(String(r.data_do_papel))) return instante(`${r.data_do_papel}T12:00:00Z`)
-  return instante(r.criado_em)
 }
 
 /**
  * O W-9 que vale entre os do mesmo prestador: o anulado não conta; vale o
- * assinado por ÚLTIMO (pelo instante — o W-9 em papel de 2023 digitado hoje
- * não passa na frente do eletrônico de 2026); empate pelo gravado por último,
- * e depois pelo id, para a escolha não depender da ordem da leitura.
+ * SALVO POR ÚLTIMO (pelo instante; empate pelo id, para a escolha não
+ * depender da ordem da leitura). Salvar de novo é como se corrige um W-9 —
+ * o endereço mudou, o papel voltou assinado — e o anterior fica no
+ * histórico. O errado se anula. (A primeira versão ordenava pela data da
+ * assinatura; com o pagador digitando, o W-9 corrigido HOJE de um papel
+ * assinado ontem ficaria atrás do rascunho de anteontem.)
  */
 export function w9Atual<T extends RegistroDoW9>(registros: T[]): T | null {
   let melhor: T | null = null
   for (const r of registros || []) {
     if (r.anulado_em) continue
     if (!melhor) { melhor = r; continue }
-    const a = quandoAssinou(r), b = quandoAssinou(melhor)
-    if (a > b) { melhor = r; continue }
-    if (a < b) continue
-    const c = instante(r.criado_em), d = instante(melhor.criado_em)
-    if (c > d || (c === d && String(r.id) > String(melhor.id))) melhor = r
+    const a = instante(r.criado_em), b = instante(melhor.criado_em)
+    if (a > b || (a === b && String(r.id) > String(melhor.id))) melhor = r
   }
   return melhor
 }
@@ -531,35 +524,6 @@ export function w9sAtuaisPorChave<T extends RegistroDoW9>(registros: T[]): Map<s
   return mapa
 }
 
-// ── O link ─────────────────────────────────────────────────────────────────
-
-export const MOTIVO_RECEBIDO = 'w9 recebido'
-export const MOTIVO_SUBSTITUIDO = 'substituido por um link novo'
-
-export type SituacaoDoLinkW9 = 'valido' | 'inexistente' | 'recebido' | 'encerrado' | 'expirado'
-
-/**
- * O link ainda abre o formulário? A primeira resposta que serve: não existe ·
- * já trouxe um W-9 (um W-9 por link — corrigir é pedir outro) · foi
- * encerrado (outro no lugar) · venceu. Data que não se lê é vencida.
- */
-export function situacaoDoLinkW9(
-  link: { expira_em: string; encerrado_em?: string | null; motivo_encerramento?: string | null } | null | undefined,
-  agora: Date, jaTemW9DoLink = false,
-): SituacaoDoLinkW9 {
-  if (!link) return 'inexistente'
-  if (jaTemW9DoLink || (link.encerrado_em && link.motivo_encerramento === MOTIVO_RECEBIDO)) return 'recebido'
-  if (link.encerrado_em) return 'encerrado'
-  if (!(instante(link.expira_em) > agora.getTime())) return 'expirado'
-  return 'valido'
-}
-
-/** O endereço do link: o idioma vai na consulta (não é segredo), o token depois do `#`. */
-export function urlDoW9(base: string, token: string, lang: Idioma = 'en'): string {
-  const b = String(base || '').replace(/\/+$/, '')
-  return `${b}/w9${lang !== 'en' ? `?lang=${lang}` : ''}#${token}`
-}
-
 // ── O que o 1099 mostra ────────────────────────────────────────────────────
 
 export interface W9NoRelatorio {
@@ -572,11 +536,12 @@ export interface W9NoRelatorio {
   retencao_backup?: boolean | null
   assinado_em?: string | null
   data_do_papel?: string | null
+  papel_assinado?: boolean | null
   criado_em: string
-  origem: 'link' | 'equipe' | string
+  origem: 'link' | 'equipe' | 'cliente' | string
 }
 
-export type SituacaoDoPrestador = 'arquivado' | 'pedido' | 'vencido' | 'falta'
+export type SituacaoDoPrestador = 'assinado' | 'sem_assinatura' | 'falta'
 
 /** MM/DD/YYYY do dia do instante, no fuso do escritório. */
 function diaDoInstante(iso: string | null | undefined): string {
@@ -587,11 +552,20 @@ function diaDoInstante(iso: string | null | undefined): string {
   return `${v('month')}/${v('day')}/${v('year')}`
 }
 
-/** A data do W-9: a do papel, tal como está, ou o dia (em Malden) da assinatura eletrônica. */
+/** A data do W-9: a da assinatura no papel, tal como está; senão o dia (em Malden) da assinatura eletrônica ou de quando foi salvo. */
 export function dataDoW9(r: { assinado_em?: string | null; data_do_papel?: string | null; criado_em: string }): string {
   const p = String(r.data_do_papel || '')
   if (DATA.test(p)) return `${p.slice(5, 7)}/${p.slice(8, 10)}/${p.slice(0, 4)}`
   return diaDoInstante(r.assinado_em || r.criado_em)
+}
+
+/**
+ * O prestador assinou? O W-9 do link antigo foi assinado eletronicamente; o
+ * digitado, só se quem salvou disse que o papel voltou assinado. "Não se
+ * sabe" (nulo) não é assinado.
+ */
+export function assinadoPeloPrestador(r: { origem?: string | null; papel_assinado?: boolean | null }): boolean {
+  return r.origem === 'link' || r.papel_assinado === true
 }
 
 /**
@@ -603,32 +577,30 @@ export function dataDoW9(r: { assinado_em?: string | null; data_do_papel?: strin
  * `texto` junta os dois (a tela do W-9 mostra assim). Uma função só para as
  * duas telas: o 1099 e a tela do prestador não podem dizer coisas diferentes.
  */
-export function resumoDoW9(p: {
-  atual: W9NoRelatorio | null
-  link: { expira_em: string; criado_em: string } | null
-  agora: Date
-}): { situacao: SituacaoDoPrestador; texto: string; curto: string; detalhe: string; notas: string[] } {
+export function resumoDoW9(p: { atual: W9NoRelatorio | null }): {
+  situacao: SituacaoDoPrestador; texto: string; curto: string; detalhe: string; notas: string[]
+} {
   const notas: string[] = []
-  if (p.atual) {
-    const a = p.atual
-    const legal = [a.nome, a.nome_empresa].map(x => String(x || '').trim()).filter(Boolean).join(' / ')
-    if (ehCorporacao(a.classificacao, a.llc_tipo)) notas.push('Corporation: generally exempt from 1099-NEC/MISC, except attorney fees and medical and health care payments.')
-    if (a.retencao_backup) notas.push('Subject to backup withholding (item 2 crossed out): withhold 24%.')
-    const curto = '✓ W-9 on file'
-    const detalhe = `${tinMascarado(a.tin_tipo, a.tin_final)} · ${a.origem === 'link' ? 'signed electronically' : 'paper'} ${dataDoW9(a)}${legal ? ` · ${legal}` : ''}`
-    return { situacao: 'arquivado', texto: `${curto} · ${detalhe}`, curto, detalhe, notas }
-  }
-  if (p.link) {
-    const pedido = diaDoInstante(p.link.criado_em), fim = diaDoInstante(p.link.expira_em)
-    if (instante(p.link.expira_em) > p.agora.getTime()) {
-      return { situacao: 'pedido', texto: `Requested ${pedido} · link valid until ${fim}`, curto: 'W-9 requested', detalhe: `${pedido} · link valid until ${fim}`, notas }
-    }
-    return { situacao: 'vencido', texto: `Requested ${pedido} · link expired ${fim}`, curto: '⚠️ Request expired', detalhe: `requested ${pedido} · link expired ${fim}: request again`, notas }
-  }
-  return { situacao: 'falta', texto: 'No W-9 on file', curto: 'No W-9 on file', detalhe: 'open to request it by a personal link', notas }
+  const a = p.atual
+  if (!a) return { situacao: 'falta', texto: 'No W-9 on file', curto: 'No W-9 on file', detalhe: 'open to fill it in on the IRS form', notas }
+  const legal = [a.nome, a.nome_empresa].map(x => String(x || '').trim()).filter(Boolean).join(' / ')
+  if (ehCorporacao(a.classificacao, a.llc_tipo)) notas.push('Corporation: generally exempt from 1099-NEC/MISC, except attorney fees and medical and health care payments.')
+  if (a.retencao_backup) notas.push('Subject to backup withholding (item 2 crossed out): withhold 24%.')
+  const assinado = assinadoPeloPrestador(a)
+  // Sem a assinatura do prestador o W-9 está guardado, mas não certificado: a
+  // célula diz isso em vez do ✓, senão quem prepara o 1099 o toma por pronto.
+  const quando = a.origem === 'link' ? `signed electronically ${dataDoW9(a)}`
+    : assinado ? `signed ${dataDoW9(a)}` : `entered ${dataDoW9(a)} · the payee must sign it`
+  const curto = assinado ? '✓ W-9 on file' : '⚠️ W-9 not signed'
+  const detalhe = `${tinMascarado(a.tin_tipo, a.tin_final)} · ${quando}${legal ? ` · ${legal}` : ''}`
+  return { situacao: assinado ? 'assinado' : 'sem_assinatura', texto: `${curto} · ${detalhe}`, curto, detalhe, notas }
 }
 
-/** O carimbo da assinatura eletrônica (Announcement 2026-20): nome, data e hora, e a declaração. */
+/**
+ * O carimbo da assinatura eletrônica de um W-9 do link antigo (Announcement
+ * 2026-20: nome, data e hora). O link saiu; o carimbo fica para o impresso
+ * de algum W-9 que tenha entrado por ele.
+ */
 export function carimboDaAssinatura(p: { assinatura: string; assinadoEm: string; ip?: string | null }): string {
   const t = instante(p.assinadoEm)
   const quando = Number.isFinite(t)
@@ -637,33 +609,162 @@ export function carimboDaAssinatura(p: { assinatura: string; assinadoEm: string;
   return `Electronically signed by ${String(p.assinatura || '').trim()} on ${quando}${p.ip ? ` from IP ${p.ip}` : ''}, through a personal link sent by Peace on Tax Corp.`
 }
 
-// ── O e-mail do pedido ─────────────────────────────────────────────────────
+// ── A tela ─────────────────────────────────────────────────────────────────
 
-/** O texto do e-mail que leva o link (sem HTML: quem monta o e-mail escapa). */
-export function textoDoPedidoW9(lang: Idioma, solicitante: string): { assunto: string; paragrafos: string[]; botao: string } {
-  const quem = String(solicitante || '').trim() || 'Our client'
-  if (lang === 'pt') return {
-    assunto: `Form W-9 solicitado por ${quem}`,
-    paragrafos: [
-      `${quem} trabalha com a Peace on Tax no bookkeeping e nas obrigações fiscais, e nos pediu o seu Form W-9 (o cadastro do seu número fiscal para o 1099).`,
-      'Leva uns 3 minutos e não precisa de conta nem senha. O link é pessoal, vale 30 dias e serve para um envio só. O número fica guardado criptografado.',
-    ],
-    botao: 'Preencher o Form W-9',
-  }
-  if (lang === 'es') return {
-    assunto: `Form W-9 solicitado por ${quem}`,
-    paragrafos: [
-      `${quem} trabaja con Peace on Tax en su contabilidad y obligaciones fiscales, y nos pidió su Form W-9 (el registro de su número fiscal para el 1099).`,
-      'Toma unos 3 minutos y no necesita cuenta ni contraseña. El enlace es personal, vale 30 días y sirve para un solo envío. El número se guarda cifrado.',
-    ],
-    botao: 'Completar el Form W-9',
-  }
-  return {
-    assunto: `Form W-9 requested by ${quem}`,
-    paragrafos: [
-      `${quem} works with Peace on Tax for its bookkeeping and tax filings, and asked us to collect your Form W-9 (Request for Taxpayer Identification Number and Certification).`,
-      'It takes about 3 minutes; no account or password needed. The link is personal, valid for 30 days and good for one submission. Your number is stored encrypted.',
-    ],
-    botao: 'Fill out Form W-9',
-  }
+/**
+ * Os textos da tela do W-9, na língua de quem a abre: o cliente no portal vê
+ * a dele (`clients.language`); a equipe, português. O formulário em si fica
+ * em inglês, como o do IRS.
+ */
+export const TELA_W9: Record<Idioma, Record<string, string>> = {
+  pt: {
+    voltar: '← Voltar',
+    pagador: 'Pagador',
+    prestadorNoLivro: 'Prestador no livro',
+    carregando: 'Carregando…',
+    falhouCarregar: 'Falhou ao carregar.',
+    semResposta: 'Falhou: sem resposta do servidor.',
+    abraPeloRelatorio: 'Abra esta tela pela coluna “W-9” do relatório 1099.',
+    indisponivel: 'O W-9 ainda não está disponível. Fale com a Peace on Tax.',
+    semSalvar: 'Por enquanto dá para preencher e imprimir; salvar no sistema ainda não está disponível. Fale com a Peace on Tax.',
+    guardado: 'W-9 guardado',
+    nenhum: 'Nenhum W-9 guardado para este prestador.',
+    imprimirGuardado: '🖨️ Imprimir o W-9 guardado',
+    numeroMascarado: 'O número sai mascarado: só os 4 últimos dígitos.',
+    preencherNovo: '✏️ Preencher um W-9 novo',
+    preencherNovoNota: 'Os dados do W-9 guardado vêm preenchidos; o número fiscal é digitado de novo. O novo vale no lugar do anterior, que fica no histórico.',
+    intro: 'Preencha com os dados do prestador, no modelo do formulário do IRS. Imprima para ele conferir e assinar, e salve: o W-9 fica guardado para o 1099 deste ano e dos próximos.',
+    assinouPergunta: 'O prestador já assinou este W-9?',
+    assinouNao: 'Ainda não: vou imprimir para ele assinar',
+    assinouSim: 'Sim, assinou em',
+    imprimir: '🖨️ Imprimir',
+    salvar: '💾 Salvar o W-9',
+    salvando: 'Salvando…',
+    salvo: '✓ W-9 salvo. Ele vale para o 1099 deste ano e dos próximos.',
+    salvoNota: 'Até sair desta tela, o Imprimir sai com o número inteiro. Depois, a cópia guardada sai com o número mascarado.',
+    paraSalvar: 'Para salvar, falta:',
+    guardePapel: 'Guarde o W-9 assinado pelo prestador: é o papel assinado que vale como a certificação dele perante o IRS.',
+    historico: 'Histórico deste prestador',
+    vale: '✓ vale',
+    anulado: 'anulado',
+    substituido: 'substituído',
+    pelaEquipe: 'digitado pela Peace on Tax',
+    peloPortal: 'digitado no portal',
+    peloLink: 'assinado pelo link',
+    assinadoEm: 'assinado em',
+    semAssinatura: 'sem a assinatura do prestador',
+    notaDoImpresso: 'Imprima e entregue ao prestador para conferir e assinar. Guarde o papel assinado.',
+    linhaDaAssinatura: 'o prestador assina aqui, no papel impresso',
+    solicitanteAjuda: 'O pagador: a empresa do cadastro.',
+    fechar: 'Fechar',
+    falhou: 'Não deu certo.',
+    campoNome: 'Linha 1 · nome',
+    campoEmpresa: 'Linha 2 · empresa',
+    campoClassificacao: 'Linha 3a · classificação',
+    campoNumero: 'Parte I · número',
+    campoEndereco: 'Linhas 5 e 6 · endereço',
+    campoRegistro: 'Registro',
+    salvoCurto: '✓ Salvo',
+    assinado: 'assinado',
+  },
+  es: {
+    voltar: '← Volver',
+    pagador: 'Pagador',
+    prestadorNoLivro: 'Proveedor en los libros',
+    carregando: 'Cargando…',
+    falhouCarregar: 'No se pudo cargar.',
+    semResposta: 'Falló: el servidor no respondió.',
+    abraPeloRelatorio: 'Abra esta pantalla desde la columna “W-9” del informe 1099.',
+    indisponivel: 'El W-9 todavía no está disponible. Hable con Peace on Tax.',
+    semSalvar: 'Por ahora puede completar e imprimir; guardar en el sistema todavía no está disponible. Hable con Peace on Tax.',
+    guardado: 'W-9 guardado',
+    nenhum: 'No hay ningún W-9 guardado para este proveedor.',
+    imprimirGuardado: '🖨️ Imprimir el W-9 guardado',
+    numeroMascarado: 'El número sale enmascarado: solo los 4 últimos dígitos.',
+    preencherNovo: '✏️ Completar un W-9 nuevo',
+    preencherNovoNota: 'Los datos del W-9 guardado vienen completados; el número fiscal se escribe de nuevo. El nuevo reemplaza al anterior, que queda en el historial.',
+    intro: 'Complete con los datos del proveedor, en el modelo del formulario del IRS. Imprímalo para que él lo revise y lo firme, y guárdelo: el W-9 queda guardado para el 1099 de este año y de los próximos.',
+    assinouPergunta: '¿El proveedor ya firmó este W-9?',
+    assinouNao: 'Todavía no: lo voy a imprimir para que lo firme',
+    assinouSim: 'Sí, lo firmó el',
+    imprimir: '🖨️ Imprimir',
+    salvar: '💾 Guardar el W-9',
+    salvando: 'Guardando…',
+    salvo: '✓ W-9 guardado. Vale para el 1099 de este año y de los próximos.',
+    salvoNota: 'Hasta que salga de esta pantalla, Imprimir sale con el número completo. Después, la copia guardada sale con el número enmascarado.',
+    paraSalvar: 'Para guardar, falta:',
+    guardePapel: 'Guarde el W-9 firmado por el proveedor: el papel firmado es lo que vale como su certificación ante el IRS.',
+    historico: 'Historial de este proveedor',
+    vale: '✓ vigente',
+    anulado: 'anulado',
+    substituido: 'reemplazado',
+    pelaEquipe: 'ingresado por Peace on Tax',
+    peloPortal: 'ingresado en el portal',
+    peloLink: 'firmado por el enlace',
+    assinadoEm: 'firmado el',
+    semAssinatura: 'sin la firma del proveedor',
+    notaDoImpresso: 'Imprímalo y entréguelo al proveedor para que lo revise y lo firme. Guarde el papel firmado.',
+    linhaDaAssinatura: 'el proveedor firma aquí, en el papel impreso',
+    solicitanteAjuda: 'El pagador: la empresa del registro.',
+    fechar: 'Cerrar',
+    falhou: 'No se pudo.',
+    campoNome: 'Línea 1 · nombre',
+    campoEmpresa: 'Línea 2 · empresa',
+    campoClassificacao: 'Línea 3a · clasificación',
+    campoNumero: 'Parte I · número',
+    campoEndereco: 'Líneas 5 y 6 · dirección',
+    campoRegistro: 'Registro',
+    salvoCurto: '✓ Guardado',
+    assinado: 'firmado',
+  },
+  en: {
+    voltar: '← Back',
+    pagador: 'Payer',
+    prestadorNoLivro: 'Payee in the books',
+    carregando: 'Loading…',
+    falhouCarregar: 'Could not load.',
+    semResposta: 'Failed: no response from the server.',
+    abraPeloRelatorio: 'Open this page from the “W-9” column of the 1099 report.',
+    indisponivel: 'The W-9 is not available yet. Please contact Peace on Tax.',
+    semSalvar: 'For now you can fill it in and print it; saving it in the system is not available yet. Please contact Peace on Tax.',
+    guardado: 'W-9 on file',
+    nenhum: 'No W-9 on file for this payee.',
+    imprimirGuardado: '🖨️ Print the W-9 on file',
+    numeroMascarado: 'The number prints masked: only the last 4 digits.',
+    preencherNovo: '✏️ Fill in a new W-9',
+    preencherNovoNota: 'The data of the W-9 on file comes filled in; type the tax number again. The new one replaces the previous one, which stays in the history.',
+    intro: 'Fill it in with the payee’s information, on the IRS form layout. Print it for the payee to review and sign, and save it: the W-9 stays on file for this year’s 1099 and the next ones.',
+    assinouPergunta: 'Has the payee already signed this W-9?',
+    assinouNao: 'Not yet: I will print it for the payee to sign',
+    assinouSim: 'Yes, signed on',
+    imprimir: '🖨️ Print',
+    salvar: '💾 Save the W-9',
+    salvando: 'Saving…',
+    salvo: '✓ W-9 saved. It applies to this year’s 1099 and the next ones.',
+    salvoNota: 'Until you leave this page, Print shows the full number. After that, the copy on file prints with the number masked.',
+    paraSalvar: 'To save it, fix:',
+    guardePapel: 'Keep the W-9 signed by the payee: the signed paper is the payee’s certification for the IRS.',
+    historico: 'History of this payee',
+    vale: '✓ current',
+    anulado: 'annulled',
+    substituido: 'replaced',
+    pelaEquipe: 'entered by Peace on Tax',
+    peloPortal: 'entered in the portal',
+    peloLink: 'signed by the link',
+    assinadoEm: 'signed on',
+    semAssinatura: 'not signed by the payee',
+    notaDoImpresso: 'Print it and give it to the payee to review and sign. Keep the signed paper.',
+    linhaDaAssinatura: 'the payee signs here, on the printed form',
+    solicitanteAjuda: 'The payer: the business on file.',
+    fechar: 'Close',
+    falhou: 'It did not work.',
+    campoNome: 'Line 1 · name',
+    campoEmpresa: 'Line 2 · business name',
+    campoClassificacao: 'Line 3a · classification',
+    campoNumero: 'Part I · number',
+    campoEndereco: 'Lines 5 and 6 · address',
+    campoRegistro: 'Record',
+    salvoCurto: '✓ Saved',
+    assinado: 'signed',
+  },
 }
