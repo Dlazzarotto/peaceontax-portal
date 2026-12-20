@@ -57,6 +57,10 @@ export const DEPENDE_DE = {
   // O W-9 preenchido pelo pagador troca os CHECKs e acrescenta a coluna nas
   // tabelas da v1: sem elas, para logo no inicio.
   'sql/w9-prestador-v2.sql':                  ['sql/w9-prestador-v1.sql'],
+  // A impressão completa do dono grava na trilha com o login dele (user_id)
+  // — a coluna e o CHECK novos são da v3, que mexe na trilha da v1 e vem
+  // depois da v2 (o W-9 salvo pelo portal).
+  'sql/w9-prestador-v3.sql':                  ['sql/w9-prestador-v2.sql'],
 }
 
 /**

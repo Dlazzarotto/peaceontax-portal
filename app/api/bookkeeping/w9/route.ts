@@ -3,7 +3,9 @@
 //
 // GET  ?clientId&prestador
 //        → o W-9 que vale (sem o número inteiro), o histórico, o quadro do
-//          solicitante para o formulário e o que quem chama pode fazer
+//          solicitante para o formulário e o que quem chama pode fazer —
+//          inclusive se o DONO já imprime o W-9 dele completo
+//          (`imprimirInteiro`, pela mesma conta do impresso)
 // POST { acao: 'salvar', clientId, prestador, dados, papelAssinado, dataDoPapel }
 //        → grava o W-9 que o pagador preencheu no modelo do IRS: a equipe
 //          (origem 'equipe') ou o cliente empresa pelo portal ('cliente');
@@ -16,7 +18,8 @@
 //
 // QUEM: lib/w9-acesso.ts — a equipe com `canAccessClient` (o escopo por tipo
 // vale aqui: o W-9 é da empresa) e o CLIENTE empresa, pelo portal, só no
-// próprio cadastro. O número inteiro nunca vai ao portal.
+// próprio cadastro. O número inteiro nunca vai à TELA do portal: o dono o
+// tem na cópia impressa (/api/bookkeeping/w9/impresso), com a própria senha.
 
 import { NextRequest, NextResponse } from 'next/server'
 import { getAuth, serviceDb } from '@/lib/api-auth'
@@ -26,13 +29,13 @@ import { dataDaFirma } from '@/lib/dia-da-firma'
 import { ipDe, navegadorDe } from '@/lib/aceite-por-clique'
 import {
   validarW9, w9Atual, resumoDoW9, tinMascarado, dataDoW9, podeRevelarW9, assinadoPeloPrestador,
-  chaveDoPrestadorW9, ROTULO_DA_CLASSIFICACAO, ehCorporacao, TELA_W9,
+  chaveDoPrestadorW9, ROTULO_DA_CLASSIFICACAO, ehCorporacao, TELA_W9, impressaoInteira,
 } from '@/lib/w9'
 import { problemaDaChaveDoW9, SemChaveDoW9 } from '@/lib/w9-cripto'
 import { linhasDoSolicitante } from '@/lib/w9-impresso'
 import { acessoAoW9, recusouW9, type QuemAbreOW9 } from '@/lib/w9-acesso'
 import {
-  historicoDoPrestador, gravarW9, revelarTin, anularW9, clienteDoW9, salvarW9Disponivel,
+  historicoDoPrestador, gravarW9, revelarTin, anularW9, clienteDoW9, salvarW9Disponivel, porQueNaoImprimeInteiro,
   FaltaMigracaoDoW9, FaltaMigracaoDoW9Portal, MIGRACAO_W9,
 } from '@/lib/w9-servidor'
 
@@ -115,6 +118,13 @@ export async function GET(req: NextRequest) {
   // diz por que não salva.
   let semSalvar: string | null
   try { semSalvar = await porQueNaoSalva(db) } catch (e) { return falha(e, quem) }
+  // O DONO imprime o W-9 dele completo (impressaoInteira): a chave e a v3. Só
+  // se pergunta por ele — a equipe vê o número pelo `revelar`.
+  const dono = impressaoInteira(quem) === 'dono'
+  let semImprimirInteiro: string | null = null
+  if (dono) {
+    try { semImprimirInteiro = await porQueNaoImprimeInteiro(db) } catch (e) { return falha(e, quem) }
+  }
 
   const atual = w9Atual(hist.registros)
   return json({
@@ -123,9 +133,12 @@ export async function GET(req: NextRequest) {
     atual: atual ? paraATela(atual, atual.id) : null,
     historico: hist.registros.map((r: any) => paraATela(r, atual?.id || null)),
     semSalvar: semSalvar ? (equipe ? semSalvar : T.semSalvar) : null,
+    // O nome de um arquivo SQL não diz nada ao cliente: ele lê que ainda não está disponível.
+    semImprimirInteiro: dono && semImprimirInteiro ? T.inteiroIndisponivel : null,
     pode: {
       salvar: !semSalvar,
       imprimir: true,
+      imprimirInteiro: dono && !semImprimirInteiro,
       revelar: equipe && podeRevelarW9((quem as any).nivel),
       anular: equipe && podeRevelarW9((quem as any).nivel),
     },
@@ -160,7 +173,7 @@ export async function POST(req: NextRequest) {
       return json({ ok: true, message: 'W-9 anulado. O que vale passa a ser o anterior, se houver.' })
     }
     try {
-      const r = await revelarTin(db, { id, staffId: quem.userId, motivo, acao: 'revelar' })
+      const r = await revelarTin(db, { id, acao: 'revelar', autor: { origem: 'equipe', staffId: quem.userId, motivo } })
       return json({ ok: true, tin: r.tin, tipo: r.tipo, message: 'Número mostrado. A consulta ficou registrada (quem, quando e o motivo).' })
     } catch (e) { return falha(e, quem) }
   }

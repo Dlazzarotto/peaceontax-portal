@@ -4787,8 +4787,9 @@ titulo('W-9 DO PRESTADOR (preenchido pelo pagador no modelo do IRS, numero cifra
 // (SSN/EIN) de gente que NAO e cliente da firma. Cada elo abaixo existe
 // porque, sem ele, o numero sai do sistema ou alguem salva em nome de outro:
 // a pagina publica de volta, uma regra de acesso por rota, quem salvou vindo
-// do corpo, o numero em claro, a trilha depois do numero, o portal vendo o
-// numero inteiro, o impresso gravando, a leitura que falha virando "No W-9".
+// do corpo, o numero em claro, a trilha depois do numero, o numero inteiro na
+// TELA do portal (o dono o tem so na copia impressa, com a senha do portal),
+// o impresso gravando, a leitura que falha virando "No W-9".
 {
   const semComent = s => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1')
   const ler = a => existsSync(join(raiz, a)) ? semComent(readFileSync(join(raiz, a), 'utf8')) : ''
@@ -4800,10 +4801,10 @@ titulo('W-9 DO PRESTADOR (preenchido pelo pagador no modelo do IRS, numero cifra
   const rotaFormulario = ler('app/api/bookkeeping/w9/formulario/route.ts')
   const tela = ler('components/W9DoPrestador.tsx'), form = ler('components/FormularioW9.tsx')
   const vendors = ler('app/api/bookkeeping/vendors/route.ts'), mw = ler('middleware.ts')
-  const sql = lerSql('sql/w9-prestador-v1.sql'), sql2 = lerSql('sql/w9-prestador-v2.sql')
+  const sql = lerSql('sql/w9-prestador-v1.sql'), sql2 = lerSql('sql/w9-prestador-v2.sql'), sql3 = lerSql('sql/w9-prestador-v3.sql')
   const ordem = ler('scripts/ordem-das-migracoes.mjs')
   const env = existsSync(join(raiz, '.env.example')) ? readFileSync(join(raiz, '.env.example'), 'utf8') : ''
-  const todos = { puro, srv, cripto, impresso, acesso, rotaEquipe, rotaImpresso, rotaFormulario, tela, form, vendors, mw, sql, sql2, ordem, env }
+  const todos = { puro, srv, cripto, impresso, acesso, rotaEquipe, rotaImpresso, rotaFormulario, tela, form, vendors, mw, sql, sql2, sql3, ordem, env }
   const faltando = Object.entries(todos).filter(([, v]) => !v).map(([k]) => k)
   if (faltando.length) {
     falta('W-9: os arquivos existem', `ancora perdida e FALHA -- nao lidos: ${faltando.join(', ')}`)
@@ -4887,11 +4888,14 @@ titulo('W-9 DO PRESTADOR (preenchido pelo pagador no modelo do IRS, numero cifra
       if (/\bdecifrarTin\(/.test(c.replace(/export function decifrarTin\(/g, ''))) decifram.push(rel(arq))
     }
     const revela = corpoDe(srv, 'revelarTin')
-    const iTrilha = revela.search(/from\('payee_w9_views'\)\.insert\(/), iPara = revela.search(/if \(eTrilha\) throw/)
-    const iDecifra = revela.search(/decifrarTin\(/)
+    const iTrilha = revela.search(/from\('payee_w9_views'\)\s*\.insert\(linhaDaTrilhaW9\(\{ w9Id: linha\.id, clientId: linha\.client_id, acao: p\.acao, autor: p\.autor \}\)\)/)
+    const iPara = revela.search(/if \(eTrilha\) \{/), iDecifra = revela.search(/decifrarTin\(/)
+    const fimDoPara = revela.indexOf('\n  }', iPara)
     confere('W-9: so revelarTin decifra, e a trilha grava ANTES (falhou, o numero nao sai)',
       JSON.stringify(decifram) === JSON.stringify(['lib/w9-servidor.ts'])
-      && iTrilha > 0 && iPara > iTrilha && iDecifra > iPara,
+      && iTrilha > 0 && iPara > iTrilha && iDecifra > iPara && fimDoPara > iPara && fimDoPara < iDecifra
+      && /throw falhou\(eTrilha, /.test(revela.slice(iPara, fimDoPara))
+      && (revela.match(/\.insert\(/g) || []).length === 1,
       `o numero inteiro sairia sem registro de quem viu: ${decifram.join(', ')}`)
 
     // 5. Ver o numero inteiro, imprimi-lo e anular: socio e gerente, pelo
@@ -4907,14 +4911,40 @@ titulo('W-9 DO PRESTADOR (preenchido pelo pagador no modelo do IRS, numero cifra
       && post.search(/if \(senha\.ok === false\) return json\(/) < post.search(/revelarTin\(db/)
       && /<input[^>]*type="password"[^>]*value=\{anular\.senha\}/.test(tela) && /acao: 'anular', id: anular\.id, senha: anular\.senha/.test(tela),
       'quem atende o balcao (ou o cliente) veria o SSN do prestador, ou revelaria e anularia sem a propria senha e o motivo')
+    // A copia com o numero inteiro (decisao do socio, 12/2026: "o dono devera
+    // ter a impressao sem supressao de informacao"): UMA regra de quem
+    // (impressaoInteira) -- o DONO da empresa, que ja passou por acessoAoW9 e
+    // confirma a senha do portal, sem motivo; na equipe, socio e gerente com a
+    // propria senha e o motivo. Do dono, a disponibilidade (a chave e a v3) e
+    // conferida ANTES de pedir a senha, pela MESMA conta do botao.
     const postImp = corpoDe(rotaImpresso, 'POST'), getImp = corpoDe(rotaImpresso, 'GET')
-    confere('W-9: a copia com o numero pede equipe, nivel, senha e motivo; a mascarada nao decifra',
-      /if \(a\.quem\.tipo !== 'equipe' \|\| !podeRevelarW9\(a\.quem\.nivel\)\) return/.test(postImp)
-      && postImp.search(/conferirSenhaDaPessoa\(/) > postImp.search(/podeRevelarW9\(/)
-      && postImp.search(/revelarTin\(/) > postImp.search(/conferirSenhaDaPessoa\(/)
+    const fnDono = (rotaImpresso.match(/\nasync function impressaoDoDono\([\s\S]*?\n\}/) || [''])[0]
+    const iSem = fnDono.search(/if \(sem\) return erro\(/), iSenhaDono = fnDono.search(/conferirSenhaDaPessoa\(a\.quem\.userId, /)
+    const iRecusaDono = fnDono.search(/if \(senha\.ok === false\) \{/), iRevelaDono = fnDono.search(/revelarTin\(/)
+    confere('W-9: quem imprime o numero inteiro e UMA regra (impressaoInteira): o dono, ou socio e gerente',
+      /export function impressaoInteira\([^)]*\)[^{]*\{\s*if \(quem\?\.tipo === 'cliente'\) return 'dono'\s*if \(quem\?\.tipo === 'equipe' && podeRevelarW9\(quem\.nivel\)\) return 'equipe'\s*return null\s*\}/.test(puro),
+      'o assistente imprimiria o SSN do prestador, ou o dono nao imprimiria o W-9 dele')
+    confere('W-9: a copia do dono pede a disponibilidade, a senha do portal e a trilha, nessa ordem',
+      postImp.search(/const a = await acesso\(id\)/) >= 0
+      && postImp.search(/const como = impressaoInteira\(a\.quem\)/) > postImp.search(/const a = await acesso\(id\)/)
+      && postImp.search(/if \(como === 'dono'\) return impressaoDoDono\(req, id, a, form\)/) > postImp.search(/const como = impressaoInteira\(a\.quem\)/)
+      && fnDono.length > 0
+      && fnDono.search(/sem = await porQueNaoImprimeInteiro\(serviceDb\(\)\)/) >= 0
+      && iSem > fnDono.search(/sem = await porQueNaoImprimeInteiro/) && iSenhaDono > iSem
+      && iRecusaDono > iSenhaDono && iRevelaDono > iRecusaDono
+      && /autor: \{ origem: 'cliente', userId: a\.quem\.userId, ip: ipDe\(get\), navegador: navegadorDe\(get\) \}/.test(fnDono)
+      && !/motivo/.test(fnDono.replace(/T\.\w+/g, '')),
+      'o portal levaria o numero sem a senha do portal ou sem a trilha, pediria a senha para nada, ou outro cliente imprimiria pelo id')
+    confere('W-9: a copia da equipe pede socio ou gerente, o motivo e a senha; a mascarada nao decifra',
+      postImp.search(/if \(como !== 'equipe'\) return erro\(/) > postImp.search(/if \(como === 'dono'\)/)
+      && postImp.search(/if \(motivo\.length < 3\) return erro\(/) > postImp.search(/if \(como !== 'equipe'\) return erro\(/)
+      && postImp.search(/conferirSenhaDaPessoa\(/) > postImp.search(/if \(motivo\.length < 3\)/)
+      && postImp.search(/if \(senha\.ok === false\) return erro\(/) > postImp.search(/conferirSenhaDaPessoa\(/)
+      && postImp.search(/revelarTin\(/) > postImp.search(/if \(senha\.ok === false\) return erro\(/)
+      && /autor: \{ origem: 'equipe', staffId: a\.quem\.userId, motivo \}/.test(postImp)
       && getImp.length > 0 && !/revelarTin\(|decifrarTin\(/.test(getImp)
       && /return pagina\(id, a, null, null\)/.test(getImp),
-      'o impresso levaria o numero inteiro sem a mesma trava da tela, ou ao portal')
+      'o impresso levaria o numero inteiro sem a mesma trava da tela, ou sem motivo da equipe')
 
     // 6. Imprimir o formulario que se acabou de preencher NAO grava nem le o
     //    W-9: so desenha o que veio no corpo, com a assinatura em branco, e so
@@ -4942,6 +4972,19 @@ titulo('W-9 DO PRESTADOR (preenchido pelo pagador no modelo do IRS, numero cifra
       && !/\b(owner|manager|getStaffLevel|nivel)\b/.test(tela)
       && /revelar: equipe && podeRevelarW9\(/.test(get) && /anular: equipe && podeRevelarW9\(/.test(get),
       'a tela e a rota decidiriam o acesso cada uma do seu jeito')
+    const caixa = (tela.match(/const caixaDoDono = [\s\S]*?\n  \)\n/) || [''])[0]
+    confere('W-9: o botao da copia completa do dono e a trava fazem a MESMA conta, e a senha vai no corpo',
+      /const dono = impressaoInteira\(quem\) === 'dono'/.test(get)
+      && /semImprimirInteiro = await porQueNaoImprimeInteiro\(db\)/.test(get)
+      && /imprimirInteiro: dono && !semImprimirInteiro/.test(get)
+      && /export async function porQueNaoImprimeInteiro\(db: any\)/.test(srv)
+      && /const imprimir = \(id: string, onde: 'atual' \| 'historico'\) => \(p\.imprimirInteiro \? setDono\(/.test(tela)
+      && caixa.length > 0
+      && /<form method="post" action="\/api\/bookkeeping\/w9\/impresso" target="_blank"/.test(caixa)
+      && /<input type="hidden" name="id" value=\{dono\.id\} \/>/.test(caixa)
+      && /type="password" name="senha"/.test(caixa) && !/motivo/.test(caixa)
+      && !/impresso\?[^`'"]*senha/.test(tela),
+      'a tela ofereceria a copia completa que a rota recusa (ou esconderia a que ela aceita), ou a senha iria na URL')
     confere('W-9: o formulario da tela e o do IRS (os mesmos rotulos e a certificacao da folha), sem importar o impresso',
       /^'use client'/.test(readFileSync(join(raiz, 'components/FormularioW9.tsx'), 'utf8'))
       && !/from '@\/lib\/w9-(impresso|prova|servidor|cripto)'|node:crypto/.test(form)
@@ -4973,6 +5016,31 @@ titulo('W-9 DO PRESTADOR (preenchido pelo pagador no modelo do IRS, numero cifra
       && /'sql\/w9-prestador-v2\.sql':\s*\['sql\/w9-prestador-v1\.sql'\]/.test(ordem),
       `o banco recusaria o W-9 salvo pelo portal (codigo ${origensDoCodigo.join(',')} x banco ${origensDoBanco.join(',')}), ou a v2 rodaria antes das tabelas`)
 
+    // 8b. A trilha do numero inteiro (v3): a linha e UMA montagem; a da
+    //     equipe sai sem as colunas da v3 (antes da migracao o socio segue
+    //     vendo o numero), a do dono leva o login e so imprime -- o mesmo que
+    //     o CHECK exige, e a v3 roda depois da v2.
+    const trilha = (puro.match(/export function linhaDaTrilhaW9\([\s\S]*?\n\}/) || [''])[0]
+    const linhaEquipe = (trilha.match(/if \(a\?\.origem === 'equipe'\) \{[\s\S]*?\n  \}/) || [''])[0]
+    const linhaDono = (trilha.match(/if \(a\?\.origem === 'cliente'\) \{[\s\S]*?\n  \}/) || [''])[0]
+    confere('W-9: a linha da trilha (linhaDaTrilhaW9): a da equipe como antes, a do dono com o login e so impressao, e o CHECK da v3 igual',
+      /return \{ w9_id: p\.w9Id, client_id: p\.clientId, staff_id: a\.staffId, acao: p\.acao, motivo \}/.test(linhaEquipe)
+      && !/origem:|user_id|ip:|navegador/.test(linhaEquipe)
+      && /if \(motivo\.length < 3\) throw/.test(linhaEquipe)
+      && /if \(p\.acao !== 'imprimir'\) throw/.test(linhaDono)
+      && /origem: 'cliente', user_id: a\.userId, staff_id: null/.test(linhaDono) && /acao: 'imprimir', motivo: null/.test(linhaDono)
+      && /origem = 'cliente' and user_id is not null and staff_id is null\s+and acao = 'imprimir'/.test(sql3)
+      && /origem = 'equipe' and staff_id is not null and user_id is null\s+and acao in \('revelar', 'imprimir'\) and length\(btrim\(coalesce\(motivo, ''\)\)\) >= 3/.test(sql3)
+      && /add column if not exists origem text not null default 'equipe'/.test(sql3)
+      && /'sql\/w9-prestador-v3\.sql':\s*\['sql\/w9-prestador-v2\.sql'\]/.test(ordem),
+      'a trilha do dono seria recusada pelo banco, a da equipe quebraria antes da v3, ou o portal revelaria o numero na tela')
+    confere('W-9: "falta a migracao" se reconhece pela coluna certa (coluna que falta nao e tabela que falta)',
+      /if \(code === '42703' \|\| code === 'PGRST204' \|\| \/\\bcolumn\\b\/i\.test\(m\)\) return false\s*return code === '42P01'/.test((srv.match(/export function semTabelaDoW9\([\s\S]*?\n\}/) || [''])[0])
+      && /if \(\/payee_w9_views\/\.test\(String\(e\?\.message \|\| ''\)\)\) return false\s*if \(colunaAusente\(e\) === 'user_id'\) return true/.test((srv.match(/export function semMigracaoDoPortal\([\s\S]*?\n\}/) || [''])[0])
+      && /if \(p\.autor\.origem === 'cliente' && colunaAusente\(eTrilha\)\) throw new FaltaMigracaoDoW9Trilha\(\)/.test(revela)
+      && /if \(colunaAusente\(error\)\) return \{ ok: false, motivo: MIGRACAO_W9_TRILHA \}/.test(corpoDe(srv, 'impressaoDoDonoDisponivel')),
+      'a equipe leria a migracao errada (v1 no lugar da v2 ou da v3), ou a impressao do dono antes da v3 viraria erro 500')
+
     // 9. As migracoes: RLS, revoke, guarda da forma; do W-9 so a anulacao se
     //    altera -- quem salvou (v2) inclusive.
     const tabelas = ['payee_w9_links', 'payee_w9', 'payee_w9_views']
@@ -4986,8 +5054,11 @@ titulo('W-9 DO PRESTADOR (preenchido pelo pagador no modelo do IRS, numero cifra
       && tabelas.every(t => new RegExp(`revoke update, delete, truncate on public\\.${t} from service_role`).test(sql))
       && !/grant[^;']*(delete|update)/i.test(sql2)
       && /has_column_privilege\('service_role', 'public\.payee_w9', 'user_id', 'UPDATE'\)/.test(sql2)
-      && /where encerrado_em is null;/.test(sql2),
-      'o W-9 salvo poderia ser reescrito (quem salvou, o numero) depois de salvo, ou um link ficaria aberto')
+      && /where encerrado_em is null;/.test(sql2)
+      && !/grant[^;']*(delete|update)/i.test(sql3)
+      && /has_table_privilege\('service_role', 'public\.payee_w9_views', 'UPDATE'\)/.test(sql3)
+      && /create temp table _conferir_w9_v3/.test(sql3),
+      'o W-9 salvo poderia ser reescrito (quem salvou, o numero) depois de salvo, a trilha alterada, ou um link ficaria aberto')
 
     // 10. A folha escapa tudo: lista FECHADA do que se interpola sem esc(), e
     //     os ajudantes que a lista aceita escapam por dentro.

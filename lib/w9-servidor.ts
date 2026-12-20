@@ -5,28 +5,34 @@
 //   * gravar o W-9 que o pagador preencheu (a equipe, ou o cliente empresa
 //     pelo portal), sempre com o número CIFRADO;
 //   * ler o que vale de cada prestador (o 1099 e a tela);
-//   * mostrar o número inteiro, com a trilha ANTES (`revelarTin`);
+//   * mostrar o número inteiro, com a trilha ANTES (`revelarTin`): à equipe
+//     (sócio e gerente, com o motivo) e ao DONO da empresa, que imprime o
+//     W-9 dele completo;
 //   * anular um W-9 errado, com motivo.
 //
 // Antes da migração (sql/w9-prestador-v1.sql) as tabelas não existem: quem
 // lê recebe `null` (o 1099 sai como antes, sem a coluna), quem grava recebe
 // `FaltaMigracaoDoW9`. Salvar pede também a sql/w9-prestador-v2.sql (a origem
 // 'cliente', o `user_id` e o W-9 que ainda não voltou assinado): sem ela,
-// `FaltaMigracaoDoW9Portal`. Leitura que falha por outro motivo LANÇA: "sem
-// W-9" dito por uma leitura que falhou mandaria preencher de novo o que já
-// está lá.
+// `FaltaMigracaoDoW9Portal`. A impressão completa do dono pede a
+// sql/w9-prestador-v3.sql (a trilha com o login dele): sem ela,
+// `FaltaMigracaoDoW9Trilha` — e a equipe segue vendo o número como antes.
+// Leitura que falha por outro motivo LANÇA: "sem W-9" dito por uma leitura
+// que falhou mandaria preencher de novo o que já está lá.
 
 import {
   chaveDoPrestadorW9, w9sAtuaisPorChave, VERSAO_DO_TEXTO_W9, MIGRACAO_DO_W9, MIGRACAO_DO_W9_PORTAL,
-  finalDoTin, tinFormatado, type DadosDoW9, type TipoDeTin,
+  MIGRACAO_DO_W9_TRILHA, finalDoTin, tinFormatado, linhaDaTrilhaW9,
+  type DadosDoW9, type TipoDeTin, type AutorDaTrilhaW9,
 } from '@/lib/w9'
 import { shaDoTextoW9, shaDoDocumentoW9 } from '@/lib/w9-prova'
-import { cifrarTin, decifrarTin } from '@/lib/w9-cripto'
+import { cifrarTin, decifrarTin, problemaDaChaveDoW9 } from '@/lib/w9-cripto'
 import { colunaAusente } from '@/lib/caixa-firma'
 import { todasAsLinhas } from '@/lib/paginar'
 
 export const MIGRACAO_W9 = `Falta rodar ${MIGRACAO_DO_W9} no Supabase: o W-9 ainda não está disponível.`
 export const MIGRACAO_W9_PORTAL = `Falta rodar ${MIGRACAO_DO_W9_PORTAL} no Supabase: dá para preencher e imprimir o W-9, mas ainda não para salvar.`
+export const MIGRACAO_W9_TRILHA = `Falta rodar ${MIGRACAO_DO_W9_TRILHA} no Supabase: o dono da empresa ainda não imprime o W-9 guardado com o número inteiro (a cópia dele sai mascarada).`
 
 export class FaltaMigracaoDoW9 extends Error {
   constructor() { super(MIGRACAO_W9) }
@@ -34,14 +40,23 @@ export class FaltaMigracaoDoW9 extends Error {
 export class FaltaMigracaoDoW9Portal extends Error {
   constructor() { super(MIGRACAO_W9_PORTAL) }
 }
+export class FaltaMigracaoDoW9Trilha extends Error {
+  constructor() { super(MIGRACAO_W9_TRILHA) }
+}
 
 /**
  * A recusa é "a tabela do W-9 não existe"? Só as tabelas DESTE módulo: um
  * 42P01 de outra tabela é outro defeito e não pode virar "falta a migração".
+ * E COLUNA que falta não é tabela que falta: o PostgREST escreve a coluna
+ * com a tabela na frente ("column payee_w9.user_id does not exist"), e o
+ * "does not exist" fazia a v2 que não rodou passar por v1 que não rodou —
+ * a equipe leria o arquivo errado. Coluna é `semMigracaoDoPortal` (v2) ou a
+ * trilha (v3).
  */
 export function semTabelaDoW9(e: any): boolean {
   const code = String(e?.code || ''), m = String(e?.message || '')
   if (!/payee_w9/.test(m)) return false
+  if (code === '42703' || code === 'PGRST204' || /\bcolumn\b/i.test(m)) return false
   return code === '42P01' || code === 'PGRST205' || /does not exist|could not find the table/i.test(m)
 }
 
@@ -52,6 +67,9 @@ export function semTabelaDoW9(e: any): boolean {
  * é defeito do pedido e não pode virar "falta a migração".
  */
 export function semMigracaoDoPortal(e: any): boolean {
+  // A trilha (payee_w9_views) também ganha um `user_id`, na v3: a coluna que
+  // falta LÁ é a v3, não a v2.
+  if (/payee_w9_views/.test(String(e?.message || ''))) return false
   if (colunaAusente(e) === 'user_id') return true
   return String(e?.code || '') === '23514' && /payee_w9_(origem|quem)_ck/.test(String(e?.message || ''))
 }
@@ -82,6 +100,34 @@ export async function salvarW9Disponivel(db: any): Promise<{ ok: true } | { ok: 
   if (semTabelaDoW9(error)) return { ok: false, motivo: MIGRACAO_W9 }
   if (colunaAusente(error) === 'user_id') return { ok: false, motivo: MIGRACAO_W9_PORTAL }
   throw new Error(`W-9: ${error.message}`)
+}
+
+/**
+ * O DONO já imprime o W-9 dele completo? A v3 rodou: a trilha tem as colunas
+ * de quem imprimiu pelo portal. Mesma forma de `salvarW9Disponivel` — uma
+ * leitura de uma linha (o HEAD não traz o corpo do erro); aqui a tabela
+ * consultada é conhecida, então QUALQUER coluna que falte é a v3, seja qual
+ * for a frase do erro. Outra falha LANÇA.
+ */
+export async function impressaoDoDonoDisponivel(db: any): Promise<{ ok: true } | { ok: false; motivo: string }> {
+  const { error } = await db.from('payee_w9_views').select('id, origem, user_id, ip, navegador').limit(1)
+  if (!error) return { ok: true }
+  if (semTabelaDoW9(error)) return { ok: false, motivo: MIGRACAO_W9 }
+  if (colunaAusente(error)) return { ok: false, motivo: MIGRACAO_W9_TRILHA }
+  throw new Error(`W-9: ${error.message}`)
+}
+
+/**
+ * Por que o dono ainda não imprime o W-9 dele completo (null = imprime): a
+ * chave (o número se decifra) e a v3 (a trilha com o login dele). A MESMA
+ * conta no botão (o GET da tela) e na trava (o POST do impresso), que
+ * recusa ANTES de pedir a senha — a tela não oferece o que a rota recusaria.
+ */
+export async function porQueNaoImprimeInteiro(db: any): Promise<string | null> {
+  const problema = problemaDaChaveDoW9()
+  if (problema) return problema
+  const s = await impressaoDoDonoDisponivel(db)
+  return s.ok === false ? s.motivo : null
 }
 
 /**
@@ -185,22 +231,27 @@ export async function clienteDoW9(db: any, id: string): Promise<string | null> {
 }
 
 /**
- * O número inteiro. A TRILHA vem antes (quem, quando, por que, e se foi para
- * a tela ou para o impresso): se ela não grava, o número não sai.
+ * O número inteiro. A TRILHA vem antes (quem, quando, e se foi para a tela
+ * ou para o impresso; da equipe, o motivo; do dono, o login, o IP e o
+ * navegador): se ela não grava, o número não sai. A linha da trilha é UMA
+ * montagem (`linhaDaTrilhaW9`, pura).
  */
 export async function revelarTin(db: any, p: {
   id: string
-  staffId: string
-  motivo: string
   acao: 'revelar' | 'imprimir'
+  autor: AutorDaTrilhaW9
 }): Promise<{ tin: string; tipo: TipoDeTin; linha: any }> {
   const { data: linha, error } = await db.from('payee_w9').select('*').eq('id', p.id).maybeSingle()
   if (error) throw falhou(error, 'W-9')
   if (!linha) throw new Error('W-9 não encontrado.')
-  const { error: eTrilha } = await db.from('payee_w9_views').insert({
-    w9_id: linha.id, client_id: linha.client_id, staff_id: p.staffId, acao: p.acao, motivo: String(p.motivo || '').trim(),
-  })
-  if (eTrilha) throw falhou(eTrilha, 'A trilha não foi gravada, e o número não foi mostrado')
+  const { error: eTrilha } = await db.from('payee_w9_views')
+    .insert(linhaDaTrilhaW9({ w9Id: linha.id, clientId: linha.client_id, acao: p.acao, autor: p.autor }))
+  if (eTrilha) {
+    // A linha do dono leva as colunas da v3: qualquer uma que o banco não
+    // conheça é a v3 que não rodou (a da equipe não as leva).
+    if (p.autor.origem === 'cliente' && colunaAusente(eTrilha)) throw new FaltaMigracaoDoW9Trilha()
+    throw falhou(eTrilha, 'A trilha não foi gravada, e o número não foi mostrado')
+  }
   const tin = decifrarTin(linha.tin_cifrado, linha.tin_chave_versao, linha.client_id)
   return { tin: tinFormatado(linha.tin_tipo, tin), tipo: linha.tin_tipo, linha }
 }

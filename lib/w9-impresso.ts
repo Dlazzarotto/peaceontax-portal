@@ -283,6 +283,10 @@ export const CSS_DO_W9 = `
   @page { size: letter; margin: 0.35in; }
   @media print { body { background: #fff; padding: 0; } .folha { box-shadow: none; padding: 0; max-width: none; } .so-tela { display: none !important; } }
   @media screen and (max-width: 640px) { body { padding: 8px; } .folha { padding: 10px; } }
+  /* A barra do relatório é fixa no canto de cima: sem esta folga ela cobria o
+     fim do aviso da tela (quem imprimiu, quando) no computador. No celular a
+     folga é a da própria barra; na impressão, nenhuma. */
+  @media screen and (min-width: 641px) { body { padding-top: 76px; } }
   ${CSS_DA_FOLHA_W9}
 `
 
@@ -300,6 +304,8 @@ export interface ParaImprimirW9 {
   tinInteiro?: string | null
   /** Para quem revelou, na tela (não sai no papel). */
   revelado?: { por: string; motivo: string; em: string } | null
+  /** Recado pronto, na língua de quem imprime, só na tela — o do DONO, que imprime o W-9 dele completo. */
+  notaDaTela?: string | null
 }
 
 const QUEM_DIGITOU: Record<string, string> = {
@@ -319,7 +325,7 @@ export function htmlDoW9(p: ParaImprimirW9): string {
   const confere = shaDoDocumentoW9(l) === String(l.documento_sha256 || '')
   const revelado = p.revelado
     ? `<div class="so-tela aviso">Número inteiro mostrado a ${esc(p.revelado.por)} em ${esc(p.revelado.em)} — motivo: ${esc(p.revelado.motivo)}. Registrado na trilha do W-9.</div>`
-    : ''
+    : p.notaDaTela ? `<div class="so-tela aviso">${esc(p.notaDaTela)}</div>` : ''
   const anulado = l.anulado_em
     ? `<div class="anulado">ANNULLED on ${esc(dataDoW9({ criado_em: l.anulado_em }))} — ${esc(l.motivo_anulacao || '')}. This W-9 is not used for the 1099.</div>`
     : ''

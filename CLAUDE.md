@@ -1654,7 +1654,7 @@ Vêm da seção 2 da especificação. Toda mudança de código precisa respeitá
   `/formulario` e `/impresso`; telas `/dashboard/w9` e `/portal/w9`
   (`components/W9DoPrestador.tsx`, com o formulário em
   `components/FormularioW9.tsx`); migrações `sql/w9-prestador-v1.sql` →
-  `-v2.sql`; variável `W9_CHAVE`). A célula W-9 do 1099 é um LINK para a tela
+  `-v2.sql` → `-v3.sql`; variável `W9_CHAVE`). A célula W-9 do 1099 é um LINK para a tela
   do prestador, e a tela É o formulário no modelo do IRS (Rev. March 2024),
   como W-9 SUBSTITUTO — o IRS aceita o "substantially similar" com a
   certificação nas mesmas palavras. Os rótulos e a certificação são
@@ -1688,12 +1688,29 @@ Vêm da seção 2 da especificação. Toda mudança de código precisa respeitá
   Sem a chave — ou torta, e `problemaDaChaveDoW9` diz qual — nada se grava,
   nunca em claro "por enquanto"; chave perdida não tem volta (cofre fora da
   Vercel). **Depois de salvo, o número inteiro não volta a ninguém sem um
-  ato**: a tela e a reimpressão (GET, inclusive para o cliente que o digitou)
-  saem mascaradas; o inteiro é `podeRevelarW9` (sócio e gerente, por NÍVEL;
-  não é chave de `perms`), com a PRÓPRIA senha e o motivo, e a trilha
-  (`payee_w9_views`: quem, quando, o motivo, tela ou impresso) é gravada ANTES
-  de decifrar — falhou, o número não sai. Só `revelarTin` decifra; a cópia com
-  o número é POST (senha no corpo); a tela esconde o número em 60 s.
+  ato**: a TELA sai mascarada para todos, e a reimpressão por GET também.
+  O inteiro tem dois caminhos, e quem decide é UMA regra (`impressaoInteira`:
+  `'dono' | 'equipe' | null`), que o GET manda pronta (`pode.imprimirInteiro`)
+  e a rota do impresso usa para despachar. **O dono da empresa imprime o
+  W-9 dele completo** (decisão do sócio, 12/2026: "o dono deverá ter a
+  impressão sem supressão de informação" — o W-9 é do pagador, que o guarda
+  e põe o número no 1099): POST de `/impresso`, no próprio cadastro, com a
+  SENHA DO PORTAL e sem motivo, nesta ordem — a impressão completa está
+  disponível (`porQueNaoImprimeInteiro`: a chave e a v3, a MESMA conta do
+  botão, antes da senha), a senha confere, a trilha grava (origem
+  `cliente`, `user_id`, IP e navegador), o número sai. A tela da cópia diz
+  quem imprimiu e quando (`.so-tela`). Na tela do portal o número segue
+  mascarado: o inteiro só no papel. Sem a v3 ou sem a chave, o botão abre a
+  cópia mascarada e o cliente lê, na língua dele, que a completa ainda não
+  está disponível (nunca o nome do arquivo). **A equipe** é `podeRevelarW9`
+  (sócio e gerente, por NÍVEL; não é chave de `perms`), com a PRÓPRIA senha e
+  o motivo, na tela ou no impresso. Nos dois caminhos a trilha
+  (`payee_w9_views`, uma linha por `linhaDaTrilhaW9`; o CHECK da v3 amarra
+  a origem ao autor: a equipe com `staff_id` e motivo, o dono com `user_id`
+  e só `imprimir`) é gravada ANTES de decifrar — falhou, o número não sai. A
+  linha da equipe não leva as colunas da v3, então revelar segue funcionando
+  antes dela. Só `revelarTin` decifra; a cópia com o número é POST (senha no
+  corpo); a tela esconde o número em 60 s.
   **Nada se apaga nem se edita**: errado se ANULA — sócio e gerente, com a
   PRÓPRIA senha e o motivo (anular muda qual W-9 vale no 1099 e não se
   desfaz; a primeira versão pedia só o motivo, e este texto dizia que pedia a
@@ -1720,9 +1737,28 @@ Vêm da seção 2 da especificação. Toda mudança de código precisa respeitá
   IRS se nome e número batem. **De passagem, uma armadilha:**
   `barraDoRelatorio` devolve `{ css, html }`, e interpolar o objeto inteiro
   imprimiu "[object Object]" no lugar da barra — só o teste no navegador
-  pegou; a auditoria recusa `${barraDoRelatorio(` em qualquer arquivo. 258
-  casos em `testes/w9.mts` e 23 em `testes/w9-cripto.mts`; 23 conferências na
-  auditoria, sabotadas de 74 jeitos; a v2 no PG 16 (sobre linhas da v1,
+  pegou; a auditoria recusa `${barraDoRelatorio(` em qualquer arquivo.
+  **Outra, que o teste não via:** `semTabelaDoW9` lia o erro de COLUNA como
+  tabela ausente — o PostgREST qualifica a coluna ("column payee_w9.user_id
+  does not exist", 42703), e "does not exist" casava; entre a v1 e a v2 a
+  equipe leria "falta rodar a v1". O PostgREST simulado mandava a mensagem
+  sem a tabela e escondia o defeito: agora a coluna (42703, PGRST204) nunca é
+  "tabela ausente", e a simulação qualifica como o de verdade — sem o
+  conserto, o teste falha. E a barra fixa do impresso cobria o fim do aviso
+  da tela no computador (folga no `CSS_DO_W9`). **A conferência da v1 não roda
+  de novo depois da v2** (copia o CHECK de hoje para uma tabela com as
+  colunas da v1 e recusa por `user_id`): falha fechada, nada se aplica, e o
+  `aplicar` nunca a reaplica. 289 casos em `testes/w9.mts` e 23 em
+  `testes/w9-cripto.mts`; 27 conferências na auditoria, sabotadas de 112
+  jeitos; a v3 no PG 16 (27 conferências: sobre a trilha da v2, segunda
+  rodada idêntica, o arquivo numa consulta só, os privilégios, coluna de
+  outro tipo sem aplicar nada, sem a v1, quatro sabotagens); no build de
+  produção, a cópia do dono em 63 conferências nas rotas (as três migrações,
+  sem a chave, senha certa, errada e vazia, a trilha com IP e navegador e o
+  corpo forjado ignorado, as três línguas, o W-9 de outro cliente, o júnior,
+  a equipe como antes, a trilha recusada, o anulado) e 24 nas telas (a caixa
+  da senha, a aba nova sem a senha na URL, o papel sem a nota, o histórico,
+  o celular, antes da v3, a equipe); a v2 no PG 16 (sobre linhas da v1,
   segunda rodada idêntica, o arquivo numa consulta só, sem a v1, os
   privilégios por coluna, 8 sabotagens); no build de produção com o SQL de
   verdade atrás do PostgREST simulado, 106 conferências nas rotas (os quatro
@@ -1732,9 +1768,10 @@ Vêm da seção 2 da especificação. Toda mudança de código precisa respeitá
   trilha recusada pelo banco, a linha adulterada, a leitura que falha, o
   texto do livro escapado) e 33 nas telas (preencher, imprimir, salvar, o
   celular, a equipe, do 1099 ao W-9, nenhum erro de hidratação). **Não testado
-  daqui**: a `W9_CHAVE` de verdade na Vercel, o TIN Matching do IRS (não
-  ligado) e os rótulos e a certificação comparados palavra a palavra com o PDF
-  do IRS (o irs.gov não abre do container).
+  daqui**: a `W9_CHAVE` de verdade na Vercel, o limite de tentativas de
+  senha do Supabase de verdade (o 429 vira "muitas tentativas"), o TIN
+  Matching do IRS (não ligado) e os rótulos e a certificação comparados
+  palavra a palavra com o PDF do IRS (o irs.gov não abre do container).
 - **Plano de contas: editar é UMA transação, e a conta que o código grava
   não muda** (`lib/plano-de-contas.ts`, `/api/bookkeeping/categories`, tela
   `/dashboard/accounts`, migrações `sql/plano-de-contas-edicao-v1.sql` e

@@ -58,6 +58,8 @@ export const VERSAO_DO_TEXTO_W9 = 'w9-2024-03/2'
 export const MIGRACAO_DO_W9 = 'sql/w9-prestador-v1.sql'
 /** A que deixa o CLIENTE salvar pelo portal (origem 'cliente', `user_id`). */
 export const MIGRACAO_DO_W9_PORTAL = 'sql/w9-prestador-v2.sql'
+/** A que deixa o DONO imprimir o W-9 guardado completo: a trilha com o login dele. */
+export const MIGRACAO_DO_W9_TRILHA = 'sql/w9-prestador-v3.sql'
 
 /** Linha 3a: as sete caixas. A MESMA lista está no CHECK da migração. */
 export const CLASSIFICACOES = ['individual', 'c_corp', 's_corp', 'partnership', 'trust_estate', 'llc', 'outra'] as const
@@ -253,13 +255,71 @@ export function tinMascarado(tipo: TipoDeTin, final4: string): string {
 }
 
 /**
- * Ver o número INTEIRO (na tela ou no impresso) e anular um W-9: sócio e
- * gerente, por NÍVEL — não é chave de `perms` e não se concede a uma pessoa.
- * Preencher, imprimir e salvar é de quem abre o cliente (a equipe) e do
- * próprio cliente empresa, pelo portal.
+ * Na EQUIPE, ver o número INTEIRO (na tela ou no impresso) e anular um W-9:
+ * sócio e gerente, por NÍVEL — não é chave de `perms` e não se concede a uma
+ * pessoa. Preencher, imprimir e salvar é de quem abre o cliente (a equipe) e
+ * do próprio cliente empresa, pelo portal — que imprime o DELE completo
+ * (`impressaoInteira`).
  */
 export function podeRevelarW9(nivel: unknown): boolean {
   return nivel === 'owner' || nivel === 'manager'
+}
+
+/**
+ * Quem IMPRIME o W-9 guardado com o número inteiro, e confirmando o quê
+ * (decisão do sócio, 12/2026: "o dono deverá ter a impressão sem supressão
+ * de informação"):
+ *   'dono'   — o cliente empresa, pelo portal, no próprio cadastro (quem
+ *              chega aqui já passou por `acessoAoW9`): o W-9 é DELE — o IRS
+ *              pede que o pagador o guarde, e é o número que vai no 1099.
+ *              Confirma a própria senha; motivo não, porque não está vendo o
+ *              dado de outra pessoa;
+ *   'equipe' — sócio e gerente (`podeRevelarW9`), com a própria senha e o
+ *              motivo, como para ver na tela;
+ *   null     — ninguém mais: a cópia sai mascarada.
+ * A tela pergunta por aqui (o GET manda pronto) e a rota do impresso também.
+ */
+export function impressaoInteira(quem: { tipo?: unknown; nivel?: unknown } | null | undefined): 'dono' | 'equipe' | null {
+  if (quem?.tipo === 'cliente') return 'dono'
+  if (quem?.tipo === 'equipe' && podeRevelarW9(quem.nivel)) return 'equipe'
+  return null
+}
+
+export type AutorDaTrilhaW9 =
+  | { origem: 'equipe'; staffId: string; motivo: string }
+  | { origem: 'cliente'; userId: string; ip?: string | null; navegador?: string | null }
+
+/**
+ * A linha da trilha (`payee_w9_views`) de quem vai ver o número inteiro — UMA
+ * montagem para a tela e para o impresso. A da equipe sai SEM as colunas da
+ * v3 (`origem`, `user_id`, `ip`, `navegador`): antes da migração elas não
+ * existem, e o PostgREST recusaria a gravação inteira por uma coluna que não
+ * conhece — o sócio deixaria de ver o número por causa do portal. O padrão
+ * da coluna diz 'equipe'. A do cliente leva as quatro, e só existe depois
+ * da v3 (o CHECK novo: um autor só, e o cliente só IMPRIME).
+ * Pedido torto LANÇA: é defeito de quem chama, nunca do usuário.
+ */
+export function linhaDaTrilhaW9(p: { w9Id: string; clientId: string; acao: 'revelar' | 'imprimir'; autor: AutorDaTrilhaW9 }): Record<string, unknown> {
+  if (!p.w9Id || !p.clientId) throw new Error('Trilha do W-9 sem o W-9 ou sem o cliente.')
+  if (p.acao !== 'revelar' && p.acao !== 'imprimir') throw new Error(`Ação da trilha do W-9 fora da lista: ${String(p.acao)}`)
+  const a = p.autor
+  if (a?.origem === 'equipe') {
+    const motivo = String(a.motivo || '').trim()
+    if (!a.staffId) throw new Error('Trilha do W-9 da equipe sem quem viu.')
+    if (motivo.length < 3) throw new Error('Trilha do W-9 da equipe sem o motivo.')
+    return { w9_id: p.w9Id, client_id: p.clientId, staff_id: a.staffId, acao: p.acao, motivo }
+  }
+  if (a?.origem === 'cliente') {
+    if (!a.userId) throw new Error('Trilha do W-9 do portal sem quem imprimiu.')
+    if (p.acao !== 'imprimir') throw new Error('O cliente só imprime o W-9 completo: a tela dele não revela o número.')
+    return {
+      w9_id: p.w9Id, client_id: p.clientId, origem: 'cliente', user_id: a.userId, staff_id: null,
+      acao: 'imprimir', motivo: null,
+      ip: a.ip ? String(a.ip).slice(0, 100) : null,
+      navegador: a.navegador ? String(a.navegador).slice(0, 400) : null,
+    }
+  }
+  throw new Error('Trilha do W-9 sem autor.')
 }
 
 // ── Regras do formulário ───────────────────────────────────────────────────
@@ -631,6 +691,17 @@ export const TELA_W9: Record<Idioma, Record<string, string>> = {
     nenhum: 'Nenhum W-9 guardado para este prestador.',
     imprimirGuardado: '🖨️ Imprimir o W-9 guardado',
     numeroMascarado: 'O número sai mascarado: só os 4 últimos dígitos.',
+    inteiroNota: 'A cópia sai completa, com o número inteiro. Cada impressão fica registrada.',
+    inteiroPedeSenha: 'Para imprimir com o número completo, confirme a senha do portal.',
+    senhaDoPortal: 'Senha do portal',
+    imprimirCompleto: '🖨️ Imprimir completo',
+    inteiroIndisponivel: 'Por enquanto a cópia guardada sai com o número mascarado; a impressão completa ainda não está disponível. Fale com a Peace on Tax.',
+    senhaFalta: 'Confirme a senha do portal para imprimir com o número completo.',
+    senhaNaoConfere: 'A senha não confere. Use a senha com que você entra no portal.',
+    muitasTentativas: 'Muitas tentativas. Aguarde 1 minuto e tente de novo.',
+    naoImpresso: 'W-9 não impresso',
+    impressoDono: 'Cópia com o número completo, impressa por {quem} em {quando}. A impressão fica registrada.',
+    salvoNotaDono: 'Até sair desta tela, o Imprimir sai direto. Depois, a cópia guardada também sai completa, com o número inteiro: basta confirmar a senha do portal.',
     preencherNovo: '✏️ Preencher um W-9 novo',
     preencherNovoNota: 'Os dados do W-9 guardado vêm preenchidos; o número fiscal é digitado de novo. O novo vale no lugar do anterior, que fica no histórico.',
     intro: 'Preencha com os dados do prestador, no modelo do formulário do IRS. Imprima para ele conferir e assinar, e salve: o W-9 fica guardado para o 1099 deste ano e dos próximos.',
@@ -681,6 +752,17 @@ export const TELA_W9: Record<Idioma, Record<string, string>> = {
     nenhum: 'No hay ningún W-9 guardado para este proveedor.',
     imprimirGuardado: '🖨️ Imprimir el W-9 guardado',
     numeroMascarado: 'El número sale enmascarado: solo los 4 últimos dígitos.',
+    inteiroNota: 'La copia sale completa, con el número entero. Cada impresión queda registrada.',
+    inteiroPedeSenha: 'Para imprimir con el número completo, confirme la contraseña del portal.',
+    senhaDoPortal: 'Contraseña del portal',
+    imprimirCompleto: '🖨️ Imprimir completo',
+    inteiroIndisponivel: 'Por ahora la copia guardada sale con el número enmascarado; la impresión completa todavía no está disponible. Hable con Peace on Tax.',
+    senhaFalta: 'Confirme la contraseña del portal para imprimir con el número completo.',
+    senhaNaoConfere: 'La contraseña no coincide. Use la contraseña con la que entra al portal.',
+    muitasTentativas: 'Demasiados intentos. Espere 1 minuto e inténtelo de nuevo.',
+    naoImpresso: 'W-9 no impreso',
+    impressoDono: 'Copia con el número completo, impresa por {quem} el {quando}. La impresión queda registrada.',
+    salvoNotaDono: 'Hasta que salga de esta pantalla, Imprimir sale directo. Después, la copia guardada también sale completa, con el número entero: solo confirme la contraseña del portal.',
     preencherNovo: '✏️ Completar un W-9 nuevo',
     preencherNovoNota: 'Los datos del W-9 guardado vienen completados; el número fiscal se escribe de nuevo. El nuevo reemplaza al anterior, que queda en el historial.',
     intro: 'Complete con los datos del proveedor, en el modelo del formulario del IRS. Imprímalo para que él lo revise y lo firme, y guárdelo: el W-9 queda guardado para el 1099 de este año y de los próximos.',
@@ -731,6 +813,17 @@ export const TELA_W9: Record<Idioma, Record<string, string>> = {
     nenhum: 'No W-9 on file for this payee.',
     imprimirGuardado: '🖨️ Print the W-9 on file',
     numeroMascarado: 'The number prints masked: only the last 4 digits.',
+    inteiroNota: 'The copy prints complete, with the full number. Each printing is logged.',
+    inteiroPedeSenha: 'To print with the full number, confirm your portal password.',
+    senhaDoPortal: 'Portal password',
+    imprimirCompleto: '🖨️ Print complete',
+    inteiroIndisponivel: 'For now the copy on file prints with the number masked; printing it complete is not available yet. Please contact Peace on Tax.',
+    senhaFalta: 'Confirm your portal password to print with the full number.',
+    senhaNaoConfere: 'The password does not match. Use the password you sign in to the portal with.',
+    muitasTentativas: 'Too many attempts. Wait 1 minute and try again.',
+    naoImpresso: 'W-9 not printed',
+    impressoDono: 'Copy with the full number, printed by {quem} on {quando}. This printing is logged.',
+    salvoNotaDono: 'Until you leave this page, Print goes straight out. After that, the copy on file also prints complete, with the full number: just confirm your portal password.',
     preencherNovo: '✏️ Fill in a new W-9',
     preencherNovoNota: 'The data of the W-9 on file comes filled in; type the tax number again. The new one replaces the previous one, which stays in the history.',
     intro: 'Fill it in with the payee’s information, on the IRS form layout. Print it for the payee to review and sign, and save it: the W-9 stays on file for this year’s 1099 and the next ones.',
