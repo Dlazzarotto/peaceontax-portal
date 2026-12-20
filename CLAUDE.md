@@ -1643,77 +1643,98 @@ Vêm da seção 2 da especificação. Toda mudança de código precisa respeitá
   recusa a lista fixa e o limite no código da rota, recusa texto do banco
   cru nos quatro impressos, recusa tirar a plataforma do total e exige a nota
   da plataforma na linha. 61 casos em `testes/relatorio-1099.mts`.
-- **O W-9 do prestador se pede pela linha do 1099, por um link pessoal, e o
-  número fiscal é gravado CIFRADO** (decisão do sócio, 12/2026: "na tabela de
-  1099, um link para preencher uma W9 que também será gravada para futuros
-  lançamentos"; `lib/w9.ts`, `lib/w9-cripto.ts`, `lib/w9-prova.ts` e
-  `lib/w9-impresso.ts`, puros; `lib/w9-servidor.ts`; rotas
-  `/api/bookkeeping/w9` (e `/impresso`) e `/api/w9/link`, pública; telas
-  `/dashboard/w9` e `/portal/w9` (`components/W9DoPrestador.tsx`) e a página
-  pública `/w9` (`components/FormularioW9.tsx`); migração
-  `sql/w9-prestador-v1.sql`; variável `W9_CHAVE`). O W-9 é do CLIENTE pagador
-  e do prestador pela MESMA chave com que o 1099 junta as grafias
-  (`chaveDoPrestadorW9` = `chaveDoNome` do nome no livro — a auditoria confere
-  que é a mesma): "J RIVERA" e "J. Rivera" dividem o W-9, e o 1099 dos anos
-  seguintes o acha sem pedir de novo. **O link** é o desenho do aceite por
-  link: 32 bytes aleatórios no FRAGMENTO (`/w9?lang=xx#token`), o banco guarda
-  só o sha256, a rota pública é só POST e `linkDoW9` é a conferência de quem
-  chama (forma → impressão digital → cliente → W-9 já enviado por ESTE link →
-  `situacaoDoLinkW9`; a auditoria aceita `linkDoW9(` só ali). Vale 30 dias; um
-  link aberto por (cliente, prestador) — pedir de novo encerra o anterior — e
-  um W-9 por link (reabrir diz "já enviado"). **A assinatura segue o
-  Announcement 2026-20 do IRS** (12/2026; vale para W-9 a partir de
-  12/07/2026): quem assina é a pessoa da linha 1 ou quem pode por ela (a
-  página pede essa declaração), a assinatura se AUTENTICA (o link pessoal —
-  prova de acesso ao e-mail, como no DocuSign), é a ÚLTIMA entrada, e o
-  documento mostra que foi assinado eletronicamente (nome, data e hora,
-  declaração: `carimboDaAssinatura`, no fuso de Malden, com o IP). Nome
-  digitado sozinho não serve. A certificação usa o texto do formulário
-  (Announcement 98-27), e a rota confere o sha256 do texto que a página
-  mostrou (`shaDoTextoW9`): texto mudado no meio → 409, "recarregue".
+- **O W-9 do prestador é o formulário do IRS que o PAGADOR preenche, imprime e
+  salva — e o número fiscal é gravado CIFRADO** (decisões do sócio, 12/2026:
+  "na tabela de 1099, um link para preencher uma W9 que também será gravada
+  para futuros lançamentos" e, depois, "somente abra um link para W-9, onde o
+  dono da empresa terá que colocar os dados do prestador de serviço no mesmo
+  modelo do IRS; ele poderá imprimir e ao salvar fica salvo no sistema";
+  `lib/w9.ts`, `lib/w9-cripto.ts`, `lib/w9-prova.ts` e `lib/w9-impresso.ts`,
+  puros; `lib/w9-servidor.ts` e `lib/w9-acesso.ts`; rotas `/api/bookkeeping/w9`,
+  `/formulario` e `/impresso`; telas `/dashboard/w9` e `/portal/w9`
+  (`components/W9DoPrestador.tsx`, com o formulário em
+  `components/FormularioW9.tsx`); migrações `sql/w9-prestador-v1.sql` →
+  `-v2.sql`; variável `W9_CHAVE`). A célula W-9 do 1099 é um LINK para a tela
+  do prestador, e a tela É o formulário no modelo do IRS (Rev. March 2024),
+  como W-9 SUBSTITUTO — o IRS aceita o "substantially similar" com a
+  certificação nas mesmas palavras. Os rótulos e a certificação são
+  `ROTULOS_W9`/`CERTIFICACAO_W9`, os MESMOS da folha impressa (a tela não tem
+  cópia própria); mudou a redação, muda `VERSAO_DO_TEXTO_W9`. O W-9 é do
+  CLIENTE pagador e do prestador pela chave com que o 1099 junta as grafias
+  (`chaveDoPrestadorW9` = `chaveDoNome` do nome no livro): "J RIVERA" e
+  "J. Rivera" dividem o W-9, e o 1099 dos anos seguintes o acha sem refazer.
+  **Quem preenche**: o cliente EMPRESA, pelo portal, no próprio cadastro, e a
+  equipe com `canAccessClient` — UMA regra (`acessoAoW9`) nas três rotas.
+  **Quem certifica é o prestador**, assinando o papel: o pagador não certifica
+  por ele. Por isso a folha sai com a Parte II e a linha da assinatura EM
+  BRANCO, e salvar pergunta se o papel já voltou assinado (`papel_assinado` +
+  `data_do_papel`, obrigatória e não no futuro). Até lá a célula diz "⚠️ W-9
+  not signed" — com ✓, quem prepara o 1099 o tomaria por pronto.
+  **Imprimir** (`/formulario`) é POST numa aba nova (o número digitado vai no
+  CORPO, nunca na URL), só de página do próprio sistema (`daCasa`, pelo
+  Origin/Referer: a folha leva texto do corpo, e um site de fora não pode
+  fabricar um "W-9" no endereço do sistema); não grava, não lê o W-9 e não
+  precisa da chave nem das migrações. **Salvar** precisa da `W9_CHAVE` e da v2
+  (`porQueNaoSalva`, a MESMA conta no botão e na trava, antes de gravar; o
+  cliente lê "ainda não está disponível", a equipe lê qual arquivo falta).
+  Quem salvou vem da SESSÃO — origem `cliente` + `user_id`, `equipe` +
+  `staff_id` —, nunca do corpo, e o CHECK da v2 confere o par. Salvar de novo
+  é outro registro; vale o mais recente (`w9Atual`, pelo INSTANTE de
+  `criado_em`, empate pelo `id`).
   **O número** vai cifrado em AES-256-GCM com `W9_CHAVE` (32 bytes em base64,
   `openssl rand -base64 32`), com o cliente no AAD (`payee_w9|<clientId>`: o
   cifrado copiado para a linha de outro cliente não abre) e a versão da chave
-  na linha (`W9_CHAVE_V2…V9` para trocar; o número novo usa a maior). Em
-  claro, só os quatro últimos (`tin_final`). **Sem a chave — ou com a chave
-  torta, e `problemaDaChaveDoW9` diz qual — nada se pede nem se grava, nunca
-  em claro "por enquanto"**; e chave perdida não tem volta (cofre fora da
-  Vercel). **Ver o número inteiro** é `podeRevelarW9`, por NÍVEL (sócio e
-  gerente; não é chave de `perms`), com a PRÓPRIA senha e o motivo; a trilha
-  (`payee_w9_views`: quem, quando, o motivo e se foi para a tela ou o
-  impresso) é gravada ANTES de decifrar, e trilha que falha não mostra o
-  número. Só `revelarTin` decifra; a tela esconde o número em 60 s; o
-  impresso com o número é POST (senha no corpo, nunca na URL), e o GET sai
-  mascarado e não decifra. `COLUNAS_DO_W9` não lê `tin_cifrado` (a auditoria
-  lê a lista inteira, em várias linhas, e recusa `*`) e `paraATela` não leva
-  o número. **Quem:** a equipe com `canAccessClient` pede e digita o papel; o
-  cliente empresa, pelo portal, vê mascarado, pede e encerra o pedido — e a
-  tela obedece `pode`, pronto do servidor. **Nada se apaga nem se edita:**
-  errado se ANULA com motivo (sócio e gerente, com senha), a service role só
-  altera as colunas da anulação e do encerramento (o resto e o delete dão
-  42501) e o anterior volta a valer (`w9Atual`, pelo instante da
-  assinatura). **No 1099**, a coluna W-9 lê `situacaoDosW9` em try/catch:
-  leitura que falha é "? not read" e o aviso diz que falhou — nunca "No W-9
-  on file", que é uma afirmação —; antes da migração (tabelas ausentes) o
-  1099 sai como era. A célula marca a corporação (em geral fora do 1099) e a
-  retenção reserva (24%). `validarTin` recusa o que nunca existe (SSN com
-  área 000 ou 666, grupo 00, série 0000; EIN com prefixo 00) e avisa o
-  improvável; **não** confere com o IRS se nome e número batem. O impresso
-  (`htmlDoW9`) recalcula o sha256 do documento: linha mudada no banco depois
-  de gravada sai "✗ DOES NOT MATCH". **De passagem, uma armadilha:**
+  na linha (`W9_CHAVE_V2…V9` para trocar). Em claro, só os quatro últimos.
+  Sem a chave — ou torta, e `problemaDaChaveDoW9` diz qual — nada se grava,
+  nunca em claro "por enquanto"; chave perdida não tem volta (cofre fora da
+  Vercel). **Depois de salvo, o número inteiro não volta a ninguém sem um
+  ato**: a tela e a reimpressão (GET, inclusive para o cliente que o digitou)
+  saem mascaradas; o inteiro é `podeRevelarW9` (sócio e gerente, por NÍVEL;
+  não é chave de `perms`), com a PRÓPRIA senha e o motivo, e a trilha
+  (`payee_w9_views`: quem, quando, o motivo, tela ou impresso) é gravada ANTES
+  de decifrar — falhou, o número não sai. Só `revelarTin` decifra; a cópia com
+  o número é POST (senha no corpo); a tela esconde o número em 60 s.
+  **Nada se apaga nem se edita**: errado se ANULA — sócio e gerente, com a
+  PRÓPRIA senha e o motivo (anular muda qual W-9 vale no 1099 e não se
+  desfaz; a primeira versão pedia só o motivo, e este texto dizia que pedia a
+  senha) —, a service role só altera as colunas da anulação (`user_id` e o
+  número não se reescrevem; o delete dá 42501) e o anterior volta a valer. A
+  reimpressão recalcula o sha256 do documento: linha mudada no banco depois de
+  gravada sai "✗ DOES NOT MATCH" (`user_id` entra na conta só quando existe,
+  então a linha antiga continua conferindo).
+  **No 1099**, a coluna lê `situacaoDosW9` em try/catch: leitura que falha é
+  "? not read" — nunca "No W-9 on file", que é uma afirmação —, o texto
+  digitado sai escapado, e o convite a preencher só aparece na tela
+  (`so-tela`). Antes da v1 o 1099 sai como era; entre a v1 e a v2, a coluna
+  aparece e o formulário imprime, mas não salva. A célula marca a corporação
+  (em geral fora do 1099) e a retenção reserva (24%).
+  **O pedido por link ao prestador saiu.** A primeira entrega mandava um link
+  pessoal (página pública `/w9`, rota pública `/api/w9/link`, assinatura
+  eletrônica pelo Announcement 2026-20); a decisão nova o trocou pelo
+  formulário do pagador. A v2 encerra os links abertos; as tabelas ficam
+  (rastro), e o W-9 que tenha entrado por link continua valendo e imprime com
+  o carimbo da assinatura. A auditoria recusa a volta da página, da rota
+  pública e de qualquer código que crie ou confira link.
+  `validarTin` recusa o que nunca existe (SSN com área 000 ou 666, grupo 00,
+  série 0000; EIN com prefixo 00) e avisa o improvável; **não** confere com o
+  IRS se nome e número batem. **De passagem, uma armadilha:**
   `barraDoRelatorio` devolve `{ css, html }`, e interpolar o objeto inteiro
-  imprimiu "[object Object]" no lugar da barra — nenhuma leitura pegou, só o
-  teste no navegador; a auditoria recusa `${barraDoRelatorio(` em qualquer
-  arquivo. 217 casos em `testes/w9.mts` e 23 em `testes/w9-cripto.mts`; 20
-  conferências na auditoria, sabotadas de 37 jeitos; a migração no PG 16
-  (RLS, os privilégios por coluna); 93 conferências nas rotas e 26 nas telas,
-  no build de produção com o SQL de verdade atrás do PostgREST simulado (os
-  quatro perfis, o link, o cifrado com o AAD certo e o errado, o papel,
-  revelar, imprimir e anular com a trilha, a coluna do 1099 e a leitura que
-  falha, o celular). **Não testado daqui**: a `W9_CHAVE` de verdade na
-  Vercel, o Resend mandando o pedido, o TIN Matching do IRS (não ligado) e
-  os rótulos e a certificação comparados palavra a palavra com o PDF do IRS
-  (Rev. March 2024; o irs.gov não abre do container).
+  imprimiu "[object Object]" no lugar da barra — só o teste no navegador
+  pegou; a auditoria recusa `${barraDoRelatorio(` em qualquer arquivo. 258
+  casos em `testes/w9.mts` e 23 em `testes/w9-cripto.mts`; 23 conferências na
+  auditoria, sabotadas de 74 jeitos; a v2 no PG 16 (sobre linhas da v1,
+  segunda rodada idêntica, o arquivo numa consulta só, sem a v1, os
+  privilégios por coluna, 8 sabotagens); no build de produção com o SQL de
+  verdade atrás do PostgREST simulado, 106 conferências nas rotas (os quatro
+  perfis, as três migrações — sem a v1, só a v1, as duas —, sem a chave,
+  imprimir sem gravar, a origem de fora, o corpo forjado, o cifrado com o AAD
+  certo e o errado, a reimpressão mascarada, revelar e anular com a senha, a
+  trilha recusada pelo banco, a linha adulterada, a leitura que falha, o
+  texto do livro escapado) e 33 nas telas (preencher, imprimir, salvar, o
+  celular, a equipe, do 1099 ao W-9, nenhum erro de hidratação). **Não testado
+  daqui**: a `W9_CHAVE` de verdade na Vercel, o TIN Matching do IRS (não
+  ligado) e os rótulos e a certificação comparados palavra a palavra com o PDF
+  do IRS (o irs.gov não abre do container).
 - **Plano de contas: editar é UMA transação, e a conta que o código grava
   não muda** (`lib/plano-de-contas.ts`, `/api/bookkeeping/categories`, tela
   `/dashboard/accounts`, migrações `sql/plano-de-contas-edicao-v1.sql` e
@@ -2697,8 +2718,16 @@ middleware.ts        controle de acesso por rota
   Matching, no e-Services, com cadastro da firma) antes de enviar o 1099; o
   selo do W-9 na lista de Payees (hoje a situação aparece no 1099 e na tela do
   prestador); o envio do 1099 ao IRS (e-file) a partir do W-9 guardado; e a
-  comparação palavra a palavra da página com o PDF oficial do IRS — mudou o
-  texto da certificação, muda o sha e o link aberto pede para recarregar.
+  comparação palavra a palavra da folha com o PDF oficial do IRS — mudou o
+  texto da certificação, muda `VERSAO_DO_TEXTO_W9`. **Renomear o prestador
+  deixa o W-9 para trás**: a chave é o nome no livro, e Listas → Fornecedores
+  renomeia os lançamentos; depois disso o 1099 volta a dizer "No W-9 on file"
+  (o W-9 continua guardado, sem ligação). E a renomeação não confere o erro do
+  banco, então pode ficar pela metade sem aviso. Conserto proposto: a
+  renomeação registra que o nome antigo e o novo são a mesma pessoa, e sócio
+  ou gerente liga o W-9 à mão, com senha e motivo — decisão do sócio. **A
+  assinatura eletrônica do prestador saiu com o link**: hoje a certificação é
+  o papel assinado; trazê-la de volta é outro fluxo, com a página pública.
 - **Razão geral, o que ficou de fora de propósito:** o relatório **General
   Ledger** completo (todas as contas, todos os movimentos, com saldo
   corrido) — o diário e o Detalhe por conta cobrem o caso da depreciação, e o

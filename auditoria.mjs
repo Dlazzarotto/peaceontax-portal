@@ -1401,9 +1401,10 @@ titulo('TODA ROTA DE API CONFERE QUEM CHAMA')
   // rota publica do aceite por e-mail nao tem sessao -- quem identifica e o
   // LINK (impressao digital, prazo, e-mail do cadastro). Vale como
   // conferencia SO porque a secao do aceite por link (abaixo) confere o que
-  // ele faz, onde mora e que so a rota dele o chama. linkDoW9 e o mesmo
-  // desenho para o W-9 do prestador, e a secao do W-9 confere o mesmo dele.
-  const CONFERE = /getAuth\(|getUser\(|autorDaRequisicao\(|CRON_SECRET|constructEvent|twilio-signature|linkDoAceite\(|linkDoW9\(/i
+  // ele faz, onde mora e que so a rota dele o chama. (O W-9 do prestador
+  // tinha o mesmo desenho, linkDoW9; saiu em 12/2026 -- o W-9 passou a ser
+  // preenchido pelo pagador, com sessao -- e a conferencia saiu com ele.)
+  const CONFERE = /getAuth\(|getUser\(|autorDaRequisicao\(|CRON_SECRET|constructEvent|twilio-signature|linkDoAceite\(/i
   const soltas = []
   for (const arq of arquivos(join(raiz, 'app', 'api'), ['route.ts'])) {
     const nome = rel(arq)
@@ -1470,12 +1471,10 @@ titulo('TODA ROTA DE API CONFERE QUEM CHAMA')
   const PUBLICAS_ESPERADAS = {
     PUBLIC: ['/login', '/invite', '/reset-password', '/auth/callback', '/api/invite', '/agendar', '/privacy',
       '/terms', '/privacidade', '/staff-setup',
-      '/aceite', // a pagina do aceite pelo link do e-mail: o cliente nao tem login
-      '/w9'], // a pagina do W-9 pelo link pessoal: o prestador do cliente nao tem login
+      '/aceite'], // a pagina do aceite pelo link do e-mail: o cliente nao tem login
     API_PUBLIC: ['/api/invite', '/api/agenda/slots', '/api/agenda/bookings', '/api/agenda/tipos',
       '/api/stripe/webhook', '/api/sms/webhook', '/api/cron', '/api/firm/setup', '/api/portal/contract-return',
-      '/api/aceite/link', // confere o LINK (linkDoAceite)
-      '/api/w9/link'], // confere o LINK (linkDoW9)
+      '/api/aceite/link'], // confere o LINK (linkDoAceite)
   }
   for (const [nome, esperada] of Object.entries(PUBLICAS_ESPERADAS)) {
     const lida = listaDoMiddleware(nome)
@@ -4779,26 +4778,32 @@ titulo('RAZAO GERAL E BENS (lancamento de diario, depreciacao, baixa)')
   }
 }
 
-titulo('W-9 DO PRESTADOR (link pessoal, numero cifrado, 1099)')
-// Decisao do socio (12/2026): "na tabela de 1099, um link para preencher uma
-// W-9 que tambem sera gravada para futuros lancamentos". O W-9 guarda o
-// numero fiscal (SSN/EIN) de gente que NAO e cliente da firma, e entra por
-// uma pagina sem login. Cada elo abaixo existe porque, sem ele, o numero sai
-// do sistema ou a pagina publica vira porta: o link conferido depois de ler,
-// o numero gravado em claro, a trilha depois do numero, o portal vendo o
-// numero inteiro, a leitura que falha virando "No W-9 on file".
+titulo('W-9 DO PRESTADOR (preenchido pelo pagador no modelo do IRS, numero cifrado, 1099)')
+// Decisao do socio (12/2026): na tabela do 1099, um link para o W-9 do
+// prestador, que o DONO DA EMPRESA (pelo portal) ou a equipe preenche no
+// modelo do IRS, imprime para o prestador assinar e salva -- fica guardado
+// para os 1099 dos anos seguintes. (A primeira versao mandava um link pessoal
+// ao prestador, por uma pagina publica; saiu.) O W-9 guarda o numero fiscal
+// (SSN/EIN) de gente que NAO e cliente da firma. Cada elo abaixo existe
+// porque, sem ele, o numero sai do sistema ou alguem salva em nome de outro:
+// a pagina publica de volta, uma regra de acesso por rota, quem salvou vindo
+// do corpo, o numero em claro, a trilha depois do numero, o portal vendo o
+// numero inteiro, o impresso gravando, a leitura que falha virando "No W-9".
 {
   const semComent = s => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1')
   const ler = a => existsSync(join(raiz, a)) ? semComent(readFileSync(join(raiz, a), 'utf8')) : ''
   const lerSql = a => existsSync(join(raiz, a)) ? readFileSync(join(raiz, a), 'utf8').replace(/--.*$/gm, '') : ''
   const confere = (nome, cond, porque) => cond ? ok(nome) : falta(nome, porque)
   const puro = ler('lib/w9.ts'), srv = ler('lib/w9-servidor.ts'), cripto = ler('lib/w9-cripto.ts')
-  const impresso = ler('lib/w9-impresso.ts'), rota = ler('app/api/w9/link/route.ts')
+  const impresso = ler('lib/w9-impresso.ts'), acesso = ler('lib/w9-acesso.ts')
   const rotaEquipe = ler('app/api/bookkeeping/w9/route.ts'), rotaImpresso = ler('app/api/bookkeeping/w9/impresso/route.ts')
-  const pagina = ler('app/w9/page.tsx'), tela = ler('components/W9DoPrestador.tsx')
-  const vendors = ler('app/api/bookkeeping/vendors/route.ts'), sql = lerSql('sql/w9-prestador-v1.sql')
+  const rotaFormulario = ler('app/api/bookkeeping/w9/formulario/route.ts')
+  const tela = ler('components/W9DoPrestador.tsx'), form = ler('components/FormularioW9.tsx')
+  const vendors = ler('app/api/bookkeeping/vendors/route.ts'), mw = ler('middleware.ts')
+  const sql = lerSql('sql/w9-prestador-v1.sql'), sql2 = lerSql('sql/w9-prestador-v2.sql')
+  const ordem = ler('scripts/ordem-das-migracoes.mjs')
   const env = existsSync(join(raiz, '.env.example')) ? readFileSync(join(raiz, '.env.example'), 'utf8') : ''
-  const todos = { puro, srv, cripto, impresso, rota, rotaEquipe, rotaImpresso, pagina, tela, vendors, sql, env }
+  const todos = { puro, srv, cripto, impresso, acesso, rotaEquipe, rotaImpresso, rotaFormulario, tela, form, vendors, mw, sql, sql2, ordem, env }
   const faltando = Object.entries(todos).filter(([, v]) => !v).map(([k]) => k)
   if (faltando.length) {
     falta('W-9: os arquivos existem', `ancora perdida e FALHA -- nao lidos: ${faltando.join(', ')}`)
@@ -4809,53 +4814,55 @@ titulo('W-9 DO PRESTADOR (link pessoal, numero cifrado, 1099)')
       const prox = txt.slice(m.index + 30).search(/\nexport /)
       return txt.slice(m.index, prox < 0 ? txt.length : m.index + 30 + prox)
     }
-    // 1. linkDoW9 e a conferencia de QUEM CHAMA da rota publica: forma antes
-    //    do banco, busca pela impressao digital, o cliente do link, o W-9 ja
-    //    recebido por ele e a situacao -- nesta ordem.
-    const fn = corpoDe(srv, 'linkDoW9')
-    const passos = [
-      /if \(!tokenBemFormado\(token\)\) return \{ situacao: 'inexistente'/,
-      /\.eq\('token_sha256', shaDoToken\(token\)\)/,
-      /from\('clients'\)[\s\S]{0,80}\.eq\('id', link\.client_id\)/,
-      /from\('payee_w9'\)\.select\('id'\)\.eq\('link_id', link\.id\)/,
-      /situacaoDoLinkW9\(link, agora,/,
-    ].map(r => fn.search(r))
-    confere('W-9: linkDoW9 confere forma, impressao digital, cliente, recebido e situacao -- nesta ordem',
-      passos.every(i => i > 0) && passos.every((i, k) => k === 0 || i > passos[k - 1]),
-      'a pagina publica aceitaria um link que nao prova nada (o link e a unica identidade ali)')
-    const usam = [], definem = []
-    for (const arq of [...arquivos(join(raiz, 'app'), ['.ts', '.tsx']), ...arquivos(join(raiz, 'lib'), ['.ts'])]) {
+    const codigo = [...arquivos(join(raiz, 'app'), ['.ts', '.tsx']), ...arquivos(join(raiz, 'lib'), ['.ts']), ...arquivos(join(raiz, 'components'), ['.tsx'])]
+
+    // 1. O pedido por link ao prestador saiu e nao volta pela porta dos fundos:
+    //    sem pagina publica, sem rota publica, ninguem cria nem usa o link.
+    const doLink = []
+    for (const arq of codigo) {
       const c = semComent(readFileSync(arq, 'utf8'))
-      if (/\blinkDoW9\(/.test(c.replace(/export async function linkDoW9\(/g, ''))) usam.push(rel(arq))
-      if (/function linkDoW9\(/.test(c)) definem.push(rel(arq))
+      if (/\b(linkDoW9|criarLinkDoW9|urlDoW9|situacaoDoLinkW9|textoDoPedidoW9)\b/.test(c) || /from\('payee_w9_links'\)\s*\.(insert|upsert)\(/.test(c)) doLink.push(rel(arq))
     }
-    confere('W-9: so a rota do link usa o link como identidade',
-      JSON.stringify(usam) === JSON.stringify(['app/api/w9/link/route.ts'])
-      && JSON.stringify(definem) === JSON.stringify(['lib/w9-servidor.ts']),
-      `o link do W-9 viraria passe para outra rota publica: ${[...usam, ...definem].join(', ')}`)
+    confere('W-9: o pedido por link ao prestador saiu (sem pagina nem rota publica, ninguem cria link)',
+      !existsSync(join(raiz, 'app', 'w9')) && !existsSync(join(raiz, 'app', 'api', 'w9'))
+      && !/'\/w9'|'\/api\/w9/.test(mw) && doLink.length === 0,
+      `o W-9 voltaria a ter uma porta sem login: ${doLink.join(', ') || 'app/w9, app/api/w9 ou o middleware'}`)
 
-    // 2. A rota publica: so POST, o token no CORPO, e o link conferido antes
-    //    de qualquer outra coisa (inclusive de gravar).
-    const verbos = [...rota.matchAll(/export\s+(?:async\s+function|const)\s+(GET|POST|PUT|PATCH|DELETE)\b/g)].map(m => m[1])
-    const post = corpoDe(rota, 'POST')
-    const iLink = post.search(/r = await linkDoW9\(db, b\?\.token\)/)
-    const depois = [...post.matchAll(/\.from\(|gravarW9\(|validarW9\(/g)].map(m => m.index)
-    confere('W-9: a rota publica so tem POST e confere o link antes de ler ou gravar',
-      JSON.stringify(verbos) === '["POST"]' && iLink > 0 && depois.length > 0 && depois.every(i => i > iLink)
-      && !/searchParams|nextUrl/.test(rota),
-      'o token iria na URL (log, Referer, historico), ou o W-9 seria gravado antes de saber quem manda')
-    confere('W-9: a pagina le o token do fragmento (#), nunca da URL',
-      /window\.location\.hash/.test(pagina) && !/[?&]token=|\.get\(\s*['"`]token['"`]\s*\)/.test(pagina),
-      'o token do link iria ao servidor no endereco (log da Vercel, Referer, historico)')
+    // 2. QUEM abre o W-9 e UMA regra (lib/w9-acesso.ts), nas tres rotas: a
+    //    equipe pelo funil do escopo por tipo, ANTES do nivel; o cliente so no
+    //    proprio cadastro, e so empresa (a mesma regra do 1099 do portal).
+    const fnAcesso = corpoDe(acesso, 'acessoAoW9')
+    confere('W-9: a regra de quem abre (acessoAoW9): equipe pelo funil, cliente so no proprio cadastro de empresa',
+      fnAcesso.search(/if \(!\(await canAccessClient\(auth, id\)\)\) return \{ erro/) > 0
+      && fnAcesso.search(/getStaffLevel\(/) > fnAcesso.search(/canAccessClient\(/)
+      && /from\('clients'\)\.select\('id, type, language'\)\.eq\('user_id', user\.id\)/.test(fnAcesso)
+      && /if \(!meu \|\| meu\.type !== 'business'\) return \{ erro/.test(fnAcesso),
+      'o assistente abriria o W-9 de uma empresa, ou um cliente abriria o W-9 de outro pelo id')
+    const usamAcesso = []
+    for (const [nome, txt] of [['rotaEquipe', rotaEquipe], ['rotaImpresso', rotaImpresso], ['rotaFormulario', rotaFormulario]]) {
+      if (/acessoAoW9\([^)]*await getAuth\(\), getUser\)/.test(txt)) usamAcesso.push(nome)
+    }
+    confere('W-9: as tres rotas perguntam quem abre pela MESMA regra',
+      usamAcesso.length === 3,
+      `uma rota do W-9 decidiria o acesso do seu jeito (so estas usam acessoAoW9: ${usamAcesso.join(', ')})`)
 
-    // 3. O banco guarda a impressao digital do link, nunca o token.
-    const ins = (srv.match(/from\('payee_w9_links'\)\.insert\(\{([\s\S]*?)\}\)/) || [])[1] || ''
-    const colsLink = colunasDoCreateEm(sql, 'payee_w9_links') || []
-    confere('W-9: o banco guarda a impressao digital do link, nunca o token',
-      /token_sha256: shaDoToken\(token\)/.test(ins) && !/\btoken\s*[:,]/.test(ins.replace(/token_sha256: shaDoToken\(token\)/, ''))
-      && colsLink.includes('token_sha256') && !colsLink.includes('token')
-      && /check \(token_sha256 ~ '\^\[0-9a-f\]\{64\}\$'\)/.test(sql),
-      'quem lesse a tabela (backup, painel, vazamento) teria links que abrem o formulario')
+    // 3. Salvar: a MESMA conta no botao (GET) e na trava (POST), e a trava vem
+    //    antes de gravar. Quem salvou vem da SESSAO, nunca do corpo.
+    const get = corpoDe(rotaEquipe, 'GET'), post = corpoDe(rotaEquipe, 'POST')
+    confere('W-9: salvar -- a tela e a rota fazem a mesma conta (porQueNaoSalva), antes de gravar',
+      /semSalvar = await porQueNaoSalva\(db\)/.test(get) && /salvar: !semSalvar/.test(get)
+      && post.search(/semSalvar = await porQueNaoSalva\(db\)/) > 0
+      && post.search(/semSalvar = await porQueNaoSalva\(db\)/) < post.search(/await gravarW9\(db,/),
+      'a tela mostraria Salvar e a rota recusaria, ou a rota gravaria o que a tela esconde (o numero sem a chave)')
+    const salvar = post.slice(post.search(/if \(acao !== 'salvar'\)/))
+    confere('W-9: quem salvou vem da sessao (a equipe com staff_id, o cliente com user_id)',
+      /origem: quem\.tipo === 'equipe' \? 'equipe' : 'cliente'/.test(salvar)
+      && /staffId: quem\.tipo === 'equipe' \? quem\.userId : null/.test(salvar)
+      && /userId: quem\.tipo === 'cliente' \? quem\.userId : null/.test(salvar)
+      && !/b\?\.(origem|userId|staffId|user_id|staff_id)/.test(salvar)
+      && /if \(p\.origem === 'cliente'\) linha\.user_id = p\.userId/.test(corpoDe(srv, 'gravarW9'))
+      && /staff_id: p\.origem === 'equipe' \? p\.staffId : null/.test(corpoDe(srv, 'gravarW9')),
+      'um W-9 poderia ser salvo em nome de outra pessoa (o corpo do pedido diria quem salvou)')
 
     // 4. O numero fiscal so e gravado CIFRADO, e so a trilha o abre.
     const colsW9 = colunasDoCreateEm(sql, 'payee_w9') || []
@@ -4866,14 +4873,16 @@ titulo('W-9 DO PRESTADOR (link pessoal, numero cifrado, 1099)')
       && (grava.match(/\bd\.tin\b/g) || []).length === 2
       && colsW9.includes('tin_cifrado') && colsW9.includes('tin_final')
       && !colsW9.some(c => /^(tin|ssn|ein|itin|numero|tin_claro)$/.test(c))
+      && !/add column if not exists (tin|ssn|ein|itin|numero|tin_claro)\b/.test(sql2)
       && /length\(tin_cifrado\) >= 40/.test(sql) && /tin_final ~ '\^\[0-9\]\{4\}\$'/.test(sql),
       'o SSN ficaria legivel para quem le o banco (SQL Editor, backup, service role) -- a FTC Safeguards pede cifrado')
     confere('W-9: sem a chave nao se grava (nunca em claro "por enquanto")',
       /if \(!chaves\.size\) throw new SemChaveDoW9\(CHAVE_AUSENTE\)/.test(cripto) && /aes-256-gcm/.test(cripto)
-      && /setAAD\(aad\(clientId\)\)/.test(cripto) && /^W9_CHAVE=/m.test(env),
-      'sem W9_CHAVE o numero seria gravado em claro, ou a chave nao estaria documentada no .env.example')
+      && /setAAD\(aad\(clientId\)\)/.test(cripto) && /^W9_CHAVE=/m.test(env)
+      && /const problema = problemaDaChaveDoW9\(\)\s*if \(problema\) return problema/.test(rotaEquipe),
+      'sem W9_CHAVE o numero seria gravado em claro, a tela ofereceria salvar, ou a chave nao estaria no .env.example')
     const decifram = []
-    for (const arq of [...arquivos(join(raiz, 'app'), ['.ts', '.tsx']), ...arquivos(join(raiz, 'lib'), ['.ts']), ...arquivos(join(raiz, 'components'), ['.tsx'])]) {
+    for (const arq of codigo) {
       const c = semComent(readFileSync(arq, 'utf8'))
       if (/\bdecifrarTin\(/.test(c.replace(/export function decifrarTin\(/g, ''))) decifram.push(rel(arq))
     }
@@ -4886,68 +4895,108 @@ titulo('W-9 DO PRESTADOR (link pessoal, numero cifrado, 1099)')
       `o numero inteiro sairia sem registro de quem viu: ${decifram.join(', ')}`)
 
     // 5. Ver o numero inteiro, imprimi-lo e anular: socio e gerente, pelo
-    //    nivel, com a PROPRIA senha e o motivo; a tela obedece o que vem pronto.
-    confere('W-9: so socio e gerente revelam e anulam (podeRevelarW9)',
+    //    nivel, com a PROPRIA senha e o motivo (anular muda qual W-9 vale no
+    //    1099 e nao se desfaz); o cliente nunca. A tela pede a senha nos dois.
+    confere('W-9: so socio e gerente revelam e anulam (podeRevelarW9), e nunca pelo portal',
       /export function podeRevelarW9\(nivel: unknown\): boolean \{\s*return nivel === 'owner' \|\| nivel === 'manager'\s*\}/.test(puro)
-      && /if \(quem\.tipo !== 'equipe' \|\| !podeRevelarW9\(quem\.nivel\)\) return/.test(rotaEquipe)
-      && rotaEquipe.search(/!podeRevelarW9\(quem\.nivel\)/) < rotaEquipe.search(/anularW9\(db/)
-      && rotaEquipe.search(/conferirSenhaDaPessoa\(/) > rotaEquipe.search(/!podeRevelarW9\(quem\.nivel\)/)
-      && rotaEquipe.search(/conferirSenhaDaPessoa\(/) < rotaEquipe.search(/revelarTin\(db/),
-      'quem atende o balcao veria o SSN do prestador, ou sem senha nem motivo')
+      && /if \(quem\.tipo !== 'equipe' \|\| !podeRevelarW9\(quem\.nivel\)\) return/.test(post)
+      && post.search(/!podeRevelarW9\(quem\.nivel\)/) < post.search(/anularW9\(db/)
+      && post.search(/conferirSenhaDaPessoa\(/) > post.search(/!podeRevelarW9\(quem\.nivel\)/)
+      && post.search(/if \(senha\.ok === false\) return json\(/) > post.search(/conferirSenhaDaPessoa\(/)
+      && post.search(/if \(senha\.ok === false\) return json\(/) < post.search(/anularW9\(db/)
+      && post.search(/if \(senha\.ok === false\) return json\(/) < post.search(/revelarTin\(db/)
+      && /<input[^>]*type="password"[^>]*value=\{anular\.senha\}/.test(tela) && /acao: 'anular', id: anular\.id, senha: anular\.senha/.test(tela),
+      'quem atende o balcao (ou o cliente) veria o SSN do prestador, ou revelaria e anularia sem a propria senha e o motivo')
     const postImp = corpoDe(rotaImpresso, 'POST'), getImp = corpoDe(rotaImpresso, 'GET')
-    confere('W-9: o impresso com o numero pede nivel, senha e motivo; o sem numero nao decifra',
-      postImp.search(/podeRevelarW9\(/) > 0 && postImp.search(/conferirSenhaDaPessoa\(/) > postImp.search(/podeRevelarW9\(/)
+    confere('W-9: a copia com o numero pede equipe, nivel, senha e motivo; a mascarada nao decifra',
+      /if \(a\.quem\.tipo !== 'equipe' \|\| !podeRevelarW9\(a\.quem\.nivel\)\) return/.test(postImp)
+      && postImp.search(/conferirSenhaDaPessoa\(/) > postImp.search(/podeRevelarW9\(/)
       && postImp.search(/revelarTin\(/) > postImp.search(/conferirSenhaDaPessoa\(/)
-      && getImp.length > 0 && !/revelarTin\(|decifrarTin\(/.test(getImp),
-      'o impresso levaria o numero inteiro sem a mesma trava da tela')
+      && getImp.length > 0 && !/revelarTin\(|decifrarTin\(/.test(getImp)
+      && /return pagina\(id, a, null, null\)/.test(getImp),
+      'o impresso levaria o numero inteiro sem a mesma trava da tela, ou ao portal')
+
+    // 6. Imprimir o formulario que se acabou de preencher NAO grava nem le o
+    //    W-9: so desenha o que veio no corpo, com a assinatura em branco, e so
+    //    para pedido vindo de uma pagina do proprio sistema.
+    const verbosForm = [...rotaFormulario.matchAll(/export\s+(?:async\s+function|const)\s+(GET|POST|PUT|PATCH|DELETE)\b/g)].map(m => m[1])
+    const postForm = corpoDe(rotaFormulario, 'POST')
+    confere('W-9: imprimir o preenchido nao grava nem decifra, e a assinatura sai em branco',
+      JSON.stringify(verbosForm) === '["POST"]'
+      && !/gravarW9\(|revelarTin\(|decifrarTin\(|cifrarTin\(|\.insert\(|\.update\(|\.upsert\(|searchParams|nextUrl/.test(rotaFormulario)
+      && /assinatura: \{ tipo: 'em_branco' \}/.test(postForm)
+      && postForm.search(/if \(!daCasa\(req\)\) return/) >= 0
+      && postForm.search(/if \(!daCasa\(req\)\) return/) < postForm.search(/acessoAoW9\(/),
+      'imprimir gravaria um W-9 sem o pagador pedir, o numero iria na URL, ou um site de fora fabricaria um "W-9" no endereco do sistema')
+    confere('W-9: a tela manda imprimir por POST numa aba nova (o numero no corpo, nunca na URL)',
+      /<form method="post" action="\/api\/bookkeeping\/w9\/formulario" target="_blank"/.test(tela)
+      && /<input type="hidden" name="dados" value=\{JSON\.stringify\(form\)\} \/>/.test(tela)
+      && !/formulario\?|[?&]tin=/.test(tela),
+      'o SSN digitado iria no endereco (log da Vercel, Referer, historico do navegador)')
+
+    // 7. A tela obedece o que vem pronto do servidor; o formulario da tela usa
+    //    os MESMOS textos do IRS que a folha impressa e nao importa o impresso
+    //    (node:crypto nao vai ao navegador).
     confere('W-9: a tela obedece o `pode` do servidor (nao decide nivel)',
-      /p\.revelar &&/.test(tela) && /p\.anular &&/.test(tela) && /p\.registrar &&/.test(tela) && /p\.pedir &&/.test(tela)
+      /p\.revelar &&/.test(tela) && /p\.anular &&/.test(tela) && /p\.salvar &&/.test(tela) && /p\.imprimir &&/.test(tela)
       && !/\b(owner|manager|getStaffLevel|nivel)\b/.test(tela)
-      && /revelar: equipe && podeRevelarW9\(nivel\)/.test(rotaEquipe) && /anular: equipe && podeRevelarW9\(nivel\)/.test(rotaEquipe),
+      && /revelar: equipe && podeRevelarW9\(/.test(get) && /anular: equipe && podeRevelarW9\(/.test(get),
       'a tela e a rota decidiriam o acesso cada uma do seu jeito')
-    const tela2 = corpoDe(rotaEquipe, 'GET')
+    confere('W-9: o formulario da tela e o do IRS (os mesmos rotulos e a certificacao da folha), sem importar o impresso',
+      /^'use client'/.test(readFileSync(join(raiz, 'components/FormularioW9.tsx'), 'utf8'))
+      && !/from '@\/lib\/w9-(impresso|prova|servidor|cripto)'|node:crypto/.test(form)
+      && /CERTIFICACAO_W9\.split\('\\n'\)/.test(form) && /INSTRUCOES_DA_CERTIFICACAO/.test(form)
+      && (form.match(/\bR\.(linha1|linha2|linha3a|linha3b|linha4|linha5|linha6|linha7|parte1|parte2|ssn|ein|assineAqui|assinatura|data|solicitante)\b/g) || []).length >= 16
+      && /CERTIFICACAO_W9\.split\('\\n'\)/.test(impresso),
+      'a tela mostraria um formulario e imprimiria outro, ou o navegador tentaria carregar node:crypto')
     confere('W-9: o que vai a tela (e ao portal) nunca leva o numero inteiro',
       /function paraATela\(/.test(rotaEquipe)
       && !/tin_cifrado|decifrarTin|revelarTin/.test((rotaEquipe.match(/function paraATela\([\s\S]*?\n\}/) || [''])[0])
       && /tin: tinMascarado\(r\.tin_tipo, r\.tin_final\)/.test(rotaEquipe)
-      && !/revelarTin\(/.test(tela2)
+      && !/revelarTin\(/.test(get)
       && /tin_final/.test((srv.match(/COLUNAS_DO_W9 = ([\s\S]*?)\n(?:const|export) /) || ['', ''])[1])
       && !/tin_cifrado|\*/.test((srv.match(/COLUNAS_DO_W9 = ([\s\S]*?)\n(?:const|export) /) || ['', '*'])[1]),
       'o cliente do portal (ou a tela da equipe, sem senha) receberia o SSN do prestador')
 
-    // 6. A lista FECHADA de classificacoes e a mesma no codigo e no CHECK.
+    // 8. As listas FECHADAS do codigo e as do banco: as classificacoes (v1) e
+    //    as origens (v2) -- a que o codigo grava tem de estar no CHECK.
     const doCodigo = ((puro.match(/export const CLASSIFICACOES = \[([^\]]+)\]/) || [])[1] || '').match(/'[^']+'/g) || []
     const doBanco = ((sql.match(/check \(classificacao in \(([^)]+)\)\)/) || [])[1] || '').match(/'[^']+'/g) || []
     confere('W-9: as classificacoes do formulario e do CHECK sao as mesmas',
       doCodigo.length === 7 && JSON.stringify([...doCodigo].sort()) === JSON.stringify([...doBanco].sort()),
       `codigo ${doCodigo.join(',')} x banco ${doBanco.join(',')}: um W-9 valido seria recusado pelo banco`)
+    const origensDoCodigo = ((srv.match(/origem: ('[a-z]+'(?: \| '[a-z]+')*)\n/) || [])[1] || '').match(/'[^']+'/g) || []
+    const origensDoBanco = ((sql2.match(/check \(origem in \(([^)]+)\)\)/) || [])[1] || '').match(/'[^']+'/g) || []
+    confere('W-9: as origens que o codigo grava estao no CHECK da v2 (e a v2 roda depois da v1)',
+      JSON.stringify(origensDoCodigo) === `["'equipe'","'cliente'"]`
+      && JSON.stringify([...origensDoBanco].sort()) === `["'cliente'","'equipe'","'link'"]`
+      && /'sql\/w9-prestador-v2\.sql':\s*\['sql\/w9-prestador-v1\.sql'\]/.test(ordem),
+      `o banco recusaria o W-9 salvo pelo portal (codigo ${origensDoCodigo.join(',')} x banco ${origensDoBanco.join(',')}), ou a v2 rodaria antes das tabelas`)
 
-    // 7. O texto assinado e o do formulario, e a assinatura e a ULTIMA entrada
-    //    (Announcement 2026-20): a pagina mostra a declaracao antes do nome.
-    confere('W-9: a certificacao e a do formulario, e a assinatura vem por ultimo',
-      /Under penalties of perjury, I certify that:/.test(puro) && /My signature is the last entry of this form\./.test(puro)
-      && pagina.search(/dados\.texto\?\.declaracao/) > 0 && pagina.search(/id="w9-assinatura"/) > pagina.search(/dados\.texto\?\.declaracao/)
-      && /if \(String\(b\?\.sha \|\| ''\) !== shaDoTextoW9\(\)\)/.test(post),
-      'o prestador assinaria um texto que nao e o do IRS, ou outro texto que o mostrado')
-
-    // 8. A migracao: RLS, revoke, guarda da forma, e do W-9 so a anulacao se altera.
+    // 9. As migracoes: RLS, revoke, guarda da forma; do W-9 so a anulacao se
+    //    altera -- quem salvou (v2) inclusive.
     const tabelas = ['payee_w9_links', 'payee_w9', 'payee_w9_views']
     confere('W-9: a migracao fecha as tres tabelas e confere a forma antes dos indices',
       tabelas.every(t => new RegExp(`alter table public\\.${t} enable row level security`).test(sql)
         && new RegExp(`revoke all on public\\.${t} from anon, authenticated`).test(sql)
         && guardaDaFormaEm(sql, t)),
       'o navegador leria o W-9 com a anon key, ou a migracao adotaria calada uma tabela de mesmo nome')
-    confere('W-9: do W-9 so a anulacao se altera, do link so o encerramento; nada se apaga',
+    confere('W-9: do W-9 so a anulacao se altera (quem salvou inclusive); nada se apaga',
       /grant update \(anulado_em, anulado_por, motivo_anulacao\) on public\.payee_w9 to service_role/.test(sql)
-      && /grant update \(encerrado_em, motivo_encerramento\) on public\.payee_w9_links to service_role/.test(sql)
       && tabelas.every(t => new RegExp(`revoke update, delete, truncate on public\\.${t} from service_role`).test(sql))
-      && !/grant[^;']*delete/i.test(sql),
-      'o W-9 assinado poderia ser reescrito (nome, numero) depois de assinado')
+      && !/grant[^;']*(delete|update)/i.test(sql2)
+      && /has_column_privilege\('service_role', 'public\.payee_w9', 'user_id', 'UPDATE'\)/.test(sql2)
+      && /where encerrado_em is null;/.test(sql2),
+      'o W-9 salvo poderia ser reescrito (quem salvou, o numero) depois de salvo, ou um link ficaria aberto')
 
-    // 9. O impresso escapa tudo: lista FECHADA do que se interpola sem esc().
-    const permitidas = [/^caixa\(/, /^extra$/, /^revelado$/, /^anulado$/, /^classificacoes$/, /^tin$/, /^certificacao$/,
-      /^assinatura$/, /^marcada \? esc\(/, /^t\.startsWith\('2\.'\) \? item2\(t\) : esc\(t\)$/, /^l\.papel_assinado === true \? '/,
-      /^l\.origem === 'link' \? '/, /^ehCorporacao\(/, /^cabe3b\(/, /^confere \? '/]
+    // 10. A folha escapa tudo: lista FECHADA do que se interpola sem esc(), e
+    //     os ajudantes que a lista aceita escapam por dentro.
+    const permitidas = [/^marcada \? 'X' : ''$/, /^html$/, /^caixa\(/, /^valor\(/, /^op\('/, /^linhaDeCima$/,
+      /^p\.solicitante\.map\(l => valor\(l\)\)\.join\(''\)$/, /^caixasDoNumero\(f, '(ssn|ein)'\)$/,
+      /^certificacao$/, /^assinatura$/, /^data$/, /^CSS_DA_FOLHA_W9$/, /^folhaDoW9\(p\.folha\)$/,
+      /^revelado$/, /^anulado$/, /^folha$/, /^confere \? '/,
+      /^t\.startsWith\('2\.'\) && f\.retencaoBackup \? `<s>\$\{esc\(t\)\}<\/s>` : esc\(t\)$/,
+      /^a\.tipo === 'eletronica' \? `<p class="w9f-carimbo">\$\{esc\(a\.carimbo\)\}<\/p>` : ''$/]
     const cruas = []
     for (let i = 0; i < impresso.length; i++) {
       if (impresso[i] === '$' && impresso[i + 1] === '{') {
@@ -4958,6 +5007,15 @@ titulo('W-9 DO PRESTADOR (link pessoal, numero cifrado, 1099)')
         i = j - 1
       }
     }
+    confere('W-9: a folha escapa tudo (lista fechada do que entra sem esc)',
+      cruas.length === 0
+      && /const valor = \(v: string\) => `<div class="w9f-val">\$\{esc\(v\)\}<\/div>`/.test(impresso)
+      && /const op = \(c: string, rotulo: string\) => `<span class="w9f-op">\$\{caixa\(f\.classificacao === c\)\}\$\{esc\(rotulo\)\}<\/span>`/.test(impresso)
+      && /const assinatura = a\.tipo === 'eletronica' \? `\/s\/ \$\{esc\(a\.nome\)\}`/.test(impresso)
+      && /const data = a\.tipo === 'em_branco' \? '' : esc\(a\.data\)/.test(impresso)
+      && /<span class="w9f-dg">\$\{esc\(meus\[i\+\+\] \|\| ''\)\}<\/span>/.test(impresso)
+      && rotaImpresso.includes('<title>Form W-9 — ${escaparHtml(') && rotaFormulario.includes('<title>Form W-9 — ${escaparHtml('),
+      `texto digitado entraria cru no HTML: ${cruas.join(' | ') || 'um ajudante da folha ou o titulo de uma rota'}`)
     // A barra devolve { css, html }: interpolada inteira, sai "[object Object]"
     // no lugar dela (o typecheck aceita objeto dentro de template). Foi o que o
     // impresso do W-9 fez na primeira versao -- e so o teste no navegador viu.
@@ -4966,22 +5024,22 @@ titulo('W-9 DO PRESTADOR (link pessoal, numero cifrado, 1099)')
       if (/\$\{\s*barraDoRelatorio\(/.test(semComent(readFileSync(arq, 'utf8')))) barraCrua.push(rel(arq))
     }
     confere('Nenhum impresso interpola a barra inteira (${barraDoRelatorio(...)})',
-      barraCrua.length === 0 && /const barra = barraDoRelatorio\(\{ voltarPara: voltar \}\)/.test(rotaImpresso)
-      && /\$\{barra\.html\}/.test(rotaImpresso) && /\$\{barra\.css\}/.test(rotaImpresso),
-      `a barra sairia "[object Object]" (sem Voltar nem Imprimir): ${barraCrua.join(', ')}`)
-    confere('W-9: o impresso escapa tudo (lista fechada do que entra sem esc)',
-      cruas.length === 0 && /const tin = p\.tinInteiro \? esc\(p\.tinInteiro\) : esc\(tinMascarado\(/.test(impresso),
-      `texto digitado pelo prestador entraria cru no HTML: ${cruas.join(' | ')}`)
+      barraCrua.length === 0
+      && [rotaImpresso, rotaFormulario].every(r => /const barra = barraDoRelatorio\(\{ voltarPara: voltar,/.test(r)
+        && /\$\{barra\.html\}/.test(r) && /\$\{barra\.css\}/.test(r)),
+      `a barra sairia "[object Object]" (sem Voltar nem Imprimir): ${barraCrua.join(', ') || 'o impresso ou o formulario do W-9'}`)
 
-    // 10. O 1099: a coluna le pela leitura unica, a leitura que falha nao vira
-    //     "No W-9 on file", e o texto do prestador sai escapado.
+    // 11. O 1099: a coluna le pela leitura unica, a leitura que falha nao vira
+    //     "No W-9 on file", o texto digitado sai escapado e o convite a
+    //     preencher so aparece na tela (no papel do 1099 nao diz nada).
     confere('W-9: a coluna do 1099 le por situacaoDosW9/resumoDoW9 e a falha diz que nao leu',
       /try \{ w9 = await situacaoDosW9\(db, clientId\) \} catch/.test(vendors)
-      && /resumoDoW9\(\{ atual: w9\.atuais\.get\(chave\)/.test(vendors)
+      && /return resumoDoW9\(\{ atual: w9\.atuais\.get\(chave\) \|\| null \}\)/.test(vendors)
       && /if \(!r\) return `<td class="w9"><a class="det" href="\$\{href\}">\? not read/.test(vendors)
       && /const href = esc\(/.test(vendors) && /\$\{esc\(r\.curto\)\}/.test(vendors) && /\$\{esc\(r\.detalhe\)\}/.test(vendors)
+      && /r\.situacao === 'falta' \? ' so-tela' : ''/.test(vendors)
       && /isClient \? '\/portal\/w9' : '\/dashboard\/w9'/.test(vendors),
-      'a leitura que falha diria "No W-9 on file" e mandaria pedir de novo o que ja esta guardado, ou o nome digitado pelo prestador entraria cru')
+      'a leitura que falha diria "No W-9 on file", o nome digitado entraria cru, ou o convite a preencher sairia impresso no 1099')
     confere('W-9: a chave do W-9 e a do 1099 (chaveDoNome)',
       /export function chaveDoPrestadorW9\(nome: unknown\): string \{\s*return chaveDoNome\(String\(nome \?\? ''\)\)/.test(puro),
       'o W-9 guardado nao apareceria na linha do prestador (grafias diferentes, chaves diferentes)')

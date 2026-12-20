@@ -1,10 +1,9 @@
-// lib/w9-prova.ts — o que PROVA o W-9: o sha256 do texto que a pessoa
-// assinou, a forma canônica do W-9 gravado (e o sha256 dela) e o token do
-// link pessoal.
+// lib/w9-prova.ts — o que PROVA o W-9: o sha256 do texto que saiu no
+// formulário e a forma canônica do W-9 gravado (e o sha256 dela).
 //
 // Usa o node (crypto) e por isso fica fora de lib/w9.ts, que vai ao
-// navegador. Puro de banco: a rota pública, a rota da equipe, o impresso e
-// os testes conferem pelas MESMAS funções.
+// navegador. Puro de banco: a rota, o impresso e os testes conferem pelas
+// MESMAS funções.
 //
 // O sha256 do DOCUMENTO cobre o número CIFRADO, nunca o número em claro: o
 // SSN tem só 9 dígitos, e um sha256 que dependesse dele com o resto da linha
@@ -13,26 +12,15 @@
 // recalcula e diz se confere.
 
 import { createHash } from 'node:crypto'
-import { textoAssinadoDoW9, VALIDADE_DO_LINK_W9_DIAS } from './w9.ts'
-import { gerarToken, tokenBemFormado, shaDoToken } from './aceite-por-link.ts'
-
-// O token é o MESMO do aceite pelo link: 32 bytes do sorteio do sistema, em
-// base64url; o banco guarda só a impressão digital.
-export { gerarToken, tokenBemFormado, shaDoToken }
-
-const DIA_MS = 24 * 60 * 60 * 1000
+import { textoAssinadoDoW9 } from './w9.ts'
 
 export function sha256(s: string): string {
   return createHash('sha256').update(String(s), 'utf8').digest('hex')
 }
 
-/** O sha256 do texto que se assina agora (a página devolve o que MOSTROU). */
+/** O sha256 do texto que sai no formulário agora (a Parte II e o que vem com ela). */
 export function shaDoTextoW9(): string {
   return sha256(textoAssinadoDoW9())
-}
-
-export function expiraEmW9(agora: Date): string {
-  return new Date(agora.getTime() + VALIDADE_DO_LINK_W9_DIAS * DIA_MS).toISOString()
 }
 
 /**
@@ -48,6 +36,14 @@ export const CAMPOS_DO_DOCUMENTO_W9 = [
   'assinatura', 'assinado_em', 'data_do_papel', 'papel_assinado', 'ip', 'navegador',
   'texto_versao', 'texto_sha256',
 ] as const
+
+/**
+ * Campos que nasceram DEPOIS da lista acima (sql/w9-prestador-v2.sql): entram
+ * na forma canônica só quando têm valor. Assim o W-9 gravado antes deles não
+ * muda de sha256 (seguiria "confere"), e o gravado depois cobre quem o salvou
+ * — tirar o `user_id` de uma linha, ou pôr um onde não havia, muda o sha256.
+ */
+export const CAMPOS_ACRESCENTADOS_W9 = ['user_id'] as const
 
 const BOOLEANOS = new Set(['socios_estrangeiros', 'retencao_backup'])
 const INSTANTES = new Set(['assinado_em'])
@@ -70,6 +66,10 @@ export function canonicoDoW9(linha: Record<string, any>): string {
     }
     return [c, v === null || v === undefined ? '' : String(v)]
   })
+  for (const c of CAMPOS_ACRESCENTADOS_W9) {
+    const v = linha?.[c]
+    if (v !== null && v !== undefined && String(v) !== '') pares.push([c, String(v)])
+  }
   return JSON.stringify(pares)
 }
 

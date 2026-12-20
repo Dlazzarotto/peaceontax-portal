@@ -1,41 +1,39 @@
-// /api/bookkeeping/w9 — o W-9 de UM prestador de um cliente (a tela que o 1099 abre)
+// /api/bookkeeping/w9 — o W-9 de UM prestador de um cliente (a tela que a
+// coluna "W-9" do 1099 abre)
 //
 // GET  ?clientId&prestador
-//        → o W-9 que vale (sem o número inteiro), o histórico, o link aberto
-//          e o que quem chama pode fazer
-// POST { acao: 'pedir', clientId, prestador, email?, lang? }
-//        → o link pessoal (e o e-mail, se veio endereço); devolve o endereço
-//          para copiar (WhatsApp, SMS) — o token só existe nesta resposta
-// POST { acao: 'encerrar_link', clientId, prestador }
-// POST { acao: 'registrar', clientId, prestador, dados, dataDoPapel, papelAssinado }
-//        → a equipe digita o W-9 que veio em PAPEL
+//        → o W-9 que vale (sem o número inteiro), o histórico, o quadro do
+//          solicitante para o formulário e o que quem chama pode fazer
+// POST { acao: 'salvar', clientId, prestador, dados, papelAssinado, dataDoPapel }
+//        → grava o W-9 que o pagador preencheu no modelo do IRS: a equipe
+//          (origem 'equipe') ou o cliente empresa pelo portal ('cliente');
+//          quem salvou vem da sessão, nunca do corpo
 // POST { acao: 'revelar', id, senha, motivo }
 //        → o número inteiro na tela: sócio e gerente, com a PRÓPRIA senha e o
 //          motivo (princípio 3); a trilha (payee_w9_views) vem antes
-// POST { acao: 'anular', id, motivo } → sócio e gerente; nunca apaga
+// POST { acao: 'anular', id, senha, motivo } → sócio e gerente, com a PRÓPRIA senha e o
+//        motivo; nunca apaga (o anterior volta a valer)
 //
-// QUEM: a equipe com `canAccessClient` (o escopo por tipo vale aqui: o W-9
-// é da empresa); e o CLIENTE empresa, pelo portal, só no próprio cadastro —
-// a mesma regra do 1099 do portal —, e só ver, pedir e encerrar o pedido.
-// O número inteiro nunca vai ao portal.
+// QUEM: lib/w9-acesso.ts — a equipe com `canAccessClient` (o escopo por tipo
+// vale aqui: o W-9 é da empresa) e o CLIENTE empresa, pelo portal, só no
+// próprio cadastro. O número inteiro nunca vai ao portal.
 
 import { NextRequest, NextResponse } from 'next/server'
-import { getAuth, canAccessClient, serviceDb } from '@/lib/api-auth'
+import { getAuth, serviceDb } from '@/lib/api-auth'
 import { getUser } from '@/lib/supabase-server'
-import { getStaffLevel } from '@/lib/staff-perms'
 import { conferirSenhaDaPessoa } from '@/lib/senha-da-pessoa'
 import { dataDaFirma } from '@/lib/dia-da-firma'
-import { emailDoLink } from '@/lib/aceite-por-link'
-import { APP_URL, enviarEmail, emailComMarca } from '@/lib/avisos'
-import { escaparHtml } from '@/lib/relatorio-barra'
+import { ipDe, navegadorDe } from '@/lib/aceite-por-clique'
 import {
-  validarW9, w9Atual, resumoDoW9, tinMascarado, dataDoW9, urlDoW9, textoDoPedidoW9, idiomaDoW9, podeRevelarW9,
-  chaveDoPrestadorW9, ROTULO_DA_CLASSIFICACAO, ehCorporacao,
+  validarW9, w9Atual, resumoDoW9, tinMascarado, dataDoW9, podeRevelarW9, assinadoPeloPrestador,
+  chaveDoPrestadorW9, ROTULO_DA_CLASSIFICACAO, ehCorporacao, TELA_W9,
 } from '@/lib/w9'
-import { chaveDoW9Configurada, problemaDaChaveDoW9, SemChaveDoW9 } from '@/lib/w9-cripto'
+import { problemaDaChaveDoW9, SemChaveDoW9 } from '@/lib/w9-cripto'
+import { linhasDoSolicitante } from '@/lib/w9-impresso'
+import { acessoAoW9, recusouW9, type QuemAbreOW9 } from '@/lib/w9-acesso'
 import {
-  historicoDoPrestador, criarLinkDoW9, encerrarLinkDoW9, gravarW9, revelarTin, anularW9, clienteDoW9,
-  w9Disponivel, FaltaMigracaoDoW9, MIGRACAO_W9,
+  historicoDoPrestador, gravarW9, revelarTin, anularW9, clienteDoW9, salvarW9Disponivel,
+  FaltaMigracaoDoW9, FaltaMigracaoDoW9Portal, MIGRACAO_W9,
 } from '@/lib/w9-servidor'
 
 export const dynamic = 'force-dynamic'
@@ -43,29 +41,34 @@ export const dynamic = 'force-dynamic'
 const UUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/
 const json = (corpo: any, status = 200) => NextResponse.json(corpo, { status })
 
-type Quem = { tipo: 'equipe'; userId: string; nivel: string } | { tipo: 'cliente'; userId: string }
-
-/** QUEM chama e se pode abrir ESTE cliente: a equipe pelo funil; o cliente, só o próprio cadastro de empresa. */
-async function quemChama(clientId: string): Promise<Quem | NextResponse> {
-  if (!UUID.test(String(clientId || ''))) return json({ error: 'clientId inválido' }, 400)
-  const auth = await getAuth()
-  if (auth?.isStaff) {
-    if (!(await canAccessClient(auth, clientId))) return json({ error: 'Sem acesso' }, 403)
-    return { tipo: 'equipe', userId: auth.userId, nivel: String(await getStaffLevel(auth.userId)) }
-  }
-  const user = await getUser()
-  if (!user) return json({ error: 'Acesso restrito' }, 403)
-  const { data: own, error } = await serviceDb().from('clients').select('id, type').eq('user_id', user.id)
-  if (error) return json({ error: `Cadastro não lido: ${error.message}` }, 500)
-  const mine = (own || []).find((c: any) => c.id === clientId)
-  if (!mine || mine.type !== 'business') return json({ error: 'Acesso restrito' }, 403)
-  return { tipo: 'cliente', userId: user.id }
+/** QUEM chama e se pode abrir ESTE cliente (a regra mora em lib/w9-acesso.ts). */
+async function quemChama(clientId: unknown): Promise<QuemAbreOW9 | NextResponse> {
+  const a = await acessoAoW9(clientId, await getAuth(), getUser)
+  return recusouW9(a) ? json({ error: a.erro }, a.status) : a
 }
 
-const falha = (e: any) => {
-  if (e instanceof FaltaMigracaoDoW9) return json({ error: MIGRACAO_W9 }, 409)
-  if (e instanceof SemChaveDoW9) return json({ error: e.message }, 409)
+/**
+ * A recusa, para quem chama: a equipe lê o motivo técnico (qual migração, a
+ * chave); o cliente lê que salvar ainda não está disponível — o nome de um
+ * arquivo SQL não diz nada a ele.
+ */
+const falha = (e: any, quem?: QuemAbreOW9) => {
+  const tecnico = e instanceof FaltaMigracaoDoW9 || e instanceof FaltaMigracaoDoW9Portal || e instanceof SemChaveDoW9
+  if (tecnico) return json({ error: quem?.tipo === 'cliente' ? TELA_W9[quem.idioma].semSalvar : String(e.message) }, 409)
   return json({ error: String(e?.message || e) }, 500)
+}
+
+/**
+ * Por que não dá para salvar agora (null = dá): a chave (o número nunca vai
+ * em claro) e as duas migrações. A MESMA conta no GET (o botão) e no POST (a
+ * trava) — a tela não esconde o que a rota aceitaria, nem oferece o que ela
+ * recusa.
+ */
+async function porQueNaoSalva(db: any): Promise<string | null> {
+  const problema = problemaDaChaveDoW9()
+  if (problema) return problema
+  const s = await salvarW9Disponivel(db)
+  return s.ok === false ? s.motivo : null
 }
 
 /** O W-9 para a tela: tudo, menos o número inteiro. */
@@ -73,12 +76,13 @@ function paraATela(r: any, atualId: string | null) {
   return {
     id: r.id, atual: r.id === atualId, origem: r.origem, criadoEm: r.criado_em, data: dataDoW9(r),
     nome: r.nome, nomeEmpresa: r.nome_empresa, classificacao: r.classificacao, llcTipo: r.llc_tipo,
+    outraClassificacao: r.outra_classificacao,
     rotuloClassificacao: `${ROTULO_DA_CLASSIFICACAO[r.classificacao as keyof typeof ROTULO_DA_CLASSIFICACAO] || r.classificacao}${r.llc_tipo ? ` (${r.llc_tipo})` : ''}${r.outra_classificacao ? ` — ${r.outra_classificacao}` : ''}`,
     corporacao: ehCorporacao(r.classificacao, r.llc_tipo),
     endereco: r.endereco, cidadeEstadoCep: r.cidade_estado_cep, numerosConta: r.numeros_conta,
     codigoIsencao: r.codigo_isencao, codigoFatca: r.codigo_fatca, sociosEstrangeiros: r.socios_estrangeiros,
     tin: tinMascarado(r.tin_tipo, r.tin_final), tinTipo: r.tin_tipo, retencaoBackup: r.retencao_backup,
-    assinatura: r.assinatura, papelAssinado: r.papel_assinado,
+    assinado: assinadoPeloPrestador(r),
     anulado: r.anulado_em ? { em: r.anulado_em, motivo: r.motivo_anulacao } : null,
   }
 }
@@ -92,36 +96,38 @@ export async function GET(req: NextRequest) {
   if (!chaveDoPrestadorW9(prestador)) return json({ error: 'Informe o prestador (o nome como está no livro).' }, 400)
 
   const db = serviceDb()
-  const { data: cliente, error: eCli } = await db.from('clients').select('name, business_name').eq('id', clientId).maybeSingle()
+  const { data: cliente, error: eCli } = await db.from('clients')
+    .select('name, business_name, address_line1, address_line2, city, state, zip').eq('id', clientId).maybeSingle()
   if (eCli) return json({ error: `Cliente não lido: ${eCli.message}` }, 500)
   let hist: Awaited<ReturnType<typeof historicoDoPrestador>>
-  try { hist = await historicoDoPrestador(db, clientId, prestador) } catch (e) { return falha(e) }
+  try { hist = await historicoDoPrestador(db, clientId, prestador) } catch (e) { return falha(e, quem) }
   const equipe = quem.tipo === 'equipe'
-  const nivel = equipe ? (quem as any).nivel : null
+  const T = TELA_W9[quem.idioma]
   const base = {
-    modo: quem.tipo, cliente: { id: clientId, nome: (cliente as any)?.business_name || (cliente as any)?.name || '' },
-    prestador, chaveConfigurada: chaveDoW9Configurada(),
-    // Só a equipe lê o porquê (o cliente vê que o pedido não está disponível).
-    chaveAviso: equipe ? problemaDaChaveDoW9() : null,
+    modo: quem.tipo, idioma: quem.idioma, prestador,
+    cliente: { id: clientId, nome: (cliente as any)?.business_name || (cliente as any)?.name || '', solicitante: linhasDoSolicitante(cliente as any) },
   }
-  if (!hist) return json({ ...base, disponivel: false, aviso: MIGRACAO_W9, historico: [], atual: null, linkAberto: null, pode: {} })
+  if (!hist) {
+    return json({ ...base, disponivel: false, aviso: equipe ? MIGRACAO_W9 : T.indisponivel, historico: [], atual: null, pode: {} })
+  }
+
+  // Sem a chave ou sem as migrações, dá para preencher e imprimir — e a tela
+  // diz por que não salva.
+  let semSalvar: string | null
+  try { semSalvar = await porQueNaoSalva(db) } catch (e) { return falha(e, quem) }
 
   const atual = w9Atual(hist.registros)
-  const aberto = hist.links.find((l: any) => !l.encerrado_em) || null
-  const resumo = resumoDoW9({ atual, link: aberto ? { criado_em: aberto.criado_em, expira_em: aberto.expira_em } : null, agora: new Date() })
   return json({
     ...base, disponivel: true,
-    resumo,
+    resumo: resumoDoW9({ atual }),
     atual: atual ? paraATela(atual, atual.id) : null,
     historico: hist.registros.map((r: any) => paraATela(r, atual?.id || null)),
-    linkAberto: aberto ? { criadoEm: aberto.criado_em, expiraEm: aberto.expira_em, email: aberto.email } : null,
-    // Sem a chave, pedir e registrar só levariam a um formulário que não grava.
+    semSalvar: semSalvar ? (equipe ? semSalvar : T.semSalvar) : null,
     pode: {
-      pedir: base.chaveConfigurada,
-      registrar: equipe && base.chaveConfigurada,
-      imprimir: equipe,
-      revelar: equipe && podeRevelarW9(nivel),
-      anular: equipe && podeRevelarW9(nivel),
+      salvar: !semSalvar,
+      imprimir: true,
+      revelar: equipe && podeRevelarW9((quem as any).nivel),
+      anular: equipe && podeRevelarW9((quem as any).nivel),
     },
   })
 }
@@ -143,75 +149,45 @@ export async function POST(req: NextRequest) {
     if (quem.tipo !== 'equipe' || !podeRevelarW9(quem.nivel)) return json({ error: 'Só o sócio e o gerente veem o número inteiro e anulam um W-9.' }, 403)
     const motivo = String(b?.motivo || '').trim()
     if (motivo.length < 3) return json({ error: 'Diga o motivo.' }, 400)
+    // Os dois atos pedem a PRÓPRIA senha (princípio 3): ver o número inteiro e
+    // anular — anular muda qual W-9 vale no 1099 e não se desfaz.
+    const senha = await conferirSenhaDaPessoa(quem.userId, b?.senha, acao === 'anular'
+      ? 'anular muda qual W-9 vale no 1099, e não se desfaz.'
+      : 'o número fiscal inteiro é o dado mais sensível do sistema.')
+    if (senha.ok === false) return json({ error: senha.erro }, senha.status)
     if (acao === 'anular') {
-      try { await anularW9(db, { id, por: quem.userId, motivo }) } catch (e) { return falha(e) }
+      try { await anularW9(db, { id, por: quem.userId, motivo }) } catch (e) { return falha(e, quem) }
       return json({ ok: true, message: 'W-9 anulado. O que vale passa a ser o anterior, se houver.' })
     }
-    const senha = await conferirSenhaDaPessoa(quem.userId, b?.senha, 'o número fiscal inteiro é o dado mais sensível do sistema.')
-    if (senha.ok === false) return json({ error: senha.erro }, senha.status)
     try {
       const r = await revelarTin(db, { id, staffId: quem.userId, motivo, acao: 'revelar' })
       return json({ ok: true, tin: r.tin, tipo: r.tipo, message: 'Número mostrado. A consulta ficou registrada (quem, quando e o motivo).' })
-    } catch (e) { return falha(e) }
+    } catch (e) { return falha(e, quem) }
   }
 
+  if (acao !== 'salvar') return json({ error: 'acao inválida' }, 400)
   const clientId = String(b?.clientId || '')
   const quem = await quemChama(clientId)
   if (quem instanceof NextResponse) return quem
   const prestador = String(b?.prestador || '').replace(/\s+/g, ' ').trim()
   if (!chaveDoPrestadorW9(prestador)) return json({ error: 'Informe o prestador (o nome como está no livro).' }, 400)
 
-  if (acao === 'pedir') {
-    // Sem a chave, o prestador preencheria um formulário que não pode ser gravado.
-    const problema = problemaDaChaveDoW9()
-    if (problema) return json({ error: problema }, 409)
-    try { if (!(await w9Disponivel(db))) return json({ error: MIGRACAO_W9 }, 409) } catch (e) { return falha(e) }
-    const bruto = String(b?.email ?? '').trim()
-    const email = bruto ? emailDoLink(bruto) : null
-    if (bruto && !email) return json({ error: `E-mail inválido: ${bruto}` }, 400)
-    const lang = idiomaDoW9(b?.lang)
-    // O nome de quem pede vai no e-mail ("<cliente> pediu o seu W-9"): lido
-    // ANTES de criar o link — sem ele, o prestador não saberia quem pede.
-    const { data: cliente, error: eCli } = await db.from('clients').select('name, business_name').eq('id', clientId).maybeSingle()
-    if (eCli || !cliente) return json({ error: `Cliente não lido: ${eCli?.message || 'não encontrado'}` }, 500)
-    let link: Awaited<ReturnType<typeof criarLinkDoW9>>
-    try { link = await criarLinkDoW9(db, { clientId, prestador, email, por: quem.userId }) } catch (e) { return falha(e) }
-    const url = urlDoW9(APP_URL, link.token, lang)
-    let envio: { ok: boolean; motivo?: string } | null = null
-    if (email) {
-      const t = textoDoPedidoW9(lang, (cliente as any).business_name || (cliente as any).name || '')
-      // O nome do cliente é digitado por ele no convite: escapado.
-      envio = await enviarEmail(email, t.assunto, emailComMarca({
-        lang, corpoHtml: t.paragrafos.map(p => `<p>${escaparHtml(p)}</p>`).join(''), botao: { texto: t.botao, url },
-      }))
-    }
-    return json({
-      ok: true, url, expiraEm: link.expiraEm, email: envio,
-      message: email
-        ? (envio?.ok ? `Link enviado para ${email}. Vale até ${dataDoW9({ criado_em: link.expiraEm })}.` : `O link foi criado, mas o e-mail NÃO saiu (${envio?.motivo || 'sem motivo'}). Copie o link e mande por outro canal.`)
-        : `Link criado. Copie e mande ao prestador; vale até ${dataDoW9({ criado_em: link.expiraEm })}.`,
+  const v = validarW9({ ...(b?.dados || {}), papelAssinado: b?.papelAssinado === true, dataDoPapel: b?.dataDoPapel },
+    { lang: quem.idioma, hoje: dataDaFirma() })
+  if (v.ok === false) return json({ error: v.erros.map(x => x.texto).join(' '), erros: v.erros }, 400)
+  // A mesma conta do botão, ANTES de gravar: sem a chave o número iria em claro.
+  let semSalvar: string | null
+  try { semSalvar = await porQueNaoSalva(db) } catch (e) { return falha(e, quem) }
+  if (semSalvar) return json({ error: quem.tipo === 'cliente' ? TELA_W9[quem.idioma].semSalvar : semSalvar }, 409)
+  const get = (n: string) => req.headers.get(n)
+  try {
+    await gravarW9(db, {
+      clientId, prestador, dados: v.dados, papelAssinado: v.papelAssinado, dataDoPapel: v.dataDoPapel,
+      origem: quem.tipo === 'equipe' ? 'equipe' : 'cliente',
+      staffId: quem.tipo === 'equipe' ? quem.userId : null,
+      userId: quem.tipo === 'cliente' ? quem.userId : null,
+      ip: ipDe(get), navegador: navegadorDe(get),
     })
-  }
-
-  if (acao === 'encerrar_link') {
-    try {
-      const n = await encerrarLinkDoW9(db, { clientId, prestador, motivo: 'encerrado por quem pediu' })
-      return json({ ok: true, message: n ? 'Pedido encerrado: o link deixou de valer.' : 'Não havia pedido aberto.' })
-    } catch (e) { return falha(e) }
-  }
-
-  if (acao === 'registrar') {
-    if (quem.tipo !== 'equipe') return json({ error: 'Só a equipe registra um W-9 de papel.' }, 403)
-    const v = validarW9({ ...(b?.dados || {}), dataDoPapel: b?.dataDoPapel }, { origem: 'equipe', lang: 'pt', hoje: dataDaFirma() })
-    if (v.ok === false) return json({ error: v.erros.map(x => x.texto).join(' '), erros: v.erros }, 400)
-    try {
-      await gravarW9(db, {
-        clientId, prestador, origem: 'equipe', staffId: quem.userId, dados: v.dados,
-        dataDoPapel: v.dataDoPapel, papelAssinado: b?.papelAssinado === true ? true : b?.papelAssinado === false ? false : null,
-      })
-    } catch (e) { return falha(e) }
-    return json({ ok: true, avisos: v.avisos, message: 'W-9 registrado.' })
-  }
-
-  return json({ error: 'acao inválida' }, 400)
+  } catch (e) { return falha(e, quem) }
+  return json({ ok: true, avisos: v.avisos, message: TELA_W9[quem.idioma].salvo })
 }

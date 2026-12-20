@@ -28,14 +28,14 @@ export class SemChaveDoW9 extends Error {
   constructor(motivo: string) { super(motivo) }
 }
 
-export const CHAVE_AUSENTE = 'A chave de criptografia do W-9 (W9_CHAVE) não está configurada na Vercel: o W-9 não pode ser gravado. Gere com `openssl rand -base64 32` e cadastre em Settings → Environment Variables.'
+export const CHAVE_AUSENTE = 'A chave de criptografia do W-9 (W9_CHAVE) não está configurada na Vercel: dá para preencher e imprimir o W-9, mas não para salvar. Gere a chave com o comando openssl rand -base64 32 e cadastre em Settings → Environment Variables, com o nome W9_CHAVE.'
 
 type Ambiente = Record<string, string | undefined>
 
 function decodificar(nome: string, valor: string): Buffer {
   const b = Buffer.from(valor.trim(), 'base64')
   if (b.length !== 32) {
-    throw new SemChaveDoW9(`${nome} inválida: precisa ser 32 bytes em base64 (gere com \`openssl rand -base64 32\`); tem ${b.length}.`)
+    throw new SemChaveDoW9(`${nome} inválida: precisa ser 32 bytes em base64 (gere com o comando openssl rand -base64 32); tem ${b.length}.`)
   }
   return b
 }

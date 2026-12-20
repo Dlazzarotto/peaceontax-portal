@@ -4,9 +4,7 @@ import { papelDoLogin } from '@/lib/papeis'
 
 // '/aceite': a página do link pessoal do aceite do contrato, mandado por
 // e-mail — quem abre não tem login (é o link que identifica).
-// '/w9': a página do link pessoal do W-9 do prestador do cliente — o mesmo
-// desenho: quem abre não tem login, o link é que identifica.
-const PUBLIC = ['/login', '/invite', '/reset-password', '/auth/callback', '/api/invite', '/agendar', '/privacy', '/terms', '/privacidade', '/staff-setup', '/aceite', '/w9']
+const PUBLIC = ['/login', '/invite', '/reset-password', '/auth/callback', '/api/invite', '/agendar', '/privacy', '/terms', '/privacidade', '/staff-setup', '/aceite']
 
 // APIs públicas: sem sessão necessária
 const API_PUBLIC = [
@@ -24,9 +22,6 @@ const API_PUBLIC = [
   // O aceite do contrato pelo link do e-mail: quem chama não tem login. A rota
   // confere o LINK (linkDoAceite: impressão digital, prazo, e-mail do cadastro).
   '/api/aceite/link',
-  // O W-9 do prestador pelo link pessoal: quem chama não tem login. A rota
-  // confere o LINK (linkDoW9: impressão digital, prazo, um envio por link).
-  '/api/w9/link',
 ]
 
 const FIRM_ONLY   = ['/dashboard', '/clients', '/invitations', '/bookkeeping', '/reports', '/settings']

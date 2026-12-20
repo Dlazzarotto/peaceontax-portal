@@ -1,22 +1,26 @@
-// testes/w9.mts — o Form W-9 do prestador (lib/w9.ts e lib/w9-prova.ts)
+// testes/w9.mts — o Form W-9 do prestador (lib/w9.ts, lib/w9-prova.ts e lib/w9-impresso.ts)
 //
-// Decisão do sócio (12/2026): na tabela do 1099, um link para o prestador
-// preencher o W-9, que fica GUARDADO para os 1099 dos anos seguintes. Aqui:
-// o número fiscal (o que se recusa e o que só se avisa), o formulário, qual
-// W-9 vale, o link, a célula do 1099, o carimbo da assinatura eletrônica e o
-// sha256 do texto e do documento.
+// Decisão do sócio (12/2026): na tabela do 1099, um link para o W-9 do
+// prestador, que o DONO DA EMPRESA (ou a equipe) preenche no modelo do IRS,
+// imprime para o prestador assinar e salva — o W-9 fica guardado para os 1099
+// dos anos seguintes. Aqui: o número fiscal (o que se recusa e o que só se
+// avisa), o formulário, qual W-9 vale, a célula do 1099, o sha256 do texto e
+// do documento, e a FOLHA no modelo do IRS (o que se digita sai escapado, o
+// número guardado sai mascarado, a assinatura sai em branco).
 
 import {
-  validarTin, digitosDoTin, tinFormatado, tinMascarado, finalDoTin, validarW9, ehCorporacao, cabe3b,
-  w9Atual, w9sAtuaisPorChave, situacaoDoLinkW9, urlDoW9, resumoDoW9, carimboDaAssinatura, textoDoPedidoW9,
-  chaveDoPrestadorW9, textoAssinadoDoW9, CERTIFICACAO_W9, DECLARACAO_ELETRONICA, CLASSIFICACOES, idiomaDoW9,
-  textoDoErro, dataValidaDoW9, dataDoW9, MOTIVO_RECEBIDO, MOTIVO_SUBSTITUIDO, VERSAO_DO_TEXTO_W9, AJUDA_W9,
-  RESUMO_DA_CERTIFICACAO,
+  validarTin, digitosDoTin, tinFormatado, tinMascarado, tinDigitado, finalDoTin, validarW9, ehCorporacao, cabe3b,
+  w9Atual, w9sAtuaisPorChave, resumoDoW9, carimboDaAssinatura, assinadoPeloPrestador, chaveDoPrestadorW9,
+  textoAssinadoDoW9, CERTIFICACAO_W9, INSTRUCOES_DA_CERTIFICACAO, DEFINICAO_DE_PESSOA_DOS_EUA, CLASSIFICACOES,
+  idiomaDoW9, textoDoErro, dataValidaDoW9, dataDoW9, VERSAO_DO_TEXTO_W9, AJUDA_W9, RESUMO_DA_CERTIFICACAO,
+  TELA_W9, ROTULOS_W9, ROTULO_DA_CLASSIFICACAO,
 } from '../lib/w9.ts'
+import { shaDoTextoW9, sha256, canonicoDoW9, shaDoDocumentoW9, CAMPOS_DO_DOCUMENTO_W9, CAMPOS_ACRESCENTADOS_W9 } from '../lib/w9-prova.ts'
 import {
-  shaDoTextoW9, sha256, canonicoDoW9, shaDoDocumentoW9, CAMPOS_DO_DOCUMENTO_W9, expiraEmW9, gerarToken,
-  tokenBemFormado, shaDoToken,
-} from '../lib/w9-prova.ts'
+  camposDoFormulario, camposDaLinha, assinaturaDaLinha, linhasDoSolicitante, folhaDoW9, htmlDoW9,
+  htmlDoFormularioPreenchido, CSS_DA_FOLHA_W9, CSS_DO_W9,
+} from '../lib/w9-impresso.ts'
+import { escaparHtml } from '../lib/relatorio-barra.ts'
 import { chaveDoPrestador } from '../lib/relatorio-1099.ts'
 
 let passou = 0, falhou = 0
@@ -86,23 +90,44 @@ for (let k = 0; k < 4000; k++) {
 eq('varredura: número impossível nunca passa', impossivelPassou, 0)
 eq('varredura: o possível passa e o formatado volta aos mesmos dígitos', idaEVolta, 0)
 
+// O número enquanto se digita: só dígitos, até 9, com os hífens do formulário.
+eq('digitando SSN: 3 dígitos sem hífen', tinDigitado('ssn', '123'), '123')
+eq('digitando SSN: o 4º dígito ganha o hífen', tinDigitado('ssn', '1234'), '123-4')
+eq('digitando SSN: completo', tinDigitado('ssn', '123456789'), '123-45-6789')
+eq('digitando SSN: colado com espaços', tinDigitado('ssn', '123 45 6789'), '123-45-6789')
+eq('digitando SSN: o 10º dígito não entra', tinDigitado('ssn', '1234567890'), '123-45-6789')
+eq('digitando EIN: 2 dígitos sem hífen', tinDigitado('ein', '12'), '12')
+eq('digitando EIN: completo', tinDigitado('ein', '123456789'), '12-3456789')
+eq('digitando EIN: colado no formato do SSN', tinDigitado('ein', '123-45-6789'), '12-3456789')
+eq('digitando: letra não entra', tinDigitado('ssn', '12a3'), '123')
+eq('digitando: apagou tudo fica vazio', tinDigitado('ein', '-'), '')
+eq('digitando: nulo fica vazio', tinDigitado('ssn', null), '')
+let digitadoQueNaoValida = 0
+for (let k = 0; k < 2000; k++) {
+  const d = String(Math.floor(Math.random() * 1e9)).padStart(9, '0')
+  const tipo = k % 2 ? 'ssn' : 'ein'
+  // O formato da tela volta aos mesmos dígitos que a validação lê.
+  if (digitosDoTin(tinDigitado(tipo as any, d)) !== d) digitadoQueNaoValida++
+}
+eq('varredura: o que a tela formata volta aos mesmos 9 dígitos', digitadoQueNaoValida, 0)
+
 // ── O formulário ───────────────────────────────────────────────────────────
+// Quem preenche é o pagador; ele só diz se o prestador já assinou (e quando).
 const base = {
   nome: 'Maria da Silva', nomeEmpresa: '', classificacao: 'individual', llcTipo: '', outraClassificacao: '',
   sociosEstrangeiros: false, codigoIsencao: '', codigoFatca: '', endereco: '10 Main St, Apt 2',
-  cidadeEstadoCep: 'Malden, MA 02148', numerosConta: '', tinTipo: 'ssn', tin: '123-45-6780',
-  retencaoBackup: false, assinatura: 'Maria da Silva', autoridade: true,
+  cidadeEstadoCep: 'Malden, MA 02148', numerosConta: '', tinTipo: 'ssn', tin: '123-45-6780', retencaoBackup: false,
 }
-const v = (e: any, origem: 'link' | 'equipe' = 'link', lang: any = 'en') => validarW9(e, { origem, lang, hoje: '2026-12-17' })
+const v = (e: any, lang: any = 'en') => validarW9(e, { lang, hoje: '2026-12-17' })
 const codigos = (r: any) => r.ok ? [] : r.erros.map((x: any) => x.codigo)
 
 const r0 = v(base)
-ok('link completo passa', r0.ok)
+ok('formulário completo passa', r0.ok)
 eq('o número vai só com os dígitos', (r0 as any).dados.tin, '123456780')
-eq('assinatura do link volta limpa', (r0 as any).assinatura, 'Maria da Silva')
-eq('link: sem data do papel', (r0 as any).dataDoPapel, null)
+eq('sem dizer nada: o prestador ainda não assinou', [(r0 as any).papelAssinado, (r0 as any).dataDoPapel], [false, null])
 eq('sem aviso no caso comum', (r0 as any).avisos, [])
 eq('espaços repetidos e nas pontas saem', (v({ ...base, nome: '  Maria   da  Silva ' }) as any).dados.nome, 'Maria da Silva')
+ok('a assinatura digitada não existe mais: o que sobra no corpo é ignorado', v({ ...base, assinatura: '', autoridade: false }).ok)
 
 eq('nome vazio', codigos(v({ ...base, nome: '   ' })), ['nome'])
 eq('nome só com número', codigos(v({ ...base, nome: '12345' })), ['nome'])
@@ -127,25 +152,23 @@ eq('sem endereço', codigos(v({ ...base, endereco: '' })), ['endereco'])
 eq('sem cidade', codigos(v({ ...base, cidadeEstadoCep: '02148' })), ['cidade'])
 eq('campo longo demais', codigos(v({ ...base, endereco: 'x'.repeat(201) })), ['tamanho'])
 eq('número errado entra na lista', codigos(v({ ...base, tin: '000-12-3456' })), ['tin_estrutura'])
+eq('sem escolher SSN nem EIN', codigos(v({ ...base, tinTipo: '' })), ['tin_tipo'])
 eq('vários erros de uma vez, sem repetir', codigos(v({ ...base, nome: '', endereco: '', tin: '1' })), ['nome', 'endereco', 'tin_formato'])
-eq('link sem assinatura', codigos(v({ ...base, assinatura: ' ' })), ['assinatura'])
-eq('link com assinatura de uma letra', codigos(v({ ...base, assinatura: 'M' })), ['assinatura'])
-eq('link sem confirmar que é a pessoa da linha 1', codigos(v({ ...base, autoridade: false })), ['autoridade'])
-eq('autoridade só com true de verdade', codigos(v({ ...base, autoridade: 'true' })), ['autoridade'])
 eq('retenção só com true de verdade', (v({ ...base, retencaoBackup: 'yes' }) as any).dados.retencaoBackup, false)
 ok('retenção marcada fica', (v({ ...base, retencaoBackup: true }) as any).dados.retencaoBackup === true)
 
-// Papel (a equipe digita): sem assinatura digitada; a data é obrigatória e não passa de hoje.
-const papel = { ...base, assinatura: '', autoridade: false, dataDoPapel: '2026-03-14' }
-const rp = v(papel, 'equipe', 'pt')
-ok('papel completo passa', rp.ok)
-eq('papel: sem assinatura digitada', (rp as any).assinatura, null)
-eq('papel: a data fica como DATA', (rp as any).dataDoPapel, '2026-03-14')
-eq('papel sem data', codigos(v({ ...papel, dataDoPapel: '' }, 'equipe')), ['data'])
-eq('papel com data impossível', codigos(v({ ...papel, dataDoPapel: '2026-02-30' }, 'equipe')), ['data'])
-eq('papel com data no formato da tela', codigos(v({ ...papel, dataDoPapel: '03/14/2026' }, 'equipe')), ['data'])
-eq('papel com data depois de hoje', codigos(v({ ...papel, dataDoPapel: '2026-12-18' }, 'equipe')), ['data_futura'])
-ok('papel com a data de hoje passa', v({ ...papel, dataDoPapel: '2026-12-17' }, 'equipe').ok)
+// O prestador já assinou: a data da assinatura é obrigatória e não passa de hoje.
+const assinado = { ...base, papelAssinado: true, dataDoPapel: '2026-03-14' }
+const ra = v(assinado, 'pt')
+ok('assinado com a data passa', ra.ok)
+eq('assinado: a data fica como DATA', [(ra as any).papelAssinado, (ra as any).dataDoPapel], [true, '2026-03-14'])
+eq('assinado sem data', codigos(v({ ...assinado, dataDoPapel: '' })), ['data'])
+eq('assinado com data impossível', codigos(v({ ...assinado, dataDoPapel: '2026-02-30' })), ['data'])
+eq('assinado com data no formato da tela', codigos(v({ ...assinado, dataDoPapel: '03/14/2026' })), ['data'])
+eq('assinado com data depois de hoje', codigos(v({ ...assinado, dataDoPapel: '2026-12-18' })), ['data_futura'])
+ok('assinado com a data de hoje passa', v({ ...assinado, dataDoPapel: '2026-12-17' }).ok)
+eq('"assinado" só com true de verdade', (v({ ...base, papelAssinado: 'true', dataDoPapel: '2026-03-14' }) as any).papelAssinado, false)
+eq('ainda não assinou: a data mandada NÃO se grava (seria uma assinatura que não houve)', (v({ ...base, papelAssinado: false, dataDoPapel: '2026-03-14' }) as any).dataDoPapel, null)
 ok('data válida: ano bissexto', dataValidaDoW9('2024-02-29') && !dataValidaDoW9('2025-02-29'))
 
 // Avisos: não impedem.
@@ -157,19 +180,24 @@ ok('sem ZIP: passa com aviso', rCep.ok && (rCep as any).avisos.some((a: any) => 
 ok('ZIP+4 conta como ZIP', !(v({ ...base, cidadeEstadoCep: 'Malden, MA 02148-1234' }) as any).avisos.length)
 
 // Idiomas: o erro sai na língua de quem preenche, e todas as chaves existem nas três.
-ok('erro em português', (v({ ...base, nome: '' }, 'link', 'pt') as any).erros[0].texto.startsWith('Linha 1'))
-ok('erro em espanhol', (v({ ...base, nome: '' }, 'link', 'es') as any).erros[0].texto.startsWith('Línea 1'))
+ok('erro em português', (v({ ...base, nome: '' }, 'pt') as any).erros[0].texto.startsWith('Linha 1'))
+ok('erro em espanhol', (v({ ...base, nome: '' }, 'es') as any).erros[0].texto.startsWith('Línea 1'))
 eq('idioma: pt-BR vira pt', idiomaDoW9('pt-BR'), 'pt')
 eq('idioma: desconhecido vira en', idiomaDoW9('fr'), 'en')
 let faltaTexto = 0
 for (const l of ['pt', 'es', 'en'] as const) {
-  for (const c of ['nome', 'classificacao', 'llc', 'outra', 'socios', 'endereco', 'cidade', 'tin_tipo', 'tin_formato', 'tin_estrutura', 'isencao', 'fatca', 'tamanho', 'assinatura', 'autoridade', 'data', 'data_futura'] as const) {
+  for (const c of ['nome', 'classificacao', 'llc', 'outra', 'socios', 'endereco', 'cidade', 'tin_tipo', 'tin_formato', 'tin_estrutura', 'isencao', 'fatca', 'tamanho', 'data', 'data_futura'] as const) {
     if (!textoDoErro(c, l)) faltaTexto++
   }
   if (Object.keys(AJUDA_W9[l]).sort().join() !== Object.keys(AJUDA_W9.en).sort().join()) faltaTexto++
+  if (Object.keys(TELA_W9[l]).sort().join() !== Object.keys(TELA_W9.pt).sort().join()) { faltaTexto++; console.log('  TELA_W9 sem as mesmas chaves em', l) }
+  for (const [k, t] of Object.entries(TELA_W9[l])) if (!String(t).trim()) { faltaTexto++; console.log('  TELA_W9 vazio:', l, k) }
 }
-eq('toda mensagem existe nas três línguas', faltaTexto, 0)
+eq('toda mensagem existe nas três línguas (erros, ajuda e a tela)', faltaTexto, 0)
 ok('resumo da certificação em pt e es', RESUMO_DA_CERTIFICACAO.pt.includes('perjúrio') && RESUMO_DA_CERTIFICACAO.es.includes('perjurio'))
+ok('o resumo diz que quem assina é o prestador, nas três línguas',
+  RESUMO_DA_CERTIFICACAO.pt.includes('prestador') && RESUMO_DA_CERTIFICACAO.es.includes('proveedor') && RESUMO_DA_CERTIFICACAO.en.includes('payee'))
+ok('a tela nunca promete assinatura eletrônica', Object.values(TELA_W9).every(t => !Object.values(t).some(x => /assinatura eletr|firma electr|electronic signature/i.test(String(x)))))
 
 // Corporação e 3b.
 eq('corporação: C, S e LLC C/S', [ehCorporacao('c_corp'), ehCorporacao('s_corp'), ehCorporacao('llc', 'C'), ehCorporacao('llc', 'S')], [true, true, true, true])
@@ -178,33 +206,46 @@ eq('3b: sociedade, trust e LLC P', [cabe3b('partnership'), cabe3b('trust_estate'
 eq('as sete caixas da linha 3a', CLASSIFICACOES, ['individual', 'c_corp', 's_corp', 'partnership', 'trust_estate', 'llc', 'outra'])
 
 // ── Qual W-9 vale ──────────────────────────────────────────────────────────
+// O SALVO por último: salvar de novo é como se corrige (o papel voltou assinado, o endereço mudou).
 const reg = (id: string, o: any) => ({ id, chave_prestador: 'john smith', criado_em: '2026-01-01T00:00:00Z', ...o })
 eq('nenhum W-9', w9Atual([]), null)
-eq('o anulado não vale', w9Atual([reg('a', { assinado_em: '2026-05-01T10:00:00Z', anulado_em: '2026-06-01T00:00:00Z' })]), null)
-eq('vale o assinado por último', w9Atual([
-  reg('a', { assinado_em: '2026-05-01T10:00:00Z' }), reg('b', { assinado_em: '2026-03-01T10:00:00Z', criado_em: '2026-12-01T00:00:00Z' }),
-])?.id, 'a')
-eq('o papel de 2023 digitado hoje não passa na frente do eletrônico de 2026', w9Atual([
-  reg('link', { assinado_em: '2026-05-01T10:00:00Z', criado_em: '2026-05-01T10:00:00Z' }),
-  reg('papel', { data_do_papel: '2023-02-10', criado_em: '2026-12-17T15:00:00Z' }),
-])?.id, 'link')
-eq('o papel mais novo vale', w9Atual([
-  reg('link', { assinado_em: '2025-05-01T10:00:00Z' }), reg('papel', { data_do_papel: '2026-02-10' }),
-])?.id, 'papel')
+eq('o anulado não vale', w9Atual([reg('a', { anulado_em: '2026-06-01T00:00:00Z' })]), null)
+eq('vale o salvo por último', w9Atual([reg('a', { criado_em: '2026-05-01T10:00:00Z' }), reg('b', { criado_em: '2026-03-01T10:00:00Z' })])?.id, 'a')
+eq('o corrigido hoje vale, mesmo com a assinatura mais antiga que a do anterior', w9Atual([
+  reg('rascunho', { criado_em: '2026-12-15T10:00:00Z', data_do_papel: null }),
+  reg('corrigido', { criado_em: '2026-12-17T10:00:00Z', data_do_papel: '2026-12-16', papel_assinado: true }),
+])?.id, 'corrigido')
 eq('o anulado mais novo dá lugar ao anterior', w9Atual([
-  reg('a', { assinado_em: '2025-05-01T10:00:00Z' }), reg('b', { assinado_em: '2026-05-01T10:00:00Z', anulado_em: '2026-06-01T00:00:00Z' }),
+  reg('a', { criado_em: '2025-05-01T10:00:00Z' }), reg('b', { criado_em: '2026-05-01T10:00:00Z', anulado_em: '2026-06-01T00:00:00Z' }),
 ])?.id, 'a')
-eq('"+00:00" e "Z" são o mesmo instante: desempata pelo gravado', w9Atual([
-  reg('a', { assinado_em: '2026-05-01T10:00:00+00:00', criado_em: '2026-05-01T10:00:01Z' }),
-  reg('b', { assinado_em: '2026-05-01T10:00:00.000Z', criado_em: '2026-05-01T10:00:02Z' }),
+eq('"+00:00" e "Z" são o mesmo instante: desempata pelo id', w9Atual([
+  reg('a', { criado_em: '2026-05-01T10:00:00+00:00' }), reg('b', { criado_em: '2026-05-01T10:00:00.000Z' }),
 ])?.id, 'b')
-const empate = [reg('a', { assinado_em: '2026-05-01T10:00:00Z' }), reg('b', { assinado_em: '2026-05-01T10:00:00Z' })]
+eq('o microssegundo conta (o banco grava ".5" e ":00")', w9Atual([
+  reg('b', { criado_em: '2026-05-01T10:00:00+00:00' }), reg('a', { criado_em: '2026-05-01T10:00:00.5+00:00' }),
+])?.id, 'a')
+const empate = [reg('a', {}), reg('b', {})]
 eq('empate total: a escolha não depende da ordem', [w9Atual(empate)?.id, w9Atual([...empate].reverse())?.id], ['b', 'b'])
 const porChave = w9sAtuaisPorChave([
-  reg('a', { chave_prestador: 'x', assinado_em: '2026-01-01T00:00:00Z' }), reg('b', { chave_prestador: 'x', assinado_em: '2026-02-01T00:00:00Z' }),
-  reg('c', { chave_prestador: 'y', assinado_em: '2026-01-01T00:00:00Z', anulado_em: '2026-01-02T00:00:00Z' }),
+  reg('a', { chave_prestador: 'x', criado_em: '2026-01-01T00:00:00Z' }), reg('b', { chave_prestador: 'x', criado_em: '2026-02-01T00:00:00Z' }),
+  reg('c', { chave_prestador: 'y', anulado_em: '2026-01-02T00:00:00Z' }),
 ])
 eq('por prestador: o que vale de cada um, e o anulado some', [porChave.get('x')?.id, porChave.has('y')], ['b', false])
+{
+  // Varredura: em qualquer ordem de leitura, vale o não anulado de maior (instante, id).
+  let errado = 0
+  for (let k = 0; k < 300; k++) {
+    const regs = Array.from({ length: 1 + (k % 6) }, (_, i) => reg(`r${(k * 7 + i * 3) % 11}-${i}`, {
+      criado_em: new Date(Date.UTC(2026, 0, 1 + ((k + i * 5) % 4))).toISOString(),
+      anulado_em: (k + i) % 4 === 0 ? '2026-06-01T00:00:00Z' : null,
+    }))
+    const vivos = regs.filter(r => !r.anulado_em)
+    const esperado = vivos.sort((a, b) => Date.parse(b.criado_em) - Date.parse(a.criado_em) || (b.id > a.id ? 1 : -1))[0]?.id ?? null
+    const embaralhado = [...regs].sort(() => Math.random() - 0.5)
+    if ((w9Atual(embaralhado)?.id ?? null) !== esperado) errado++
+  }
+  eq('varredura: vale o salvo por último, em qualquer ordem', errado, 0)
+}
 
 // A chave do W-9 é a do 1099 sem o formulário: NEC e MISC do mesmo prestador acham o mesmo W-9.
 let chavesDiferentes = 0
@@ -214,63 +255,39 @@ for (const nome of ['John Smith', 'JOHN  SMITH', 'John Smith.', 'José Peña, LL
 eq('a chave do W-9 é a do 1099', chavesDiferentes, 0)
 eq('maiúscula, acento e pontuação não separam', chaveDoPrestadorW9('JOSÉ PEÑA, LLC.'), chaveDoPrestadorW9('jose pena llc'))
 
-// ── O link ─────────────────────────────────────────────────────────────────
-const agora = new Date('2026-12-17T15:00:00Z')
-const lk = (o: any = {}) => ({ expira_em: '2027-01-16T15:00:00Z', encerrado_em: null, motivo_encerramento: null, ...o })
-eq('link aberto e no prazo', situacaoDoLinkW9(lk(), agora), 'valido')
-eq('sem link', situacaoDoLinkW9(null, agora), 'inexistente')
-eq('vencido', situacaoDoLinkW9(lk({ expira_em: '2026-12-17T14:59:59Z' }), agora), 'expirado')
-eq('vence no instante exato: vencido', situacaoDoLinkW9(lk({ expira_em: '2026-12-17T15:00:00Z' }), agora), 'expirado')
-eq('data ilegível: vencido', situacaoDoLinkW9(lk({ expira_em: 'amanhã' }), agora), 'expirado')
-eq('substituído', situacaoDoLinkW9(lk({ encerrado_em: '2026-12-10T00:00:00Z', motivo_encerramento: MOTIVO_SUBSTITUIDO }), agora), 'encerrado')
-eq('já trouxe o W-9 (encerrado pelo recebimento)', situacaoDoLinkW9(lk({ encerrado_em: '2026-12-10T00:00:00Z', motivo_encerramento: MOTIVO_RECEBIDO }), agora), 'recebido')
-eq('já trouxe o W-9 mesmo se o encerramento falhou', situacaoDoLinkW9(lk(), agora, true), 'recebido')
-eq('recebido vence o vencido', situacaoDoLinkW9(lk({ expira_em: '2020-01-01T00:00:00Z' }), agora, true), 'recebido')
-eq('url: o token depois do #', urlDoW9('https://app.x/', 'TOKEN', 'en'), 'https://app.x/w9#TOKEN')
-eq('url: o idioma na consulta, o token no fragmento', urlDoW9('https://app.x', 'TOKEN', 'pt'), 'https://app.x/w9?lang=pt#TOKEN')
-eq('prazo do link: 30 dias', expiraEmW9(agora), '2027-01-16T15:00:00.000Z')
-const tk = gerarToken()
-ok('token do W-9: o mesmo formato do aceite', tokenBemFormado(tk) && tk.length === 43)
-ok('impressão digital: 64 hex e não é o token', /^[0-9a-f]{64}$/.test(shaDoToken(tk)) && shaDoToken(tk) !== tk)
-
 // ── A célula do 1099 ───────────────────────────────────────────────────────
 const w9 = {
   tin_tipo: 'ein' as const, tin_final: '4567', nome: 'John Smith', nome_empresa: 'Smith Painting LLC', classificacao: 'individual',
-  llc_tipo: null, retencao_backup: false, assinado_em: '2026-03-14T23:30:00Z', criado_em: '2026-03-14T23:30:00Z', origem: 'link',
+  llc_tipo: null, retencao_backup: false, assinado_em: null, data_do_papel: '2026-03-14', papel_assinado: true,
+  criado_em: '2026-03-15T03:30:00Z', origem: 'cliente',
 }
-const c1 = resumoDoW9({ atual: w9, link: null, agora })
-eq('arquivado: a situação', c1.situacao, 'arquivado')
-eq('arquivado: o texto (o dia é o de Malden, não o UTC)', c1.texto, '✓ W-9 on file · EIN **-***4567 · signed electronically 03/14/2026 · John Smith / Smith Painting LLC')
-ok('arquivado: nunca o número inteiro', !/\d{5}/.test(c1.texto.replace(/\d{2}\/\d{2}\/\d{4}/, '')))
-eq('papel: a data do papel, sem fuso', resumoDoW9({ atual: { ...w9, origem: 'equipe', assinado_em: null, data_do_papel: '2025-01-02' }, link: null, agora }).texto,
-  '✓ W-9 on file · EIN **-***4567 · paper 01/02/2025 · John Smith / Smith Painting LLC')
-ok('corporação: a nota da exceção', resumoDoW9({ atual: { ...w9, classificacao: 's_corp' }, link: null, agora }).notas[0].includes('attorney'))
-ok('retenção: a nota dos 24%', resumoDoW9({ atual: { ...w9, retencao_backup: true }, link: null, agora }).notas.some(n => n.includes('24%')))
-eq('pedido no prazo', resumoDoW9({ atual: null, link: { criado_em: '2026-12-10T15:00:00Z', expira_em: '2027-01-09T15:00:00Z' }, agora }),
-  { situacao: 'pedido', texto: 'Requested 12/10/2026 · link valid until 01/09/2027', curto: 'W-9 requested', detalhe: '12/10/2026 · link valid until 01/09/2027', notas: [] })
-eq('pedido vencido', resumoDoW9({ atual: null, link: { criado_em: '2026-11-01T15:00:00Z', expira_em: '2026-12-01T15:00:00Z' }, agora }).situacao, 'vencido')
-eq('sem nada', resumoDoW9({ atual: null, link: null, agora }), { situacao: 'falta', texto: 'No W-9 on file', curto: 'No W-9 on file', detalhe: 'open to request it by a personal link', notas: [] })
-{
-  // A célula do 1099 mostra `curto` (o link) e `detalhe` (embaixo): juntos, são o texto da tela do prestador.
-  const casos = [
-    resumoDoW9({ atual: w9, link: null, agora }),
-    resumoDoW9({ atual: { ...w9, origem: 'equipe', assinado_em: null, data_do_papel: '2025-01-02', nome_empresa: null }, link: null, agora }),
-  ]
-  for (const c of casos) eq(`arquivado: curto · detalhe = texto (${c.detalhe.slice(0, 20)}…)`, `${c.curto} · ${c.detalhe}`, c.texto)
-  const v = resumoDoW9({ atual: null, link: { criado_em: '2026-11-01T15:00:00Z', expira_em: '2026-12-01T15:00:00Z' }, agora })
-  ok('vencido: o curto avisa e o detalhe manda pedir de novo', v.curto.includes('expired') && v.detalhe.includes('request again') && v.detalhe.includes('12/01/2026'))
-  ok('nenhum curto vazio', [...casos, v, resumoDoW9({ atual: null, link: null, agora })].every(c => c.curto.trim().length > 0))
-}
-eq('arquivado vence o link aberto', resumoDoW9({ atual: w9, link: { criado_em: '2026-12-10T15:00:00Z', expira_em: '2027-01-09T15:00:00Z' }, agora }).situacao, 'arquivado')
+const c1 = resumoDoW9({ atual: w9 })
+eq('assinado: a situação', c1.situacao, 'assinado')
+eq('assinado: o texto, com a data da assinatura como está (sem fuso)', c1.texto, '✓ W-9 on file · EIN **-***4567 · signed 03/14/2026 · John Smith / Smith Painting LLC')
+ok('assinado: nunca o número inteiro', !/\d{5}/.test(c1.texto.replace(/\d{2}\/\d{2}\/\d{4}/, '')))
+const c2 = resumoDoW9({ atual: { ...w9, papel_assinado: false, data_do_papel: null, nome_empresa: null } })
+eq('sem a assinatura: não leva o ✓ (guardado, mas não certificado)', [c2.situacao, c2.curto], ['sem_assinatura', '⚠️ W-9 not signed'])
+eq('sem a assinatura: o dia em que foi salvo, no fuso de Malden', c2.detalhe, 'EIN **-***4567 · entered 03/14/2026 · the payee must sign it · John Smith')
+eq('"não se sabe" (nulo) não é assinado', resumoDoW9({ atual: { ...w9, papel_assinado: null } }).situacao, 'sem_assinatura')
+eq('o do link antigo: assinado eletronicamente', resumoDoW9({ atual: { ...w9, origem: 'link', papel_assinado: null, data_do_papel: null, assinado_em: '2026-03-15T03:00:00Z' } }).detalhe,
+  'EIN **-***4567 · signed electronically 03/14/2026 · John Smith / Smith Painting LLC')
+ok('corporação: a nota da exceção', resumoDoW9({ atual: { ...w9, classificacao: 's_corp' } }).notas[0].includes('attorney'))
+ok('retenção: a nota dos 24%', resumoDoW9({ atual: { ...w9, retencao_backup: true } }).notas.some(n => n.includes('24%')))
+eq('sem nada', resumoDoW9({ atual: null }), { situacao: 'falta', texto: 'No W-9 on file', curto: 'No W-9 on file', detalhe: 'open to fill it in on the IRS form', notas: [] })
+for (const c of [c1, c2]) eq(`curto · detalhe = texto (${c.situacao})`, `${c.curto} · ${c.detalhe}`, c.texto)
+eq('assinado pelo prestador: o link antigo, ou quem salvou disse que sim', [
+  assinadoPeloPrestador({ origem: 'link' }), assinadoPeloPrestador({ origem: 'cliente', papel_assinado: true }),
+  assinadoPeloPrestador({ origem: 'equipe', papel_assinado: false }), assinadoPeloPrestador({ origem: 'equipe', papel_assinado: null }),
+], [true, true, false, false])
 eq('data do W-9 eletrônico perto da meia-noite UTC fica no dia de Malden', dataDoW9({ assinado_em: '2026-03-15T03:00:00Z', criado_em: '' }), '03/14/2026')
 
-// ── O carimbo da assinatura (Announcement 2026-20) ─────────────────────────
+// ── O carimbo da assinatura eletrônica (W-9 do link antigo) ────────────────
 const carimbo = carimboDaAssinatura({ assinatura: '  John Smith ', assinadoEm: '2026-03-14T23:30:05Z', ip: '203.0.113.7' })
 eq('carimbo: nome, data, hora com fuso, IP e a declaração', carimbo,
   'Electronically signed by John Smith on 03/14/2026, 19:30:05 EDT from IP 203.0.113.7, through a personal link sent by Peace on Tax Corp.')
 ok('carimbo no inverno: EST', carimboDaAssinatura({ assinatura: 'A B', assinadoEm: '2026-01-14T23:30:05Z' }).includes('18:30:05 EST'))
 
-// ── O texto assinado e os sha256 ───────────────────────────────────────────
+// ── O texto da certificação e os sha256 ────────────────────────────────────
 const textoW9 = textoAssinadoDoW9()
 for (const trecho of [
   'Under penalties of perjury, I certify that:',
@@ -280,27 +297,27 @@ for (const trecho of [
   '4. The FATCA code(s) entered on this form (if any) indicating that I am exempt from FATCA reporting is correct.',
   'You must cross out item 2 above',
   'Definition of a U.S. person.',
-]) ok(`o texto assinado tem: ${trecho.slice(0, 50)}`, textoW9.includes(trecho))
-ok('a declaração eletrônica vem por último e diz que a assinatura é a última entrada', textoW9.endsWith(DECLARACAO_ELETRONICA) && DECLARACAO_ELETRONICA.includes('last entry'))
+]) ok(`o texto da certificação tem: ${trecho.slice(0, 50)}`, textoW9.includes(trecho))
+eq('o texto é a certificação, as instruções e a definição, nessa ordem', textoW9, [CERTIFICACAO_W9, INSTRUCOES_DA_CERTIFICACAO, DEFINICAO_DE_PESSOA_DOS_EUA].join('\n\n'))
 ok('a certificação começa pela declaração de perjúrio', CERTIFICACAO_W9.startsWith('Under penalties of perjury'))
 eq('sha do texto: estável e de 64 hex', [shaDoTextoW9() === sha256(textoW9), /^[0-9a-f]{64}$/.test(shaDoTextoW9())], [true, true])
 ok('versão do texto declarada', /^w9-\d{4}-\d{2}\/\d+$/.test(VERSAO_DO_TEXTO_W9))
 
 const linha = {
-  client_id: 'c1', chave_prestador: 'john smith', prestador: 'JOHN SMITH', origem: 'link', link_id: 'l1', staff_id: null,
+  client_id: 'c1', chave_prestador: 'john smith', prestador: 'JOHN SMITH', origem: 'equipe', link_id: null, staff_id: 's1',
   nome: 'John Smith', nome_empresa: 'Smith Painting LLC', classificacao: 'individual', llc_tipo: null, outra_classificacao: '',
   socios_estrangeiros: false, codigo_isencao: '', codigo_fatca: '', endereco: '10 Main St', cidade_estado_cep: 'Malden, MA 02148',
   numeros_conta: '', tin_tipo: 'ein', tin_cifrado: 'QUJD', tin_chave_versao: 1, tin_final: '4567', retencao_backup: false,
-  assinatura: 'John Smith', assinado_em: '2026-03-14T23:30:05.123Z', data_do_papel: null, papel_assinado: null,
+  assinatura: null, assinado_em: null, data_do_papel: '2026-03-14', papel_assinado: true,
   ip: '203.0.113.7', navegador: 'Mozilla', texto_versao: VERSAO_DO_TEXTO_W9, texto_sha256: shaDoTextoW9(),
 }
-const doBanco = { ...linha, id: 'x', criado_em: '2026-03-14T23:30:06+00:00', assinado_em: '2026-03-14T23:30:05.123+00:00', outra_classificacao: null, codigo_isencao: null, codigo_fatca: null, numeros_conta: null, tin_chave_versao: '1' }
+const doBanco = { ...linha, id: 'x', criado_em: '2026-03-14T23:30:06+00:00', outra_classificacao: null, codigo_isencao: null, codigo_fatca: null, numeros_conta: null, tin_chave_versao: '1', user_id: null }
 eq('documento: o que o banco devolve dá o mesmo sha256 do que se gravou', shaDoDocumentoW9(doBanco), shaDoDocumentoW9(linha))
 let mudouSemMudarSha = 0
 for (const c of CAMPOS_DO_DOCUMENTO_W9) {
   const outra: any = { ...linha }
-  outra[c] = typeof linha[c] === 'boolean' ? !linha[c] : c === 'papel_assinado' ? true : c === 'tin_chave_versao' ? 2
-    : c === 'assinado_em' ? '2026-03-14T23:30:06Z' : `${linha[c] ?? ''}X`
+  outra[c] = typeof (linha as any)[c] === 'boolean' ? !(linha as any)[c] : c === 'papel_assinado' ? false : c === 'tin_chave_versao' ? 2
+    : c === 'assinado_em' ? '2026-03-14T23:30:06Z' : `${(linha as any)[c] ?? ''}X`
   if (shaDoDocumentoW9(outra) === shaDoDocumentoW9(linha)) { mudouSemMudarSha++; console.log('  campo sem efeito no sha:', c) }
 }
 eq('documento: mudar QUALQUER campo muda o sha256', mudouSemMudarSha, 0)
@@ -308,15 +325,86 @@ eq('documento: o número em claro nunca entra (nem por engano na linha)', shaDoD
 ok('documento: a forma canônica não tem o número em claro', !canonicoDoW9({ ...linha, tin: '041234567' }).includes('041234567'))
 eq('documento: a lista dos campos é fixa (mudar = W-9 antigo "não confere")', CAMPOS_DO_DOCUMENTO_W9.length, 30)
 ok('documento: cobre o cifrado e a versão da chave, não o número', CAMPOS_DO_DOCUMENTO_W9.includes('tin_cifrado') && CAMPOS_DO_DOCUMENTO_W9.includes('tin_chave_versao') && !(CAMPOS_DO_DOCUMENTO_W9 as readonly string[]).includes('tin'))
+// Quem salvou pelo portal (v2) entra no sha256 só quando existe: o W-9 de antes não muda de sha.
+eq('acrescentados: só quem salvou pelo portal', [...CAMPOS_ACRESCENTADOS_W9], ['user_id'])
+eq('W-9 de antes da v2 (sem user_id, ou nulo): o mesmo sha256', [shaDoDocumentoW9({ ...linha, user_id: null }), shaDoDocumentoW9({ ...linha, user_id: '' })], [shaDoDocumentoW9(linha), shaDoDocumentoW9(linha)])
+const doPortal = { ...linha, origem: 'cliente', staff_id: null, user_id: 'u1' }
+ok('quem salvou pelo portal entra no sha256', shaDoDocumentoW9(doPortal) !== shaDoDocumentoW9({ ...doPortal, user_id: null }))
+ok('trocar quem salvou muda o sha256', shaDoDocumentoW9(doPortal) !== shaDoDocumentoW9({ ...doPortal, user_id: 'u2' }))
 
-// ── O e-mail do pedido ─────────────────────────────────────────────────────
-for (const l of ['pt', 'es', 'en'] as const) {
-  const t = textoDoPedidoW9(l, 'Activation Church')
-  ok(`e-mail ${l}: assunto com quem pede`, t.assunto.includes('Activation Church') && t.assunto.includes('W-9'))
-  ok(`e-mail ${l}: diz que o link é pessoal e vale 30 dias`, t.paragrafos.join(' ').includes('30'))
-  ok(`e-mail ${l}: botão`, !!t.botao)
+// ── A folha no modelo do IRS ───────────────────────────────────────────────
+const formulario = {
+  nome: 'Maria <script>alert(1)</script> & Silva', nomeEmpresa: 'M&S "Cleaning"', classificacao: 'llc', llcTipo: 'p',
+  outraClassificacao: 'não vale (não é Other)', sociosEstrangeiros: true, codigoIsencao: '5', codigoFatca: 'c',
+  endereco: '10 Main St', cidadeEstadoCep: 'Malden, MA 02148', numerosConta: '', tinTipo: 'ein', tin: '04-1234567', retencaoBackup: false,
 }
-ok('e-mail sem nome de quem pede não sai vazio', textoDoPedidoW9('en', '  ').assunto.includes('Our client'))
+const campos = camposDoFormulario(formulario)
+eq('formulário: a LLC leva o código em maiúsculo', [campos.classificacao, campos.llcTipo], ['llc', 'P'])
+eq('formulário: a descrição de Other só em Other', campos.outraClassificacao, '')
+eq('formulário: a 3b fica (LLC P)', campos.sociosEstrangeiros, true)
+eq('formulário: FATCA em maiúsculo', campos.codigoFatca, 'C')
+eq('formulário: o número nas 9 caixas', campos.caixasDoTin, ['0', '4', '1', '2', '3', '4', '5', '6', '7'])
+eq('formulário: classificação inventada some (não sai inventada no papel)', camposDoFormulario({ classificacao: 'sole_prop' }).classificacao, '')
+eq('formulário: 3b sem caber some', camposDoFormulario({ classificacao: 'individual', sociosEstrangeiros: true }).sociosEstrangeiros, false)
+eq('formulário: sem SSN/EIN, as caixas em branco (mesmo com dígitos)', camposDoFormulario({ tinTipo: 'itin', tin: '123456789' }).caixasDoTin, Array(9).fill(''))
+eq('formulário: número pela metade preenche só o que há', camposDoFormulario({ tinTipo: 'ssn', tin: '123-4' }).caixasDoTin, ['1', '2', '3', '4', '', '', '', '', ''])
+eq('formulário: texto longo para em 200', camposDoFormulario({ nome: 'x'.repeat(300) }).nome.length, 200)
+eq('formulário: vazio não quebra', camposDoFormulario(null).nome, '')
+
+const folha = folhaDoW9({ campos, solicitante: ['Oficina Silva LLC', '1 Main St', 'Malden, MA 02148'], assinatura: { tipo: 'em_branco' } })
+ok('folha: o que se digitou sai escapado (nada de <script>)', !folha.includes('<script') && folha.includes('&lt;script&gt;'))
+ok('folha: o "&" e as aspas escapados', folha.includes('M&amp;S &quot;Cleaning&quot;'))
+let rotuloFaltando = 0
+for (const [k, t] of Object.entries(ROTULOS_W9)) if (!folha.includes(escaparHtml(t))) { rotuloFaltando++; console.log('  rótulo do IRS fora da folha:', k) }
+eq('folha: todo rótulo do formulário do IRS está nela', rotuloFaltando, 0)
+let certFaltando = 0
+for (const t of CERTIFICACAO_W9.split('\n')) if (!folha.includes(escaparHtml(t))) certFaltando++
+eq('folha: a certificação inteira, nas palavras do IRS', certFaltando, 0)
+ok('folha: as instruções da certificação e a definição de pessoa dos EUA', folha.includes(escaparHtml(INSTRUCOES_DA_CERTIFICACAO)) && folha.includes(escaparHtml(DEFINICAO_DE_PESSOA_DOS_EUA)))
+for (const c of CLASSIFICACOES) if (c !== 'llc' && c !== 'outra') ok(`folha: a caixa "${ROTULO_DA_CLASSIFICACAO[c]}"`, folha.includes(escaparHtml(ROTULO_DA_CLASSIFICACAO[c])))
+eq('folha: só a caixa escolhida marcada (LLC) e a 3b', (folha.match(/class="w9f-cx">X</g) || []).length, 2)
+ok('folha: o requerente (o pagador) no quadro dele', folha.includes('Oficina Silva LLC') && folha.includes('Malden, MA 02148'))
+ok('folha: a linha da assinatura EM BRANCO (quem assina é o prestador)', /class="w9f-lin"><\/span>[\s\S]*class="w9f-lin"><\/span>/.test(folha) && !folha.includes('/s/'))
+ok('folha: o item 2 inteiro, sem risco', !folha.includes('<s>'))
+const comRetencao = folhaDoW9({ campos: camposDoFormulario({ ...formulario, retencaoBackup: true }), solicitante: [], assinatura: { tipo: 'em_branco' } })
+ok('folha: com retenção reserva, o item 2 sai riscado (e só ele)', /<s>2\. I am not subject to backup withholding/.test(comRetencao) && (comRetencao.match(/<s>/g) || []).length === 1)
+ok('folha: diz que é o substituto do formulário do IRS', folha.includes(escaparHtml(ROTULOS_W9.substituto)))
+ok('folha: o EIN nas caixas do EIN, e as do SSN vazias', /Employer identification number<\/div><div class="w9f-caixas"><span class="w9f-grupo"><span class="w9f-dg">0<\/span>/.test(folha)
+  && /Social security number<\/div><div class="w9f-caixas"><span class="w9f-grupo"><span class="w9f-dg"><\/span>/.test(folha))
+
+const preenchido = htmlDoFormularioPreenchido({ folha: { campos, solicitante: [], assinatura: { tipo: 'em_branco' } }, nota: 'Entregue <ao> prestador' })
+ok('formulário preenchido: a nota só na tela, escapada', preenchido.startsWith('<div class="so-tela aviso">Entregue &lt;ao&gt; prestador</div>'))
+
+// O W-9 GUARDADO: o número mascarado, ou o inteiro quando revelado.
+const guardada = { ...linha, id: 'w1', criado_em: '2026-03-14T23:30:06+00:00', tin_final: '4567' }
+const mascarado = camposDaLinha(guardada)
+eq('guardado: o número mascarado nas caixas', mascarado.caixasDoTin, ['•', '•', '•', '•', '•', '4', '5', '6', '7'])
+eq('guardado: o número inteiro só quando revelado', camposDaLinha(guardada, '04-1234567').caixasDoTin.join(''), '041234567')
+eq('guardado: número revelado torto não vaza pela metade', camposDaLinha(guardada, '0412').caixasDoTin.join(''), '•••••4567')
+eq('assinatura: o papel que voltou assinado leva a data', assinaturaDaLinha(guardada), { tipo: 'papel', data: '03/14/2026' })
+eq('assinatura: sem a do prestador, em branco', assinaturaDaLinha({ ...guardada, papel_assinado: false }), { tipo: 'em_branco' })
+eq('assinatura: o link antigo, a eletrônica com o carimbo', assinaturaDaLinha({ ...guardada, origem: 'link', assinatura: 'John Smith', assinado_em: '2026-03-14T23:30:05Z', ip: null }).tipo, 'eletronica')
+
+const comSha = { ...guardada, documento_sha256: shaDoDocumentoW9(guardada) }
+const copia = htmlDoW9({ linha: comSha, solicitante: ['Oficina Silva LLC'] })
+ok('cópia guardada: confere (nada mudou desde que foi salva)', copia.includes('✓ verified'))
+ok('cópia guardada: o número mascarado, nunca o inteiro', !copia.includes('041234567') && copia.includes('<span class="w9f-dg">•</span>'))
+ok('cópia guardada: quem digitou e quando', copia.includes('entered by Peace on Tax Corp staff on 03/14/2026'))
+ok('cópia guardada: assinada, sem o aviso de "não assinado"', !copia.includes('Not signed by the payee'))
+ok('cópia guardada: linha alterada no banco depois de salva → NÃO CONFERE', htmlDoW9({ linha: { ...comSha, endereco: '99 Other St' }, solicitante: [] }).includes('✗ DOES NOT MATCH'))
+ok('cópia do portal: quem digitou foi o pagador, no portal', htmlDoW9({ linha: { ...comSha, origem: 'cliente', staff_id: null, user_id: 'u1', documento_sha256: shaDoDocumentoW9({ ...guardada, origem: 'cliente', staff_id: null, user_id: 'u1' }) }, solicitante: [] })
+  .includes('entered by the requester in the Peace on Tax portal'))
+const semAssinar = { ...guardada, papel_assinado: false, data_do_papel: null }
+ok('cópia sem a assinatura do prestador: diz que ele assina', htmlDoW9({ linha: { ...semAssinar, documento_sha256: shaDoDocumentoW9(semAssinar) }, solicitante: [] }).includes('Not signed by the payee'))
+ok('cópia anulada: o aviso sai no papel', htmlDoW9({ linha: { ...comSha, anulado_em: '2026-06-01T12:00:00Z', motivo_anulacao: 'outro <b>prestador</b>' }, solicitante: [] })
+  .includes('ANNULLED on 06/01/2026 — outro &lt;b&gt;prestador&lt;/b&gt;'))
+const revelada = htmlDoW9({ linha: comSha, solicitante: [], tinInteiro: '04-1234567', revelado: { por: 'socio@x.com', motivo: '1099 <2026>', em: '12/17/2026' } })
+ok('cópia revelada: o número inteiro nas caixas e o aviso só na tela, escapado', revelada.includes('<span class="w9f-dg">0</span><span class="w9f-dg">4</span>') && revelada.includes('<div class="so-tela aviso">') && revelada.includes('1099 &lt;2026&gt;'))
+eq('quadro do requerente: a empresa e o endereço, sem linha vazia', linhasDoSolicitante({ name: 'Oficina', business_name: 'Oficina Silva LLC', address_line1: '1 Main St', address_line2: ' ', city: 'Malden', state: 'MA', zip: '02148' }),
+  ['Oficina Silva LLC', '1 Main St', 'Malden, MA 02148'])
+eq('quadro do requerente: sem cadastro, vazio', linhasDoSolicitante(null), [])
+eq('quadro do requerente: só o nome', linhasDoSolicitante({ name: 'Maria' }), ['Maria'])
+for (const [n, css] of [['folha', CSS_DA_FOLHA_W9], ['página', CSS_DO_W9]] as const) ok(`CSS da ${n} sem < > &`, !/[<>&]/.test(css))
 
 console.log(`\n${passou} passaram, ${falhou} falharam`)
 if (falhou) process.exit(1)
