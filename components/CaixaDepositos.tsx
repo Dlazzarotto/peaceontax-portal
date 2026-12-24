@@ -4,9 +4,17 @@
 // A tela faz a MESMA conta da rota (lib/deposito-match.ts) só para adiantar
 // o que vai acontecer; quem decide é o banco, que recalcula na RPC. Tela e
 // trava pedindo coisas diferentes é a falha que mais custou caro aqui.
+//
+// E a conta da tela lê o item COMO A ROTA O MONTA (`conferirSelecao`, sobre
+// `RespostaDosDepositos`). Ela somava `amount` de um item que só tinha
+// `valor`: o "Bruto escolhido" era sempre $0.00 e o Conciliar nunca liberou.
+//
+// O depósito abre com a SUGESTÃO marcada (Zelle, cheque, espécie — regra de
+// lib/deposito-match.ts) e os candidatos no topo; conciliar continua sendo um
+// clique de quem confere.
 
 import { useState, useEffect, useCallback } from 'react'
-import { conferirDeposito } from '@/lib/deposito-match'
+import { conferirSelecao, ordemNaTela, type RespostaDosDepositos, type DepositoPorExplicar } from '@/lib/deposito-match'
 import { useDinheiro } from '@/components/OcultarValores'
 
 const fmtData = (d: string) => {
@@ -14,34 +22,44 @@ const fmtData = (d: string) => {
   return /^\d{4}-\d{2}-\d{2}$/.test(s) ? `${s.slice(5, 7)}/${s.slice(8, 10)}/${s.slice(0, 4)}` : s
 }
 
+/** Resposta como texto antes de JSON: a Vercel devolve PÁGINA de erro no tempo esgotado. */
+async function lerJson(r: Response): Promise<any> {
+  const t = await r.text()
+  try { return JSON.parse(t) } catch { return { error: `Resposta inesperada do servidor (HTTP ${r.status}).` } }
+}
+
 export default function CaixaDepositos({ aoMudar }: { aoMudar?: () => void }) {
-  const [d, setD]           = useState<any>(null)
+  const [d, setD]           = useState<RespostaDosDepositos | null>(null)
   const [erro, setErro]     = useState('')
   const [msg, setMsg]       = useState('')
   const [busy, setBusy]     = useState(false)
   const [aberto, setAberto] = useState<string | null>(null)
   const [marcados, setMarcados] = useState<Record<string, boolean>>({})
-  const [sugestao, setSugestao] = useState<any>(null)
+  // O que o Stripe respondeu sobre o repasse (só no "Perguntar ao Stripe").
+  const [doStripe, setDoStripe] = useState<any>(null)
   // Formata dinheiro respeitando o botão "Ocultar valores" (components/OcultarValores.tsx).
   const dinheiro = useDinheiro()
 
   const carregar = useCallback(async () => {
     try {
       const r = await fetch('/api/caixa/depositos')
-      const j = await r.json()
+      const j = await lerJson(r)
       if (!r.ok) { setErro(j.error || 'Não foi possível abrir a conciliação.'); return }
-      setErro(''); setD(j)
+      setErro(''); setD(j as RespostaDosDepositos)
     } catch (e) { setErro((e as Error).message) }
   }, [])
   useEffect(() => { carregar() }, [carregar])
 
-  const escolhidos = (d?.transito || []).filter((t: any) => marcados[t.id])
-  const deposito   = (d?.depositos || []).find((x: any) => x.id === aberto)
-  const conf = deposito ? conferirDeposito(deposito.valor, escolhidos) : null
+  const deposito = (d?.depositos || []).find(x => x.id === aberto) || null
+  const conf = deposito ? conferirSelecao(deposito.valor, d?.transito || [], marcados) : null
 
-  const abrir = (id: string) => {
-    setAberto(a => (a === id ? null : id))
-    setMarcados({}); setSugestao(null); setMsg('')
+  // Abrir já marca a sugestão; fechar limpa. Quem concilia é o clique.
+  const abrir = (dep: DepositoPorExplicar) => {
+    const fechando = aberto === dep.id
+    const novos: Record<string, boolean> = {}
+    if (!fechando) for (const id of dep.sugestao?.marcar || []) novos[id] = true
+    setAberto(fechando ? null : dep.id)
+    setMarcados(novos); setDoStripe(null); setMsg('')
   }
 
   const perguntarAoStripe = async () => {
@@ -50,9 +68,9 @@ export default function CaixaDepositos({ aoMudar }: { aoMudar?: () => void }) {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ sugerir: aberto }),
     })
-    const j = await r.json(); setBusy(false)
+    const j = await lerJson(r); setBusy(false)
     if (!r.ok) { setMsg(`⚠️ ${j.error}`); return }
-    setSugestao(j)
+    setDoStripe(j)
     const novos: Record<string, boolean> = {}
     for (const id of j.selecionar || []) novos[id] = true
     setMarcados(novos)
@@ -61,15 +79,17 @@ export default function CaixaDepositos({ aoMudar }: { aoMudar?: () => void }) {
   }
 
   const conciliar = async () => {
+    if (!conf?.podeConciliar) return
     setBusy(true); setMsg('')
     const r = await fetch('/api/caixa/depositos', {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ depositoId: aberto, recebimentos: escolhidos.map((t: any) => t.id) }),
+      // Os ids que a conta somou — a mesma passada de conferirSelecao.
+      body: JSON.stringify({ depositoId: aberto, recebimentos: conf.ids }),
     })
-    const j = await r.json(); setBusy(false)
+    const j = await lerJson(r); setBusy(false)
     if (!r.ok) { setMsg(`⚠️ ${j.error}`); return }
     setMsg(`✓ Conciliado: ${dinheiro(j.bruto)} de receita` + (j.taxa > 0 ? `, ${dinheiro(j.taxa)} de taxa lançada como despesa.` : '.'))
-    setAberto(null); setMarcados({}); setSugestao(null)
+    setAberto(null); setMarcados({}); setDoStripe(null)
     carregar(); aoMudar?.()
   }
 
@@ -77,7 +97,7 @@ export default function CaixaDepositos({ aoMudar }: { aoMudar?: () => void }) {
     if (!confirm('Desfazer a conciliação deste depósito? Os recebimentos voltam para o trânsito.')) return
     setBusy(true)
     const r = await fetch(`/api/caixa/depositos?id=${id}`, { method: 'DELETE' })
-    const j = await r.json(); setBusy(false)
+    const j = await lerJson(r); setBusy(false)
     setMsg(r.ok ? `✓ Desfeito. ${j.soltos} recebimento(s) de volta ao trânsito.` : `⚠️ ${j.error}`)
     carregar(); aoMudar?.()
   }
@@ -103,7 +123,7 @@ export default function CaixaDepositos({ aoMudar }: { aoMudar?: () => void }) {
         é a <b>taxa</b> — lançada como despesa, senão a receita bruta nunca fecha.
       </p>
 
-      {(d.sincronia?.avisos || []).map((a: string, i: number) => (
+      {[...(d.sincronia?.avisos || []), ...(d.avisos || [])].map((a: string, i: number) => (
         <div key={i} style={{ background:'#fff7e6', border:'1.5px solid #c06010', borderRadius:10,
                               padding:'10px 14px', color:'#7a4a10', fontSize:12.5, marginBottom:10 }}>⚠️ {a}</div>
       ))}
@@ -128,13 +148,16 @@ export default function CaixaDepositos({ aoMudar }: { aoMudar?: () => void }) {
             Nenhum depósito por explicar. Tudo o que entrou no banco já está conciliado.
           </p>
         </div>
-      ) : (d.depositos || []).map((dep: any) => (
+      ) : (d.depositos || []).map(dep => (
         <div key={dep.id} style={caixa({ marginBottom: 10, borderColor: aberto === dep.id ? '#2a5fa8' : '#d6e0f0' })}>
-          <div onClick={() => abrir(dep.id)}
+          <div onClick={() => abrir(dep)}
                style={{ display:'flex', alignItems:'center', gap:12, cursor:'pointer', flexWrap:'wrap' }}>
             <span style={{ fontSize:12.5, color:'#6a7a9a', minWidth:78 }}>{fmtData(dep.data)}</span>
             <span style={{ flex:1, fontWeight:700, color:'#0f2340', fontSize:13.5, minWidth:160 }}>
               {dep.descricao} {dep.pareceStripe && <span style={{ fontSize:11, color:'#6a5acd' }}>· Stripe</span>}
+              {dep.sugestao && (dep.sugestao.marcar.length > 0
+                ? <span style={{ fontSize:11, color:'#1a6b4a', marginLeft:6 }}>· ✓ recebimento sugerido</span>
+                : <span style={{ fontSize:11, color:'#a05a10', marginLeft:6 }}>· conferir os candidatos</span>)}
             </span>
             <span style={{ fontSize:16, fontWeight:800, color:'#1a6b4a' }}>{dinheiro(dep.valor)}</span>
             <span style={{ fontSize:12, color:'#2a5fa8', fontWeight:700 }}>
@@ -155,10 +178,19 @@ export default function CaixaDepositos({ aoMudar }: { aoMudar?: () => void }) {
                 </span>
               </div>
 
-              {sugestao?.semRecebimento > 0 && (
+              {dep.sugestao && (
+                <div style={{ background: dep.sugestao.marcar.length ? '#eaf7ef' : '#fff7e6',
+                              border: `1.5px solid ${dep.sugestao.marcar.length ? '#1a6b4a' : '#c06010'}`, borderRadius:9,
+                              padding:'9px 12px', color: dep.sugestao.marcar.length ? '#124a32' : '#7a4a10',
+                              fontSize:12.5, marginBottom:10 }}>
+                  {dep.sugestao.marcar.length ? '✓ ' : '⚠️ '}{dep.sugestao.motivo}
+                </div>
+              )}
+
+              {doStripe?.semRecebimento > 0 && (
                 <div style={{ background:'#fff7e6', border:'1.5px solid #c06010', borderRadius:9,
                               padding:'9px 12px', color:'#7a4a10', fontSize:12.5, marginBottom:10 }}>
-                  ⚠️ {sugestao.semRecebimento} cobrança(s) deste repasse não têm recebimento lançado em fatura
+                  ⚠️ {doStripe.semRecebimento} cobrança(s) deste repasse não têm recebimento lançado em fatura
                   nenhuma. Lance o recebimento antes de conciliar — senão essa parte vira “taxa”.
                 </div>
               )}
@@ -169,13 +201,17 @@ export default function CaixaDepositos({ aoMudar }: { aoMudar?: () => void }) {
                     Nada em trânsito. Se este depósito é de cliente, o recebimento ainda não foi lançado na fatura.
                   </p>
                 )}
-                {(d.transito || []).map((t: any) => (
+                {ordemNaTela(d.transito || [], dep.sugestao).map(({ item: t, candidato }) => (
                   <label key={t.id} style={{ display:'flex', alignItems:'center', gap:10, padding:'7px 12px',
-                                             borderBottom:'1px solid #f3f6fb', fontSize:13, cursor:'pointer' }}>
+                                             borderBottom:'1px solid #f3f6fb', fontSize:13, cursor:'pointer',
+                                             background: candidato ? '#f2faf5' : undefined }}>
                     <input type="checkbox" checked={!!marcados[t.id]}
                       onChange={e => setMarcados(m => ({ ...m, [t.id]: e.target.checked }))} />
                     <span style={{ color:'#6a7a9a', minWidth:74, fontSize:12 }}>{fmtData(t.data)}</span>
-                    <span style={{ flex:1, color:'#0f2340' }}>{t.descricao}</span>
+                    <span style={{ flex:1, color:'#0f2340' }}>
+                      {t.descricao}
+                      {candidato && <span style={{ fontSize:11, color:'#1a6b4a', marginLeft:6 }}>· mesmo valor</span>}
+                    </span>
                     <span style={{ fontWeight:700 }}>{dinheiro(t.valor)}</span>
                   </label>
                 ))}
@@ -210,7 +246,7 @@ export default function CaixaDepositos({ aoMudar }: { aoMudar?: () => void }) {
             Depósitos já conciliados ({d.conciliados.length})
           </summary>
           <div style={caixa({ marginTop:10 })}>
-            {d.conciliados.map((c: any) => (
+            {d.conciliados.map(c => (
               <div key={c.id} style={{ display:'flex', alignItems:'center', gap:12, padding:'6px 0',
                                        borderBottom:'1px solid #f3f6fb', fontSize:13, flexWrap:'wrap' }}>
                 <span style={{ color:'#6a7a9a', minWidth:74, fontSize:12 }}>{fmtData(c.data)}</span>

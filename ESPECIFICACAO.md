@@ -437,7 +437,21 @@ Três recusas, todas deliberadas:
 
 O sistema pergunta ao Stripe **quais cobranças** compõem cada repasse e propõe
 a seleção — escolher à mão entre dezenas de recebimentos é adivinhação, e
-adivinhar errado lança receita no cliente errado.
+adivinhar errado lança receita no cliente errado. O repasse é procurado pela
+**data de chegada** do depósito, não entre os mais recentes: na temporada, os
+50 últimos repasses são poucas semanas.
+
+**Zelle, cheque e espécie: o sistema sugere, quem concilia confirma.** Para o
+depósito que não é repasse do Stripe, o sistema procura o recebimento em
+trânsito de **mesmo valor, ao centavo**, numa janela da data (Zelle e
+transferência: de 3 dias antes a 5 depois; cheque, espécie e Venmo: até 30
+dias depois) e olha se o **nome do cliente** — ou a razão social — está no
+texto do banco, por palavras inteiras ("Ana Lima" não é "Juliana Lima"). Com o nome, ou com um candidato só num depósito que não diz
+quem pagou, o recebimento já vem marcado; com outro pagador no texto, ou mais
+de um candidato, nada vem marcado e os candidatos aparecem primeiro. É regra
+fixa, sem IA, e só marca: conciliar continua sendo um clique, e o valor é
+conferido no banco. Um Zelle que paga duas faturas, ou pago por outra pessoa,
+se marca à mão.
 
 **Contas a pagar — e por que elas não entram na contabilidade.** A firma
 registra o que deve em `/dashboard/caixa`: fornecedor, descrição, valor,

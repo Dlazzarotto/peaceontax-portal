@@ -45,16 +45,61 @@ export function stripeDaFirma(): Stripe {
   return new Stripe(process.env.STRIPE_SECRET_KEY!, { apiVersion: STRIPE_API_VERSION })
 }
 
+const paraRepasse = (p: any): Repasse => ({
+  id: p.id,
+  valor: cents(p.amount),
+  chegadaEm: new Date((p.arrival_date || p.created) * 1000).toISOString().slice(0, 10),
+  status: p.status,
+  descricao: p.description || p.statement_descriptor || null,
+})
+
 /** Os repasses recentes, do mais novo para o mais antigo. */
 export async function repassesRecentes(stripe: Stripe, limite = 25): Promise<Repasse[]> {
   const lista = await stripe.payouts.list({ limit: Math.min(limite, 100) })
-  return (lista.data || []).map((p: any) => ({
-    id: p.id,
-    valor: cents(p.amount),
-    chegadaEm: new Date((p.arrival_date || p.created) * 1000).toISOString().slice(0, 10),
-    status: p.status,
-    descricao: p.description || p.statement_descriptor || null,
-  }))
+  return (lista.data || []).map(paraRepasse)
+}
+
+/**
+ * A janela de chegada (arrival_date) que pode ser ESTE depósito: de 6 dias
+ * antes a 2 dias depois da data do banco — `repasseDoDeposito` decide dentro
+ * dela (o banco credita até 4 dias depois da chegada, e nunca mais de 1 antes).
+ * Em segundos Unix, como o Stripe filtra.
+ */
+export function janelaDeChegada(dataDoBanco: string): { gte: number; lte: number } | null {
+  const dia = Date.parse(`${String(dataDoBanco).slice(0, 10)}T00:00:00Z`)
+  if (!Number.isFinite(dia)) return null
+  return { gte: dia / 1000 - 6 * 86400, lte: dia / 1000 + 3 * 86400 - 1 }
+}
+
+/**
+ * Os repasses que podem ser o depósito desta data — pela DATA de chegada,
+ * não pelos mais recentes. A lista dos 50 últimos deixava de fora o repasse
+ * de um depósito antigo (na temporada, 50 repasses são poucas semanas), e a
+ * resposta era "nenhum repasse do Stripe de X", falsa.
+ *
+ * Se a conta do Stripe recusar o filtro de data (parâmetro que a versão da
+ * API não aceite), volta aos 100 mais recentes — o caminho de antes, maior —
+ * em vez de deixar o sócio sem sugestão nenhuma.
+ */
+export async function repassesParaODeposito(stripe: Stripe, dataDoBanco: string): Promise<Repasse[]> {
+  const janela = janelaDeChegada(dataDoBanco)
+  if (!janela) return []
+  try {
+    const todos: Repasse[] = []
+    let cursor: string | undefined
+    for (let pagina = 0; pagina < 10; pagina++) {
+      const lista: any = await stripe.payouts.list({
+        arrival_date: janela, limit: 100, ...(cursor ? { starting_after: cursor } : {}),
+      })
+      for (const p of lista.data || []) { todos.push(paraRepasse(p)); cursor = p.id }
+      if (!lista.has_more || !cursor) break
+    }
+    return todos
+  } catch (e: any) {
+    const doFiltro = e?.type === 'StripeInvalidRequestError' && /arrival_date/i.test(`${e?.param || ''} ${e?.message || ''}`)
+    if (!doFiltro) throw e
+    return repassesRecentes(stripe, 100)
+  }
 }
 
 /**

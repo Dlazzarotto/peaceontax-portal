@@ -376,6 +376,70 @@ Vêm da seção 2 da especificação. Toda mudança de código precisa respeitá
   sincronização funcionar é frágil — já derrubou tudo uma vez, e o conserto
   exigia migração. O índice segue sendo quem garante que a receita não
   dobre; a rotina só não pergunta como ele foi criado.
+- **Conciliar depósito: a tela soma o item COMO A ROTA O MONTA, e o Zelle,
+  o cheque e a espécie vêm sugeridos por regra** (`lib/deposito-match.ts`,
+  `lib/caixa-recebimentos.ts`, `lib/stripe-repasse.ts`, `/api/caixa/depositos`,
+  `components/CaixaDepositos.tsx`). "O cliente pagou em Zelle, foi dado baixa
+  na mesa, e o depósito não concilia": com o recebimento MARCADO, a tela
+  dizia "Bruto escolhido $0.00" e "Faltam $100.00 — há pagamento neste
+  depósito que não está lançado em nenhuma fatura". A rota montava o item do
+  trânsito como `{ id, data, descricao, valor }` e a tela somava `r.amount`
+  — campo que não existe: a soma era sempre zero, toda seleção dava
+  `falta_recebimento` e o Conciliar **nunca ligou, para depósito nenhum,
+  desde que a tela nasceu** (09/2026). Cada arquivo sozinho parecia certo —
+  de novo a classe do botão × trava —, o estado era `any` (o typecheck não
+  via) e a conferência da auditoria só olhava se a tela IMPORTAVA a função
+  da rota: mesma função, campo errado. Agora o item nasce em
+  `itemDoTransito` (a rota) e a conta é `conferirSelecao` (a tela soma o
+  MESMO item, pelo campo `valor`), com o estado tipado por
+  `RespostaDosDepositos` — recolocar a chamada antiga derruba o typecheck —,
+  e a auditoria confere os oito elos.
+  **A sugestão é regra determinística, e só MARCA** (princípio 7):
+  `sugerirRecebimentos` procura, entre os recebimentos em trânsito de Zelle,
+  transferência, cheque, espécie e Venmo (`FORMAS_DEPOSITADAS` — cartão e
+  ACH chegam no repasse do Stripe, que tem o caminho dele), o de valor IGUAL
+  ao centavo numa janela da data (`janelaDaForma`: Zelle e transferência de
+  3 dias antes a 5 depois; cheque, espécie e Venmo até 30 depois, porque o
+  depósito do cheque demora). O nome do cliente ou a razão social no texto
+  do banco (`nomeNoTexto`: sem acento, maiúscula nem espaço — "Gustavo de
+  Lima" casa "GUSTAVO DELIMA" —, ou o primeiro e o último nome fortes, sem
+  partícula; e por PALAVRAS INTEIRAS: a primeira versão comparava o texto
+  todo colado como trecho e achava "Ana Lima" dentro de "JULIANA LIMA") marca
+  (`nome`); um candidato só, num texto que não diz quem
+  pagou (o "DEPOSIT" do cheque), também marca (`unico`); texto que nomeia
+  OUTRO pagador, ou mais de um candidato, não marca nada (`conferir`, com os
+  candidatos primeiro e destacados). Um recebimento sugerido a dois
+  depósitos fica com o mais forte (`sugerirParaTodos`); empate, com nenhum.
+  Quem concilia continua sendo o clique, e o banco recalcula
+  (`conciliar_deposito`). Leitura das formas que falha é AVISO e nenhuma
+  sugestão — nunca "nenhum candidato". **Não cobre**: um Zelle que paga duas
+  faturas (somar combinações seria adivinhar) e quem paga em nome de outro
+  (cônjuge, empresa) — os dois ficam para marcar à mão.
+  **E a sincronização lia mil.** `sincronizarRecebimentos` lia
+  `invoice_payments` com `.limit(20000)` em ordem de data — o PostgREST
+  devolve os MIL mais antigos — e apagava do livro, como estornado, todo
+  recebimento que não leu: no build da `main` com 1.206 recebimentos, 156
+  linhas recentes sumiram na primeira abertura (o Zelle do caso entre elas).
+  E os nomes iam num `.in()` de até mil ids, que o gateway recusa: com muitos
+  a lançar de uma vez, a tela nem abria ("Faturas: "). Agora tudo por
+  `todasAsLinhas`, os ids em lotes de 100 (`emLotes`), e o estorno apaga em
+  lotes, só o que não foi depositado. Latente em produção (a firma tem perto
+  de cem recebimentos). A rota lê o trânsito, o extrato e as marcas do mesmo
+  jeito. **O repasse do Stripe se procura pela DATA de chegada**
+  (`repassesParaODeposito`: de 6 dias antes a 2 depois do depósito, até 10
+  páginas de 100), não pelos 50 mais recentes — na temporada, 50 repasses
+  são poucas semanas, e o depósito antigo ouvia "nenhum repasse do Stripe";
+  a conta que recusa o filtro cai nos 100 mais recentes, e qualquer outro
+  erro LANÇA. 128 casos em `testes/deposito-match.mts` (com o item de verdade
+  da rota, o defeito antigo reproduzido e uma varredura de 400 cenários) e 26
+  novos em `testes/stripe-repasse.mts` (Stripe de mentira: a janela cobre
+  tudo o que `repasseDoDeposito` aceita, paginação, teto, a volta, o erro
+  que não vira lista vazia); quatro conferências na auditoria, sabotadas de
+  24 jeitos, e os testes do Stripe de 7. No build de produção, com
+  `conciliar_deposito` de verdade no PG 16: 41 conferências nas rotas, 8
+  acima do teto de mil, 23 na tela (computador e celular) e o defeito
+  reproduzido no build da `main`. Nada a migrar. **Não testado daqui**: o
+  Stripe de verdade (sem chave no container).
 - **`bank_transactions.source` tem CHECK, e ele nasceu no PAINEL.** A
   sincronização dos recebimentos morreu em produção com
   `violates check constraint "bank_transactions_source_check"`: o caixa da
