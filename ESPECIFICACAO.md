@@ -441,6 +441,20 @@ adivinhar errado lança receita no cliente errado. O repasse é procurado pela
 **data de chegada** do depósito, não entre os mais recentes: na temporada, os
 50 últimos repasses são poucas semanas.
 
+**Repasse manual.** Quando o repasse é feito à mão no Stripe (cronograma de
+repasse manual, ou repasse instantâneo), o Stripe não guarda a lista do que
+foi nele. O sistema a reconstrói pelo que ficou disponível no saldo do Stripe
+entre o repasse anterior e este, e só propõe a seleção quando a soma **fecha
+ao centavo** com o repasse — o que acontece quando o repasse leva o saldo
+disponível inteiro, que é o que o botão de repasse do Stripe faz. Repasse de
+parte do saldo, ou instantâneo, não se reconstrói: a tela explica por quê, e
+à mão só se marca a cobrança que veio **inteira** — a diferença para o banco
+vira taxa, e marcar uma cobrança que ficou em parte no Stripe lançaria como
+taxa um dinheiro que não saiu. Os recebimentos que o Stripe explicou aparecem
+no topo da lista, para conferir antes de conciliar. Para todo repasse vir com
+a lista, o cronograma de repasse do Stripe precisa ser automático — decisão
+do sócio.
+
 **Zelle, cheque e espécie: o sistema sugere, quem concilia confirma.** Para o
 depósito que não é repasse do Stripe, o sistema procura o recebimento em
 trânsito de **mesmo valor, ao centavo**, numa janela da data (Zelle e

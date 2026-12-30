@@ -132,6 +132,30 @@ eq('a tolerancia e meio centavo', TOLERANCIA, 0.005)
   eq('recebimento sem chave do Stripe nunca casa por engano', r.casados, [])
   eq('e sobra para o cheque', r.naoCasados, ['a'])
 }
+// A cobrança chega com DUAS chaves (ch_ e pi_) e o recebimento guarda uma.
+// Contada por chave, a cobrança casada pelo intent sobrava com o ch_ e a tela
+// dizia "N cobrança(s) sem recebimento" de um repasse inteiro casado.
+{
+  const r = casarRepasse([['ch_1', 'pi_1'], ['ch_2', 'pi_2'], ['py_3', 'pi_3']], [
+    { id: 'a', stripe_object: 'cs_1', reference: 'pi_1' },   // Checkout: sessão + intent
+    { id: 'b', stripe_object: 'pi_2', reference: 'pi_2' },   // PaymentIntent solto
+    { id: 'c', stripe_object: 'in_3', reference: 'pi_3' },   // mensalidade: invoice + intent
+  ])
+  eq('repasse inteiro casado pelo intent: nenhuma cobrança órfã', r.semRecebimento, [])
+  eq('os três casam', r.casados, ['a', 'b', 'c'])
+}
+{
+  const r = casarRepasse([['ch_1', 'pi_1'], ['ch_2', 'pi_2']], [{ id: 'a', stripe_object: 'cs_1', reference: 'pi_1' }])
+  eq('a cobrança sem recebimento conta UMA vez, pela primeira chave', r.semRecebimento, ['ch_2'])
+}
+{
+  const r = casarRepasse([['ch_1', 'pi_1']], [{ id: 'a', stripe_object: 'ch_1', reference: null }])
+  eq('casar pela cobrança (ch_) também fecha o grupo', r.semRecebimento, [])
+}
+{
+  const r = casarRepasse([['ch_1', 'pi_1'], 'ch_9', [], ['', null as any]], [{ id: 'a', reference: 'pi_1' }])
+  eq('texto solto é uma cobrança de uma chave; grupo vazio não conta', r.semRecebimento, ['ch_9'])
+}
 
 // ── A TELA soma o item COMO A ROTA O MONTA ──────────────────────────────
 // O defeito: a rota mandava { valor } e a tela somava `amount` — "Bruto
@@ -326,6 +350,14 @@ const DEP = (data: string, descricao: string, valor: number) => ({ data, descric
   eq('candidatos primeiro, na ordem da sugestão', o.map(x => x.item.id), ['c', 'a', 'b', 'd'])
   eq('e marcados como candidatos', o.map(x => x.candidato), [true, true, false, false])
   eq('sem sugestão: a lista como veio', ordemNaTela(itens, null).map(x => x.item.id), ['a', 'b', 'c', 'd'])
+  // O que o Stripe marcou vem antes de tudo — na ordem da lista (a de data) —,
+  // e não se repete entre os candidatos.
+  const r = ordemNaTela(itens, { marcar: [], candidatos: ['c', 'a'], forca: 'conferir', motivo: '' }, ['d', 'a'])
+  eq('o do repasse primeiro, depois os candidatos, depois o resto', r.map(x => x.item.id), ['a', 'd', 'c', 'b'])
+  eq('marcados como do repasse', r.map(x => x.doRepasse), [true, true, false, false])
+  eq('o candidato que é do repasse não aparece duas vezes', r.map(x => x.candidato), [false, false, true, false])
+  eq('resposta vazia do Stripe não muda nada', ordemNaTela(itens, null, []).map(x => x.item.id), ['a', 'b', 'c', 'd'])
+  eq('id do Stripe que não está no trânsito é ignorado', ordemNaTela(itens, null, ['zz']).map(x => x.item.id), ['a', 'b', 'c', 'd'])
 }
 
 // ── Varredura: o que a sugestão nunca pode fazer ────────────────────────

@@ -410,12 +410,24 @@ export function sugerirParaTodos(
 /** A lista do depósito aberto: os candidatos primeiro, na ordem da sugestão; o resto como veio. */
 export function ordemNaTela<T extends { id: string }>(
   transito: T[], sugestao: SugestaoDoDeposito | null | undefined,
-): { item: T; candidato: boolean }[] {
+  doRepasse?: string[] | null,
+): { item: T; candidato: boolean; doRepasse: boolean }[] {
+  // O que o Stripe disse que veio no repasse sobe ANTES de tudo: a tela pede
+  // "confira antes de conciliar", e com dezenas de recebimentos em trânsito
+  // (ordem de data) os marcados ficavam espalhados pela rolagem — conferir
+  // virava procurar. Depois, os candidatos da sugestão; depois, o resto.
+  const doStripe = new Set((doRepasse || []).map(String))
   const posicao = new Map((sugestao?.candidatos || []).map((id, i) => [id, i]))
-  const primeiros = (transito || []).filter(t => posicao.has(t.id))
+  const lista = transito || []
+  const repasse = lista.filter(t => doStripe.has(t.id))
+  const primeiros = lista.filter(t => !doStripe.has(t.id) && posicao.has(t.id))
     .sort((a, b) => (posicao.get(a.id) as number) - (posicao.get(b.id) as number))
-  const resto = (transito || []).filter(t => !posicao.has(t.id))
-  return [...primeiros.map(item => ({ item, candidato: true })), ...resto.map(item => ({ item, candidato: false }))]
+  const resto = lista.filter(t => !doStripe.has(t.id) && !posicao.has(t.id))
+  return [
+    ...repasse.map(item => ({ item, candidato: false, doRepasse: true })),
+    ...primeiros.map(item => ({ item, candidato: true, doRepasse: false })),
+    ...resto.map(item => ({ item, candidato: false, doRepasse: false })),
+  ]
 }
 
 export interface DepositoPorExplicar {
@@ -466,25 +478,35 @@ function dinheiro(v: number): string {
  * O que sobra dos dois lados é o que interessa: cobrança do repasse sem
  * recebimento lançado (fatura paga que ninguém baixou) e recebimento sem
  * cobrança no repasse (foi cheque, ou está em outro repasse).
+ *
+ * A "cobrança sem recebimento" se conta POR COBRANÇA. Cada uma chega com
+ * duas chaves (`ch_…` e `pi_…`) e o recebimento guarda uma: contada por
+ * CHAVE, toda cobrança casada pelo intent sobrava com o `ch_` e a tela dizia
+ * "N cobrança(s) sem recebimento" de um repasse inteiro casado. Por isso cada
+ * item é a lista de chaves de UMA cobrança; texto solto é uma cobrança de
+ * uma chave só.
  */
 export function casarRepasse(
-  chavesDoRepasse: string[],
+  cobrancasDoRepasse: (string | string[])[],
   recebimentos: { id: string; stripe_object?: string | null; reference?: string | null }[]
 ): { casados: string[]; semRecebimento: string[]; naoCasados: string[] } {
-  const doRepasse = new Set((chavesDoRepasse || []).filter(Boolean).map(String))
+  const cobrancas = (cobrancasDoRepasse || [])
+    .map(c => (Array.isArray(c) ? c : [c]).filter(Boolean).map(String))
+    .filter(c => c.length > 0)
+  const doRepasse = new Set(cobrancas.flat())
   const casados: string[] = []
   const naoCasados: string[] = []
   const usadas = new Set<string>()
 
   for (const r of recebimentos || []) {
     const chaves = [r.stripe_object, r.reference].filter(Boolean).map(String)
-    const achou = chaves.find(c => doRepasse.has(c))
-    if (achou) { casados.push(r.id); usadas.add(achou) }
+    const achou = chaves.filter(c => doRepasse.has(c))
+    if (achou.length) { casados.push(r.id); achou.forEach(c => usadas.add(c)) }
     else naoCasados.push(r.id)
   }
   return {
     casados,
-    semRecebimento: Array.from(doRepasse).filter(c => !usadas.has(c)),
+    semRecebimento: cobrancas.filter(c => !c.some(k => usadas.has(k))).map(c => c[0]),
     naoCasados,
   }
 }

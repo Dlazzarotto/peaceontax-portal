@@ -2315,10 +2315,10 @@ checar('Estorno DEPOIS do deposito nao se apaga em silencio',
   'lib/caixa-recebimentos.ts', /podeApagar\s*=\s*sobrando\.filter\([\s\S]{0,60}?!\s*\w+\.deposit_tx_id/,
   'o dinheiro ja entrou no banco: apagar a linha deixaria o deposito sem explicacao -- a lista do delete tem de excluir o que ja foi depositado')
 checar('Reembolso dentro do repasse nao vira taxa',
-  'lib/stripe-repasse.ts', /bt\.type === 'refund'[\s\S]{0,200}det\.reembolsos\s*\+=/,
+  'lib/stripe-repasse.ts', /bt\.type === 'refund'[\s\S]{0,120}?\breembolsos\s*\+=\s*b\b/,
   'devolucao ao cliente tambem encolhe o repasse -- somada a taxa, vira despesa que nao existiu e receita que continua lancada')
 checar('E a tela avisa quando ha reembolso no repasse',
-  'app/api/caixa/depositos/route.ts', /reembolsos\s*<\s*0/,
+  'lib/stripe-repasse.ts', /if \(detalhe\.reembolsos < 0\)[\s\S]{0,80}?avisos\.push\(/,
   'sem o aviso, a devolucao entra como taxa e a receita continua lancada')
 checar('Deposito maior que os recebimentos e RECUSADO',
   'sql/caixa-conciliacao-funcao-v1.sql', /falta_recebimento/,
@@ -2415,6 +2415,42 @@ recusar('A funcao nao atribui variavel por consulta',
       ? ok('O repasse do Stripe se procura pela data de chegada do deposito')
       : falta('O repasse do Stripe se procura pela data de chegada do deposito',
           `faltam: ${faltamT.join('; ')} -- entre os 50 mais recentes, o repasse de um deposito antigo some e a resposta "nenhum repasse" e falsa`)
+
+    // O REPASSE MANUAL nao tem lista no Stripe ("Balance transaction history
+    // can only be filtered on automatic transfers, not manual" -- a mensagem
+    // crua que a tela mostrava). Ele se reconstroi pelo saldo que ficou
+    // disponivel desde o repasse anterior, e so vale se FECHAR ao centavo; o
+    // automatico tambem tem de fechar (em apuracao, a lista vem pela metade).
+    const corpoDe = (src, nome) => {
+      const i = src.indexOf(`export async function ${nome}(`)
+      if (i < 0) return ''
+      const j = src.indexOf('\nexport ', i + 10)
+      return src.slice(i, j < 0 ? undefined : j)
+    }
+    const manual = corpoDe(repasse, 'detalharRepasseManual'), explica = corpoDe(repasse, 'explicarRepasse')
+    const casar = (mod.match(/export function casarRepasse[\s\S]*?\n}/) || [''])[0]
+    const mn = [
+      ['as funcoes do repasse manual existem (ancora)', manual.length > 0 && explica.length > 0 && casar.length > 0],
+      ['o manual NAO pede a lista por repasse', /balanceTransactions\.list\(\{\s*created:/.test(manual) && !/payout:/.test(manual)],
+      ['o manual le a janela do disponivel desde o repasse anterior', /repasseAnterior\(/.test(manual) && /naJanelaDoDisponivel\(/.test(manual) && /bt\?\.available_on/.test(repasse)],
+      ['o repasse anterior que falhou nao e fronteira', /\['failed', 'canceled'\]\.includes/.test(repasse)],
+      ['o manual so vale se fechar ao centavo', /const fecha = fechaComORepasse\(detalhe, repasse\)/.test(manual) && /motivo: fecha \? null : 'nao_fecha'/.test(manual)],
+      ['o instantaneo nao se reconstroi', /repasse\.metodo === 'instant'\) return \{[^}]*motivo: 'instantaneo'/.test(manual)],
+      ['o teto de paginas nao vira lista', /if \(!completo\) return \{[^}]*motivo: 'incompleto'/.test(manual)],
+      ['so o automatico pede a lista, e a recusa do Stripe cai no manual', /if \(repasse\.automatico\) \{[\s\S]{0,200}?ehRecusaDeRepasseManual\(e\)/.test(explica)],
+      ['a lista do automatico tambem tem de fechar', /!detalhe\.completo \|\| !fechaComORepasse\(detalhe, repasse\)/.test(explica)],
+      ['o casamento e POR COBRANCA', /casarRepasse\(detalhe\.cobrancas,/.test(explica) && /cobrancas\.filter\(c => !c\.some\(k => usadas\.has\(k\)\)\)/.test(casar)],
+      ['o cursor e o ultimo da pagina', /cursor = String\(data\[data\.length - 1\]\.id\)/.test(repasse)],
+      ['a rota pergunta por explicarRepasse e responde 422 explicado', /explicarRepasse\(/.test(rota) && /STATUS_SEM_EXPLICACAO\[r\.motivo\]/.test(rota) && !/detalharRepasse\(|balanceTransactions/.test(rota)],
+      ['a tela tipa a resposta do Stripe e mostra a nota', /useState<RespostaDoStripe \| null>/.test(tela) && /doStripe\?\.nota/.test(tela)],
+      ['o que o Stripe marcou vem no topo da lista', /ordemNaTela\(\s*d\.transito \|\| \[\],\s*dep\.sugestao,\s*doStripe\?\.selecionar\)/.test(tela) && /const repasse = lista\.filter\(t => doStripe\.has\(t\.id\)\)/.test(mod)],
+      ['o que nao fecha so manda marcar o que veio INTEIRO', /vieram INTEIRAS neste repasse/.test(repasse) && !/que ele cobre; a diferen\S+ para o banco vira taxa/.test(repasse)],
+    ]
+    const faltamM = mn.filter(([, v]) => !v).map(([n]) => n)
+    faltamM.length === 0
+      ? ok('O repasse manual do Stripe se reconstroi pelo saldo disponivel, e so vale se fechar')
+      : falta('O repasse manual do Stripe se reconstroi pelo saldo disponivel, e so vale se fechar',
+          `faltam: ${faltamM.join('; ')} -- o Stripe recusa a lista do repasse manual; sem a reconstrucao conferida, a tela mostra o erro cru ou marca uma lista que nao fecha (a diferenca vira taxa)`)
   }
 }
 

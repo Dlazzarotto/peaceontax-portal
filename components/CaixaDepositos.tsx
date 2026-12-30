@@ -12,10 +12,16 @@
 // O depósito abre com a SUGESTÃO marcada (Zelle, cheque, espécie — regra de
 // lib/deposito-match.ts) e os candidatos no topo; conciliar continua sendo um
 // clique de quem confere.
+//
+// A resposta do "Perguntar ao Stripe" também é TIPADA (`RespostaDoStripe`):
+// o estado era `any`, a mesma porta por onde a soma de um campo inexistente
+// passou. No repasse manual a lista é reconstruída — a `nota` diz isso — e,
+// quando o Stripe não sabe dizer, a rota explica (422) e a tela só mostra.
 
 import { useState, useEffect, useCallback } from 'react'
 import { conferirSelecao, ordemNaTela, type RespostaDosDepositos, type DepositoPorExplicar } from '@/lib/deposito-match'
 import { useDinheiro } from '@/components/OcultarValores'
+import type { RespostaDoStripe } from '@/lib/stripe-repasse'
 
 const fmtData = (d: string) => {
   const s = String(d || '').slice(0, 10)
@@ -36,7 +42,7 @@ export default function CaixaDepositos({ aoMudar }: { aoMudar?: () => void }) {
   const [aberto, setAberto] = useState<string | null>(null)
   const [marcados, setMarcados] = useState<Record<string, boolean>>({})
   // O que o Stripe respondeu sobre o repasse (só no "Perguntar ao Stripe").
-  const [doStripe, setDoStripe] = useState<any>(null)
+  const [doStripe, setDoStripe] = useState<RespostaDoStripe | null>(null)
   // Formata dinheiro respeitando o botão "Ocultar valores" (components/OcultarValores.tsx).
   const dinheiro = useDinheiro()
 
@@ -69,13 +75,15 @@ export default function CaixaDepositos({ aoMudar }: { aoMudar?: () => void }) {
       body: JSON.stringify({ sugerir: aberto }),
     })
     const j = await lerJson(r); setBusy(false)
-    if (!r.ok) { setMsg(`⚠️ ${j.error}`); return }
-    setDoStripe(j)
+    if (!r.ok) { setDoStripe(null); setMsg(`⚠️ ${j.error}`); return }
+    const resposta = j as RespostaDoStripe
+    setDoStripe(resposta)
     const novos: Record<string, boolean> = {}
-    for (const id of j.selecionar || []) novos[id] = true
+    for (const id of resposta.selecionar || []) novos[id] = true
     setMarcados(novos)
-    setMsg(j.aviso ? `⚠️ ${j.aviso}` : `Repasse ${j.repasse.id}: ${j.detalhe.cobrancas} cobrança(s), `
-      + `${dinheiro(j.detalhe.bruto)} bruto, ${dinheiro(j.detalhe.taxa)} de taxa.`)
+    setMsg(`Repasse ${resposta.repasse.id}${resposta.repasse.manual ? ' (manual)' : ''}: `
+      + `${resposta.detalhe.cobrancas} cobrança(s), `
+      + `${dinheiro(resposta.detalhe.bruto)} bruto, ${dinheiro(resposta.detalhe.taxa)} de taxa.`)
   }
 
   const conciliar = async () => {
@@ -174,7 +182,9 @@ export default function CaixaDepositos({ aoMudar }: { aoMudar?: () => void }) {
                   🔎 Perguntar ao Stripe
                 </button>
                 <span style={{ fontSize:12, color:'#6a7a9a', alignSelf:'center' }}>
-                  ou marque abaixo os recebimentos deste depósito (cheque, Zelle, espécie)
+                  {dep.pareceStripe
+                    ? 'ou marque abaixo os recebimentos de cartão que este repasse cobre'
+                    : 'ou marque abaixo os recebimentos deste depósito (cheque, Zelle, espécie)'}
                 </span>
               </div>
 
@@ -187,7 +197,21 @@ export default function CaixaDepositos({ aoMudar }: { aoMudar?: () => void }) {
                 </div>
               )}
 
-              {doStripe?.semRecebimento > 0 && (
+              {doStripe?.nota && (
+                <div style={{ background:'#eaf2ff', border:'1.5px solid #2a5fa8', borderRadius:9,
+                              padding:'9px 12px', color:'#123', fontSize:12.5, marginBottom:10 }}>
+                  ℹ️ {doStripe.nota}
+                </div>
+              )}
+
+              {doStripe?.aviso && (
+                <div style={{ background:'#fff7e6', border:'1.5px solid #c06010', borderRadius:9,
+                              padding:'9px 12px', color:'#7a4a10', fontSize:12.5, marginBottom:10 }}>
+                  ⚠️ {doStripe.aviso}
+                </div>
+              )}
+
+              {doStripe && doStripe.semRecebimento > 0 && (
                 <div style={{ background:'#fff7e6', border:'1.5px solid #c06010', borderRadius:9,
                               padding:'9px 12px', color:'#7a4a10', fontSize:12.5, marginBottom:10 }}>
                   ⚠️ {doStripe.semRecebimento} cobrança(s) deste repasse não têm recebimento lançado em fatura
@@ -201,15 +225,16 @@ export default function CaixaDepositos({ aoMudar }: { aoMudar?: () => void }) {
                     Nada em trânsito. Se este depósito é de cliente, o recebimento ainda não foi lançado na fatura.
                   </p>
                 )}
-                {ordemNaTela(d.transito || [], dep.sugestao).map(({ item: t, candidato }) => (
+                {ordemNaTela(d.transito || [], dep.sugestao, doStripe?.selecionar).map(({ item: t, candidato, doRepasse }) => (
                   <label key={t.id} style={{ display:'flex', alignItems:'center', gap:10, padding:'7px 12px',
                                              borderBottom:'1px solid #f3f6fb', fontSize:13, cursor:'pointer',
-                                             background: candidato ? '#f2faf5' : undefined }}>
+                                             background: doRepasse ? '#f4f2ff' : candidato ? '#f2faf5' : undefined }}>
                     <input type="checkbox" checked={!!marcados[t.id]}
                       onChange={e => setMarcados(m => ({ ...m, [t.id]: e.target.checked }))} />
                     <span style={{ color:'#6a7a9a', minWidth:74, fontSize:12 }}>{fmtData(t.data)}</span>
                     <span style={{ flex:1, color:'#0f2340' }}>
                       {t.descricao}
+                      {doRepasse && <span style={{ fontSize:11, color:'#6a5acd', marginLeft:6 }}>· deste repasse</span>}
                       {candidato && <span style={{ fontSize:11, color:'#1a6b4a', marginLeft:6 }}>· mesmo valor</span>}
                     </span>
                     <span style={{ fontWeight:700 }}>{dinheiro(t.valor)}</span>

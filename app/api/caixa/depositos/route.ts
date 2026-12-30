@@ -8,7 +8,12 @@
 //                            não grava nada: a tela abre marcada, o sócio concilia.
 // POST { sugerir: <txId> } → pergunta ao Stripe o que veio dentro daquele
 //                            repasse e propõe os recebimentos que o formam
-//                            (é POST porque chama o Stripe e demora; não grava nada)
+//                            (é POST porque chama o Stripe e demora; não grava nada).
+//                            Repasse MANUAL não tem lista no Stripe: o sistema a
+//                            reconstrói pelo saldo que ficou disponível desde o
+//                            repasse anterior e só propõe se fechar ao centavo
+//                            (explicarRepasse, lib/stripe-repasse.ts); não
+//                            fechou, diz por quê (422) em vez do erro cru.
 // POST { depositoId, recebimentos[], contaDaTaxa? } → concilia (RPC atômica)
 // DELETE ?id=<txId>        → desfaz a conciliação
 //
@@ -24,11 +29,13 @@ import { getStaffLevel } from '@/lib/staff-perms'
 import { idDaFirma } from '@/lib/caixa-firma'
 import { sincronizarRecebimentos, detalhesDoTransito } from '@/lib/caixa-recebimentos'
 import {
-  conferirDeposito, casarRepasse, itemDoTransito, sugerirParaTodos, pareceStripe, round2,
+  itemDoTransito, sugerirParaTodos, pareceStripe, round2,
   CONTA_DA_TAXA, CONTA_DO_DEPOSITO,
   type RespostaDosDepositos, type RecebimentoParaCasar, type DepositoPorExplicar, type DepositoConciliado,
 } from '@/lib/deposito-match'
-import { stripeDaFirma, repassesParaODeposito, repasseDoDeposito, detalharRepasse } from '@/lib/stripe-repasse'
+import {
+  stripeDaFirma, repassesParaODeposito, repasseDoDeposito, explicarRepasse, type MotivoSemExplicacao,
+} from '@/lib/stripe-repasse'
 import { todasAsLinhas } from '@/lib/paginar'
 import { emLotes } from '@/lib/conciliacao-bancaria'
 
@@ -173,6 +180,13 @@ export async function DELETE(req: NextRequest) {
   return NextResponse.json({ ok: true, soltos: Number(r.soltos) })
 }
 
+// O Stripe não soube dizer o que veio no repasse: não é erro do servidor nem
+// do Stripe — é o repasse que não traz a lista (manual, instantâneo) ou uma
+// lista que não fecha. A tela mostra a explicação e o sócio marca à mão.
+const STATUS_SEM_EXPLICACAO: Record<MotivoSemExplicacao, number> = {
+  instantaneo: 422, incompleto: 422, nao_fecha: 422,
+}
+
 async function sugerir(db: any, firma: string, txId: string) {
   const { data: dep, error } = await db.from('bank_transactions')
     .select('id, tx_date, description, amount, client_id').eq('id', txId).maybeSingle()
@@ -188,7 +202,16 @@ async function sugerir(db: any, firma: string, txId: string) {
     return NextResponse.json({ error: 'Stripe não está configurado no servidor (falta STRIPE_SECRET_KEY).' }, { status: 400 })
   }
 
-  let detalhe, repasse
+  // As chaves do Stripe dos recebimentos em trânsito — em lotes de 100: a
+  // lista do `.in()` vai na URL, e o `slice(0, 1000)` de antes, além de passar
+  // do limite do gateway, deixava o resto de fora.
+  const recebimentos: any[] = []
+  for (const lote of emLotes((transito || []).map((t: any) => String(t.payment_id)))) {
+    const { data, error: errC } = await db.from('invoice_payments').select('id, stripe_object, reference').in('id', lote)
+    if (errC) return NextResponse.json({ error: `Recebimentos: ${errC.message}` }, { status: 500 })
+    recebimentos.push(...(data || []))
+  }
+
   try {
     const stripe = stripeDaFirma()
     const achado = repasseDoDeposito(await repassesParaODeposito(stripe, String(dep.tx_date)), Number(dep.amount), String(dep.tx_date))
@@ -199,46 +222,14 @@ async function sugerir(db: any, firma: string, txId: string) {
                'Se este depósito é de cheque ou Zelle, escolha os recebimentos à mão.',
       }, { status: 404 })
     }
-    repasse = achado.repasse
-    detalhe = await detalharRepasse(stripe, repasse.id)
+    const r = await explicarRepasse(stripe, achado.repasse, {
+      deposito: Number(dep.amount), transito: transito || [], recebimentos,
+    })
+    if (r.ok === false) return NextResponse.json({ error: r.mensagem, motivo: r.motivo }, { status: STATUS_SEM_EXPLICACAO[r.motivo] })
+    return NextResponse.json(r.resposta)
   } catch (e) {
     return NextResponse.json({ error: `Stripe: ${(e as Error).message}` }, { status: 502 })
   }
-
-  // Os recebimentos em trânsito que têm a chave de cobrança deste repasse —
-  // em lotes de 100: a lista do `.in()` vai na URL, e o `slice(0, 1000)` de
-  // antes, além de passar do limite do gateway, deixava o resto de fora.
-  const chaves: any[] = []
-  for (const lote of emLotes((transito || []).map((t: any) => String(t.payment_id)))) {
-    const { data, error: errC } = await db.from('invoice_payments').select('id, stripe_object, reference').in('id', lote)
-    if (errC) return NextResponse.json({ error: `Recebimentos: ${errC.message}` }, { status: 500 })
-    chaves.push(...(data || []))
-  }
-
-  const casamento = casarRepasse(detalhe.chaves, (chaves || []) as any)
-  const porPagamento = new Map((transito || []).map((t: any) => [t.payment_id, t]))
-  const propostos = casamento.casados.map(pid => porPagamento.get(pid)).filter(Boolean)
-
-  const conferencia = conferirDeposito(Number(dep.amount), propostos as any)
-
-  return NextResponse.json({
-    repasse: { id: repasse.id, chegadaEm: repasse.chegadaEm, valor: repasse.valor },
-    detalhe: {
-      bruto: detalhe.bruto, taxa: detalhe.taxa,
-      reembolsos: detalhe.reembolsos, outros: detalhe.outros, liquido: detalhe.liquido,
-      cobrancas: detalhe.itens.filter(i => i.tipo === 'charge' || i.tipo === 'payment').length,
-    },
-    // Cobrança que o Stripe repassou e que NÃO tem recebimento lançado: é
-    // fatura paga que ninguém baixou. Sem isto, a diferença viraria "taxa".
-    semRecebimento: casamento.semRecebimento.length,
-    selecionar: (propostos as any[]).map(t => t.id),
-    conferencia,
-    aviso: detalhe.reembolsos < 0
-      ? `Este repasse tem ${Math.abs(detalhe.reembolsos).toFixed(2)} de reembolso a cliente. ` +
-        'Devolução não é taxa — registre o estorno da fatura antes de conciliar, senão a ' +
-        'devolução entra no livro como despesa de processamento.'
-      : null,
-  })
 }
 
 function explicar(motivo: string | undefined): string {

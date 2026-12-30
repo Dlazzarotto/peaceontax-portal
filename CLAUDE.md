@@ -440,6 +440,48 @@ Vêm da seção 2 da especificação. Toda mudança de código precisa respeitá
   acima do teto de mil, 23 na tela (computador e celular) e o defeito
   reproduzido no build da `main`. Nada a migrar. **Não testado daqui**: o
   Stripe de verdade (sem chave no container).
+  **E o repasse MANUAL do Stripe não tem lista** (`explicarRepasse` em
+  `lib/stripe-repasse.ts`). "O Stripe não está sincronizando no meu caixa": o
+  "Perguntar ao Stripe" do depósito de $2,869.66 mostrava "⚠️ Stripe: Balance
+  transaction history can only be filtered on automatic transfers, not
+  manual." — o Stripe só lista os lançamentos de um repasse AUTOMÁTICO
+  (`payout` em `balanceTransactions.list`, "For automatic Stripe payouts
+  only"), e os da firma são feitos à mão (cronograma manual, ou instantâneo);
+  a rota devolvia 502 com o texto cru. Agora: o **automático** segue pela
+  lista, que também tem de FECHAR ao centavo com o repasse (em apuração,
+  `in_progress`, ela vem pela metade); o **manual padrão se reconstrói** pelo
+  que ficou DISPONÍVEL no saldo entre o repasse anterior que não falhou e
+  este (`available_on` em (anterior, este], tirando os próprios repasses,
+  lido por `created` desde 60 dias antes do anterior, até 50 páginas) e **só
+  vale se a soma fechar ao centavo** — fecha se, e só se, a sobra do saldo
+  depois do anterior é a mesma de depois deste, o que o botão de repasse do
+  painel faz (leva o disponível inteiro). Repasse de PARTE do saldo, com
+  sobra de antes, leitura incompleta ou **instantâneo** (pode levar dinheiro
+  ainda não liberado) → **422 explicado** e nada marcado; qualquer outro erro
+  do Stripe → 502. A mensagem do que não fecha manda marcar **só a cobrança
+  que veio INTEIRA**: "a diferença vira taxa", dita de tudo, lançaria como
+  taxa o dinheiro que ficou no Stripe — e cobrança dividida entre dois
+  repasses não se concilia por aqui (o recebimento é uma linha só). O que o
+  Stripe marcou **sobe para o topo da lista** (`ordemNaTela(…,
+  doStripe?.selecionar)`, "· deste repasse"): a nota pede "confira", e com
+  dezenas em trânsito os marcados ficavam espalhados pela rolagem. De
+  passagem, `casarRepasse` contava a "cobrança sem recebimento" por CHAVE —
+  cada cobrança tem `ch_` e `pi_` e o recebimento guarda uma —, então todo
+  repasse casado inteiro acusava cobranças órfãs; agora conta por cobrança.
+  **O que resolve de vez é o cronograma de repasse AUTOMÁTICO no Stripe**
+  (Settings → Payouts), e é decisão do sócio. 144 casos em
+  `testes/stripe-repasse.mts` (um livro de saldo do Stripe simulado: taxa,
+  liberação, repasses inteiros, parciais, instantâneos, automáticos e que
+  falharam, reembolso; varredura de 300 históricos de repasse inteiro, que
+  sempre fecham com o conjunto exato, e de 300 parciais, em que fecha se e
+  só se a sobra é a mesma) e 138 em `deposito-match`; 15 elos na auditoria,
+  sabotados de 20 jeitos, e os testes de 19. No build de produção contra um
+  Stripe de mentira que recusa o filtro com a mensagem de verdade: 43
+  conferências (o depósito de $2,869.66 reconstruído e conciliado pela
+  `conciliar_deposito` de verdade no PG 16, a passagem fechando em zero, o
+  parcial e o instantâneo explicados, o gerente recusado, a tela no
+  computador e no celular). Nada a migrar. **Não testado daqui**: o Stripe de
+  verdade — em especial, se os repasses da firma levam o saldo inteiro.
 - **`bank_transactions.source` tem CHECK, e ele nasceu no PAINEL.** A
   sincronização dos recebimentos morreu em produção com
   `violates check constraint "bank_transactions_source_check"`: o caixa da
