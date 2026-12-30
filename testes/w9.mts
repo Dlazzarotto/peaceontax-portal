@@ -13,7 +13,7 @@ import {
   w9Atual, w9sAtuaisPorChave, resumoDoW9, carimboDaAssinatura, assinadoPeloPrestador, chaveDoPrestadorW9,
   textoAssinadoDoW9, CERTIFICACAO_W9, INSTRUCOES_DA_CERTIFICACAO, DEFINICAO_DE_PESSOA_DOS_EUA, CLASSIFICACOES,
   idiomaDoW9, textoDoErro, dataValidaDoW9, dataDoW9, VERSAO_DO_TEXTO_W9, AJUDA_W9, RESUMO_DA_CERTIFICACAO,
-  TELA_W9, ROTULOS_W9, ROTULO_DA_CLASSIFICACAO,
+  TELA_W9, ROTULOS_W9, ROTULO_DA_CLASSIFICACAO, podeRevelarW9, impressaoInteira, linhaDaTrilhaW9,
 } from '../lib/w9.ts'
 import { shaDoTextoW9, sha256, canonicoDoW9, shaDoDocumentoW9, CAMPOS_DO_DOCUMENTO_W9, CAMPOS_ACRESCENTADOS_W9 } from '../lib/w9-prova.ts'
 import {
@@ -405,6 +405,80 @@ eq('quadro do requerente: a empresa e o endereço, sem linha vazia', linhasDoSol
 eq('quadro do requerente: sem cadastro, vazio', linhasDoSolicitante(null), [])
 eq('quadro do requerente: só o nome', linhasDoSolicitante({ name: 'Maria' }), ['Maria'])
 for (const [n, css] of [['folha', CSS_DA_FOLHA_W9], ['página', CSS_DO_W9]] as const) ok(`CSS da ${n} sem < > &`, !/[<>&]/.test(css))
+
+// ── Quem imprime o número inteiro, e a linha da trilha ────────────────────
+// Decisão do sócio (12/2026): "o dono deverá ter a impressão sem supressão de
+// informação". O dono (o cliente empresa, pelo portal) imprime o W-9 DELE
+// completo com a senha do portal; na equipe, sócio e gerente, com o motivo.
+eq('impressão inteira: o dono, pelo portal', impressaoInteira({ tipo: 'cliente' }), 'dono')
+eq('impressão inteira: o sócio', impressaoInteira({ tipo: 'equipe', nivel: 'owner' }), 'equipe')
+eq('impressão inteira: o gerente', impressaoInteira({ tipo: 'equipe', nivel: 'manager' }), 'equipe')
+eq('impressão inteira: o assistente não', impressaoInteira({ tipo: 'equipe', nivel: 'junior' }), null)
+eq('impressão inteira: equipe sem nível não', impressaoInteira({ tipo: 'equipe' }), null)
+eq('impressão inteira: o cliente é o dono, seja qual for o "nível" que viesse junto', impressaoInteira({ tipo: 'cliente', nivel: 'junior' }), 'dono')
+eq('impressão inteira: ninguém', impressaoInteira(null), null)
+eq('impressão inteira: tipo fora da lista não', impressaoInteira({ tipo: 'firm', nivel: 'owner' }), null)
+{
+  let erradas = 0
+  for (const tipo of ['equipe', 'cliente', 'firm', '', undefined, 'Cliente'])
+    for (const nivel of ['owner', 'manager', 'junior', 'admin', '', undefined, 'OWNER']) {
+      const esperado = tipo === 'cliente' ? 'dono' : tipo === 'equipe' && podeRevelarW9(nivel) ? 'equipe' : null
+      if (impressaoInteira({ tipo, nivel }) !== esperado) erradas++
+    }
+  eq('impressão inteira: varredura (o dono, ou a equipe pela mesma regra de ver na tela)', erradas, 0)
+}
+
+const W9 = '11111111-1111-4111-8111-111111111111', CLI = '22222222-2222-4222-8222-222222222222'
+const EQ = '33333333-3333-4333-8333-333333333333', US = '44444444-4444-4444-8444-444444444444'
+const daEquipe = linhaDaTrilhaW9({ w9Id: W9, clientId: CLI, acao: 'revelar', autor: { origem: 'equipe', staffId: EQ, motivo: '  1099 de 2026 ' } })
+eq('trilha da equipe: a linha de sempre, sem as colunas da v3 (vale antes da migração)', daEquipe,
+  { w9_id: W9, client_id: CLI, staff_id: EQ, acao: 'revelar', motivo: '1099 de 2026' })
+eq('trilha da equipe: o impresso também', linhaDaTrilhaW9({ w9Id: W9, clientId: CLI, acao: 'imprimir', autor: { origem: 'equipe', staffId: EQ, motivo: 'preparar o 1099' } }).acao, 'imprimir')
+const doDono = linhaDaTrilhaW9({ w9Id: W9, clientId: CLI, acao: 'imprimir', autor: { origem: 'cliente', userId: US, ip: '203.0.113.9', navegador: 'Mozilla/5.0' } })
+eq('trilha do dono: o login, o IP e o navegador; sem motivo e sem ninguém da equipe', doDono,
+  { w9_id: W9, client_id: CLI, origem: 'cliente', user_id: US, staff_id: null, acao: 'imprimir', motivo: null, ip: '203.0.113.9', navegador: 'Mozilla/5.0' })
+eq('trilha do dono: sem IP e sem navegador, nulos', linhaDaTrilhaW9({ w9Id: W9, clientId: CLI, acao: 'imprimir', autor: { origem: 'cliente', userId: US } }).ip, null)
+eq('trilha do dono: o navegador cortado em 400', String(linhaDaTrilhaW9({ w9Id: W9, clientId: CLI, acao: 'imprimir', autor: { origem: 'cliente', userId: US, navegador: 'x'.repeat(900) } }).navegador).length, 400)
+const lanca = (f: () => unknown) => { try { f(); return false } catch { return true } }
+ok('trilha: o dono não REVELA na tela (só imprime)', lanca(() => linhaDaTrilhaW9({ w9Id: W9, clientId: CLI, acao: 'revelar', autor: { origem: 'cliente', userId: US } })))
+ok('trilha: o dono sem login recusa', lanca(() => linhaDaTrilhaW9({ w9Id: W9, clientId: CLI, acao: 'imprimir', autor: { origem: 'cliente', userId: '' } })))
+ok('trilha: a equipe sem motivo recusa', lanca(() => linhaDaTrilhaW9({ w9Id: W9, clientId: CLI, acao: 'revelar', autor: { origem: 'equipe', staffId: EQ, motivo: ' ab ' } })))
+ok('trilha: a equipe sem quem viu recusa', lanca(() => linhaDaTrilhaW9({ w9Id: W9, clientId: CLI, acao: 'revelar', autor: { origem: 'equipe', staffId: '', motivo: 'preparar o 1099' } })))
+ok('trilha: sem autor recusa', lanca(() => linhaDaTrilhaW9({ w9Id: W9, clientId: CLI, acao: 'imprimir', autor: undefined as any })))
+ok('trilha: autor de origem desconhecida recusa', lanca(() => linhaDaTrilhaW9({ w9Id: W9, clientId: CLI, acao: 'imprimir', autor: { origem: 'link', userId: US } as any })))
+ok('trilha: ação fora da lista recusa', lanca(() => linhaDaTrilhaW9({ w9Id: W9, clientId: CLI, acao: 'baixar' as any, autor: { origem: 'equipe', staffId: EQ, motivo: 'preparar o 1099' } })))
+ok('trilha: sem o W-9 recusa', lanca(() => linhaDaTrilhaW9({ w9Id: '', clientId: CLI, acao: 'imprimir', autor: { origem: 'cliente', userId: US } })))
+{
+  // O CHECK da v3 (sql/w9-prestador-v3.sql), em JavaScript: a linha que a
+  // função monta tem de passar nele — a da equipe com o padrão 'equipe'.
+  const cabe = (l: any) => {
+    const origem = l.origem ?? 'equipe'
+    return (origem === 'equipe' && !!l.staff_id && l.user_id == null && ['revelar', 'imprimir'].includes(l.acao) && String(l.motivo ?? '').trim().length >= 3)
+      || (origem === 'cliente' && !!l.user_id && l.staff_id == null && l.acao === 'imprimir')
+  }
+  let montadas = 0, foraDoCheck = 0
+  for (const acao of ['revelar', 'imprimir'] as const)
+    for (const autor of [
+      { origem: 'equipe', staffId: EQ, motivo: 'preparar o 1099' }, { origem: 'equipe', staffId: EQ, motivo: 'abc' },
+      { origem: 'cliente', userId: US }, { origem: 'cliente', userId: US, ip: '::1', navegador: 'UA' },
+    ] as any[]) {
+      let l: any
+      try { l = linhaDaTrilhaW9({ w9Id: W9, clientId: CLI, acao, autor }) } catch { continue }
+      montadas++
+      if (!cabe(l)) foraDoCheck++
+    }
+  eq('trilha: toda linha montada cabe no CHECK da v3 (6 combinações válidas)', [montadas, foraDoCheck], [6, 0])
+}
+for (const l of ['pt', 'es', 'en'] as const) {
+  ok(`tela (${l}): o recado do impresso do dono diz quem e quando`, TELA_W9[l].impressoDono.includes('{quem}') && TELA_W9[l].impressoDono.includes('{quando}'))
+}
+const doDonoImpresso = htmlDoW9({ linha: comSha, solicitante: [], tinInteiro: '04-1234567', notaDaTela: 'Cópia completa, impressa por <dono>@x.com' })
+const digitosDasCaixas = (h: string) => [...h.matchAll(/<span class="w9f-dg">(\d)<\/span>/g)].map(m => m[1]).join('')
+eq('cópia do dono: o número inteiro nas caixas', digitosDasCaixas(doDonoImpresso), '041234567')
+eq('cópia mascarada: só os 4 últimos nas caixas', digitosDasCaixas(htmlDoW9({ linha: comSha, solicitante: [] })), '4567')
+ok('cópia do dono: o recado só na tela, escapado', doDonoImpresso.includes('<div class="so-tela aviso">Cópia completa, impressa por &lt;dono&gt;@x.com</div>'))
+ok('cópia do dono: sem o recado da equipe (motivo)', !doDonoImpresso.includes('Número inteiro mostrado a'))
+ok('cópia mascarada: sem recado nenhum', !htmlDoW9({ linha: comSha, solicitante: [] }).includes('so-tela aviso'))
 
 console.log(`\n${passou} passaram, ${falhou} falharam`)
 if (falhou) process.exit(1)

@@ -9,10 +9,12 @@
 // para salvar: é um POST numa aba nova, com o número no CORPO (nunca na URL)
 // e a barra de todo impresso (Voltar, Imprimir).
 //
-// Quem pode o quê vem PRONTO do servidor (`pode`, `semSalvar`): a tela não
-// decide. O W-9 guardado sai, para todos, com o número mascarado; o número
-// inteiro só a equipe — sócio e gerente, com a própria senha e o motivo — vê
-// ou imprime, e a consulta fica na trilha.
+// Quem pode o quê vem PRONTO do servidor (`pode`, `semSalvar`,
+// `semImprimirInteiro`): a tela não decide. Na tela, o W-9 guardado aparece
+// com o número mascarado para todos. O DONO da empresa imprime o dele
+// COMPLETO, confirmando a senha do portal (decisão do sócio, 12/2026); na
+// equipe, sócio e gerente veem ou imprimem o número inteiro com a própria
+// senha e o motivo. Toda vez, a trilha grava antes.
 
 import { useEffect, useMemo, useRef, useState } from 'react'
 import FormularioW9, { W9_VAZIO, type DadosDoFormularioW9 } from '@/components/FormularioW9'
@@ -60,6 +62,9 @@ export default function W9DoPrestador({ modo }: { modo: 'equipe' | 'cliente' }) 
   const [salvo, setSalvo] = useState(false)
   const [revelar, setRevelar] = useState<{ id: string; senha: string; motivo: string; tin?: string } | null>(null)
   const [anular, setAnular] = useState<{ id: string; motivo: string; senha: string } | null>(null)
+  // A impressão completa do dono: qual W-9 e onde a caixa da senha abriu (no
+  // W-9 que vale ou na linha do histórico) — uma caixa só na tela.
+  const [dono, setDono] = useState<{ id: string; onde: 'atual' | 'historico'; senha: string } | null>(null)
   const relogio = useRef<ReturnType<typeof setTimeout> | null>(null)
   useEffect(() => () => { if (relogio.current) clearTimeout(relogio.current) }, [])
 
@@ -127,6 +132,20 @@ export default function W9DoPrestador({ modo }: { modo: 'equipe' | 'cliente' }) 
   const podeRevelarAgora = !!revelar && revelar.motivo.trim().length >= 3 && revelar.senha.length > 0
   const podeAnularAgora = !!anular && anular.motivo.trim().length >= 3 && anular.senha.length > 0
   const quemDigitou = (h: any) => h.origem === 'link' ? T.peloLink : h.origem === 'cliente' ? T.peloPortal : T.pelaEquipe
+  // O dono imprime COMPLETO (a senha do portal); sem isso, a cópia mascarada.
+  const imprimir = (id: string, onde: 'atual' | 'historico') => (p.imprimirInteiro ? setDono({ id, onde, senha: '' }) : imprimirGuardado(id))
+  const caixaDoDono = (id: string, onde: 'atual' | 'historico') => dono && dono.id === id && dono.onde === onde && (
+    <div style={{ marginTop: 10, padding: 12, background: '#f4f6fb', borderRadius: 10 }}>
+      <div style={{ fontSize: 13, color: '#3a4a5a', marginBottom: 8 }}>{T.inteiroPedeSenha}</div>
+      {/* O impresso completo: formulário para uma aba nova (a senha no corpo, nunca na URL). */}
+      <form method="post" action="/api/bookkeeping/w9/impresso" target="_blank" style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }} onSubmit={() => setTimeout(() => setDono(null), 0)}>
+        <input type="hidden" name="id" value={dono.id} />
+        <input style={{ ...campo, flex: '1 1 200px' }} type="password" name="senha" placeholder={T.senhaDoPortal} aria-label={T.senhaDoPortal} autoComplete="current-password" value={dono.senha} onChange={e => setDono({ ...dono, senha: e.target.value })} />
+        <button type="submit" style={botao('#2D3278', !dono.senha)} disabled={!dono.senha}>{T.imprimirCompleto}</button>
+        <button type="button" style={claro} onClick={() => setDono(null)}>{T.fechar}</button>
+      </form>
+    </div>
+  )
 
   return (
     <div style={{ maxWidth: 900, margin: '0 auto', padding: '16px 12px 48px' }}>
@@ -164,13 +183,15 @@ export default function W9DoPrestador({ modo }: { modo: 'equipe' | 'cliente' }) 
             )}
             {atual && (
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 14 }}>
-                {p.imprimir && <button style={claro} onClick={() => imprimirGuardado(atual.id)}>{T.imprimirGuardado}</button>}
+                {(p.imprimirInteiro || p.imprimir) && <button style={claro} onClick={() => imprimir(atual.id, 'atual')}>{T.imprimirGuardado}</button>}
                 {modo === 'equipe' && p.revelar && <button style={botao('#5A1A8A')} onClick={() => setRevelar({ id: atual.id, senha: '', motivo: '' })}>Ver o número inteiro…</button>}
                 {modo === 'equipe' && p.anular && <button style={botao('#b02020')} onClick={() => setAnular({ id: atual.id, motivo: '', senha: '' })}>Anular este W-9…</button>}
                 {!aberto && <button style={botao('#2D3278')} onClick={() => { setForm(formularioDe(atual)); setAssinou('nao'); setDataDoPapel(''); setTentou(false); setSalvo(false); setMsg(null); setPartiu('copia'); setAberto(true) }}>{T.preencherNovo}</button>}
               </div>
             )}
-            {atual && p.imprimir && <div style={{ ...rot, marginTop: 6 }}>{T.numeroMascarado}</div>}
+            {atual && p.imprimirInteiro && <div style={{ ...rot, marginTop: 6 }}>{T.inteiroNota}</div>}
+            {atual && !p.imprimirInteiro && p.imprimir && <div style={{ ...rot, marginTop: 6 }}>{dados.semImprimirInteiro || T.numeroMascarado}</div>}
+            {atual && caixaDoDono(atual.id, 'atual')}
             {revelar && !revelar.tin && (
               <div style={{ marginTop: 12, padding: 12, background: '#f4f6fb', borderRadius: 10 }}>
                 <div style={{ fontSize: 13, color: '#3a4a5a', marginBottom: 8 }}>O número inteiro fica registrado: quem viu, quando e por quê.</div>
@@ -249,7 +270,7 @@ export default function W9DoPrestador({ modo }: { modo: 'equipe' | 'cliente' }) 
                   </button>
                 )}
               </form>
-              {salvo && <div style={{ ...rot, marginTop: 8 }}>{T.salvoNota}</div>}
+              {salvo && <div style={{ ...rot, marginTop: 8 }}>{p.imprimirInteiro ? T.salvoNotaDono : T.salvoNota}</div>}
             </div>
           )}
 
@@ -260,7 +281,8 @@ export default function W9DoPrestador({ modo }: { modo: 'equipe' | 'cliente' }) 
                 <div key={h.id} style={{ fontSize: 13, padding: '7px 0', borderTop: '1px solid #eef1f7', color: h.anulado ? '#9aaab0' : '#1a2a3a', lineHeight: 1.5 }}>
                   {h.data} · {quemDigitou(h)} · {h.nome} · {h.tin} · {h.assinado ? T.assinado : T.semAssinatura}
                   {h.atual ? ` · ${T.vale}` : h.anulado ? ` · ${T.anulado}: ${h.anulado.motivo}` : ` · ${T.substituido}`}
-                  {' · '}<button onClick={() => imprimirGuardado(h.id)} style={{ background: 'none', border: 'none', color: '#2D3278', textDecoration: 'underline', cursor: 'pointer', padding: 0, fontSize: 13 }}>🖨️</button>
+                  {' · '}<button aria-label={T.imprimirGuardado} onClick={() => imprimir(h.id, 'historico')} style={{ background: 'none', border: 'none', color: '#2D3278', textDecoration: 'underline', cursor: 'pointer', padding: 0, fontSize: 13 }}>🖨️</button>
+                  {caixaDoDono(h.id, 'historico')}
                 </div>
               ))}
             </div>
