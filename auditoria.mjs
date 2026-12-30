@@ -2315,10 +2315,10 @@ checar('Estorno DEPOIS do deposito nao se apaga em silencio',
   'lib/caixa-recebimentos.ts', /podeApagar\s*=\s*sobrando\.filter\([\s\S]{0,60}?!\s*\w+\.deposit_tx_id/,
   'o dinheiro ja entrou no banco: apagar a linha deixaria o deposito sem explicacao -- a lista do delete tem de excluir o que ja foi depositado')
 checar('Reembolso dentro do repasse nao vira taxa',
-  'lib/stripe-repasse.ts', /bt\.type === 'refund'[\s\S]{0,200}det\.reembolsos\s*\+=/,
+  'lib/stripe-repasse.ts', /bt\.type === 'refund'[\s\S]{0,120}?\breembolsos\s*\+=\s*b\b/,
   'devolucao ao cliente tambem encolhe o repasse -- somada a taxa, vira despesa que nao existiu e receita que continua lancada')
 checar('E a tela avisa quando ha reembolso no repasse',
-  'app/api/caixa/depositos/route.ts', /reembolsos\s*<\s*0/,
+  'lib/stripe-repasse.ts', /if \(detalhe\.reembolsos < 0\)[\s\S]{0,80}?avisos\.push\(/,
   'sem o aviso, a devolucao entra como taxa e a receita continua lancada')
 checar('Deposito maior que os recebimentos e RECUSADO',
   'sql/caixa-conciliacao-funcao-v1.sql', /falta_recebimento/,
@@ -2330,16 +2330,128 @@ recusar('A funcao nao atribui variavel por consulta',
   'sql/caixa-conciliacao-funcao-v1.sql', /select[\s\S]{0,200}?\sinto\s+v_/i,
   'o detector de RLS do SQL Editor le `select ... into <var>` como criacao de tabela e reescreve o arquivo')
 {
-  // Tela e trava tem de fazer a MESMA conta -- a falha que mais custou caro
-  // aqui foi botao e rota pedindo coisas diferentes.
-  const tela = readFileSync(join(raiz, 'components/CaixaDepositos.tsx'), 'utf8')
-  const rota = readFileSync(join(raiz, 'app/api/caixa/depositos/route.ts'), 'utf8')
-  const mesma = /from '@\/lib\/deposito-match'/.test(tela) && /conferirDeposito/.test(tela)
-             && /from '@\/lib\/deposito-match'/.test(rota)
-  mesma
-    ? ok('A tela e a rota fazem a MESMA conta do deposito')
-    : falta('A tela e a rota fazem a MESMA conta do deposito',
-        'duas contas diferentes para o mesmo numero e o defeito que a auditoria existe para pegar')
+  // Tela e trava tem de fazer a MESMA conta -- e a tela tem de chamar a conta
+  // com o que TEM NA MAO. A versao anterior desta conferencia olhava so o
+  // import, e passou com a tela somando `amount` de um item que so tinha
+  // `valor`: "Bruto escolhido $0.00", "faltam $100 -- ha pagamento que nao
+  // esta lancado em fatura nenhuma" e o Conciliar sempre travado, mesmo com o
+  // Zelle baixado na mesa. Nenhum deposito foi conciliado pela tela. Agora sao
+  // os elos da composicao: a resposta tem tipo, a rota monta o item por
+  // itemDoTransito, a tela confere por conferirSelecao (que le o item como a
+  // rota o monta) e manda os ids da mesma passada.
+  const semC = arq => existsSync(join(raiz, arq))
+    ? readFileSync(join(raiz, arq), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1') : null
+  const tela = semC('components/CaixaDepositos.tsx'), rota = semC('app/api/caixa/depositos/route.ts')
+  const mod = semC('lib/deposito-match.ts'), sync = semC('lib/caixa-recebimentos.ts'), repasse = semC('lib/stripe-repasse.ts')
+  if ([tela, rota, mod, sync, repasse].some(x => x === null)) {
+    falta('Ancoras da conciliacao de deposito', 'algum arquivo da conciliacao de deposito sumiu -- sem ancora, nada aqui confere')
+  } else {
+    const elos = [
+      ['a tela confere por conferirSelecao, com o valor do deposito', /conferirSelecao\(\s*deposito\.valor\s*,/.test(tela)],
+      ['a tela nao chama conferirDeposito direto', !/conferirDeposito\s*\(/.test(tela)],
+      ['o estado da tela tem o tipo da resposta', /useState<RespostaDosDepositos\s*\|\s*null>/.test(tela)],
+      ['a tela manda os ids da mesma passada', /recebimentos:\s*conf\.ids\b/.test(tela)],
+      ['a rota monta o item por itemDoTransito', /itemDoTransito\(/.test(rota)],
+      ['a rota devolve o tipo da resposta', /const resposta:\s*RespostaDosDepositos\s*=/.test(rota) && /NextResponse\.json\(resposta\)/.test(rota)],
+      ['conferirSelecao soma o VALOR do item', /export function conferirSelecao[\s\S]{0,700}?amount:\s*t\.valor\b/.test(mod)],
+      ['itemDoTransito poe o amount da linha no valor', /export function itemDoTransito[\s\S]{0,500}?valor:\s*round2\(Number\(linha\.amount\)/.test(mod)],
+    ]
+    const faltam = elos.filter(([, v]) => !v).map(([n]) => n)
+    faltam.length === 0
+      ? ok('A tela soma o item como a rota o monta (a mesma conta, sobre o mesmo campo)')
+      : falta('A tela soma o item como a rota o monta (a mesma conta, sobre o mesmo campo)',
+          `faltam: ${faltam.join('; ')} -- conferir so o import deixou a tela somar um campo que nao existia, e o Conciliar nunca liberou`)
+
+    // A SUGESTAO de Zelle, cheque e especie: regra, nao palpite (principio 7).
+    const formas = ((mod.match(/export const FORMAS_DEPOSITADAS\s*=\s*\[([^\]]*)\]/) || [])[1] || '')
+      .split(',').map(x => x.trim().replace(/^'|'$/g, '')).filter(Boolean)
+    const doStripe = formas.filter(f => ['card', 'ach', 'external', 'klarna', 'other', 'us_bank_account', 'link'].includes(f))
+    const sug = [
+      ['a lista FORMAS_DEPOSITADAS existe', formas.length > 0],
+      ['e nao tem forma que chega no repasse do Stripe (nem a ambigua)', formas.length > 0 && doStripe.length === 0],
+      ['forma fora da lista nao tem janela', /export function janelaDaForma[\s\S]{0,700}?default:\s*return null/.test(mod)],
+      ['o candidato exige o valor ao CENTAVO', /centavos\(x\.r\.valor\)\s*===\s*alvo/.test(mod)],
+      ['repasse do Stripe nao entra nesta sugestao', /if \(alvo <= 0 \|\| pareceStripe\(deposito\.descricao\)\) return \[\]/.test(mod)],
+      ['o banco dizendo outro pagador impede o "unico"', /cand\.length === 1 && !pagador/.test(mod)],
+      ['um recebimento nunca vem marcado em dois depositos', /export function sugerirParaTodos[\s\S]{0,1800}?if \(pedidos\.length < 2\) continue/.test(mod)],
+      ['a rota sugere por sugerirParaTodos', /sugerirParaTodos\(/.test(rota)],
+      ['abrir o deposito marca a sugestao', /const abrir\s*=[\s\S]{0,500}?sugestao\?\.marcar/.test(tela)],
+      ['a tela lista os candidatos primeiro', /ordemNaTela\(\s*d\.transito/.test(tela)],
+    ]
+    const faltamS = sug.filter(([, v]) => !v).map(([n]) => n)
+    faltamS.length === 0
+      ? ok('A sugestao de Zelle, cheque e especie e regra deterministica, e a tela so a marca')
+      : falta('A sugestao de Zelle, cheque e especie e regra deterministica, e a tela so a marca',
+          `faltam: ${faltamS.join('; ')} -- sugestao que chuta marca o recebimento de outra pessoa e o deposito real dela fica sem explicacao`)
+
+    // Ler TUDO: o PostgREST corta em mil e nao avisa. Na sincronizacao, os
+    // recebimentos mais recentes alem do milesimo pareciam ESTORNADOS e a
+    // linha deles saia do livro.
+    const limites = [...sync.matchAll(/\.limit\((\d+)\)/g), ...rota.matchAll(/\.limit\((\d+)\)/g)].filter(m => Number(m[1]) >= 1000)
+    const leLivro = sync.indexOf("todasAsLinhas(() => db.from('bank_transactions')")
+    const leFonte = sync.indexOf("todasAsLinhas(() => db.from('invoice_payments')")
+    const pag = [
+      ['nenhum .limit(N >= 1000) na sincronizacao nem na rota', limites.length === 0],
+      ['a sincronizacao le o livro e a fonte em paginas', leLivro >= 0 && leFonte >= 0],
+      ['o livro antes da fonte (estorno nunca e o recebimento gravado no meio)', leLivro >= 0 && leFonte > leLivro],
+      ['ids no .in() so em lotes', !/\.in\('id',[^)]*\.slice\(0,\s*1000\)\)/.test(sync + rota) && /emLotes\(/.test(sync) && /emLotes\(/.test(rota)],
+      ['a rota le o transito, o extrato e as marcas em paginas', (rota.match(/todasAsLinhas\(\(\) => db\.from\('bank_transactions'\)/g) || []).length >= 4],
+      ['o estorno so apaga a linha ainda nao depositada', /\.delete\(\)\s*\.in\('id', lote\)\.is\('deposit_tx_id', null\)/.test(sync)],
+    ]
+    const faltamP = pag.filter(([, v]) => !v).map(([n]) => n)
+    faltamP.length === 0
+      ? ok('A conciliacao de deposito le tudo, em paginas, e os ids em lotes')
+      : falta('A conciliacao de deposito le tudo, em paginas, e os ids em lotes',
+          `faltam: ${faltamP.join('; ')} -- acima de mil recebimentos a sincronizacao apagaria a linha dos mais recentes`)
+
+    // O repasse do Stripe se procura pela DATA de chegada, nao entre os 50
+    // mais recentes (na temporada, poucas semanas).
+    const st = [
+      ['o Stripe e consultado pela janela de chegada', /payouts\.list\(\{\s*arrival_date:\s*janela/.test(repasse)],
+      ['e a rota usa essa consulta', /repassesParaODeposito\(/.test(rota) && !/repassesRecentes\(/.test(rota)],
+    ]
+    const faltamT = st.filter(([, v]) => !v).map(([n]) => n)
+    faltamT.length === 0
+      ? ok('O repasse do Stripe se procura pela data de chegada do deposito')
+      : falta('O repasse do Stripe se procura pela data de chegada do deposito',
+          `faltam: ${faltamT.join('; ')} -- entre os 50 mais recentes, o repasse de um deposito antigo some e a resposta "nenhum repasse" e falsa`)
+
+    // O REPASSE MANUAL nao tem lista no Stripe ("Balance transaction history
+    // can only be filtered on automatic transfers, not manual" -- a mensagem
+    // crua que a tela mostrava). Ele se reconstroi pelo saldo que ficou
+    // disponivel desde o repasse anterior, e so vale se FECHAR ao centavo; o
+    // automatico tambem tem de fechar (em apuracao, a lista vem pela metade).
+    const corpoDe = (src, nome) => {
+      const i = src.indexOf(`export async function ${nome}(`)
+      if (i < 0) return ''
+      const j = src.indexOf('\nexport ', i + 10)
+      return src.slice(i, j < 0 ? undefined : j)
+    }
+    const manual = corpoDe(repasse, 'detalharRepasseManual'), explica = corpoDe(repasse, 'explicarRepasse')
+    const casar = (mod.match(/export function casarRepasse[\s\S]*?\n}/) || [''])[0]
+    const mn = [
+      ['as funcoes do repasse manual existem (ancora)', manual.length > 0 && explica.length > 0 && casar.length > 0],
+      ['o manual NAO pede a lista por repasse', /balanceTransactions\.list\(\{\s*created:/.test(manual) && !/payout:/.test(manual)],
+      ['o manual le a janela do disponivel desde o repasse anterior', /repasseAnterior\(/.test(manual) && /naJanelaDoDisponivel\(/.test(manual) && /bt\?\.available_on/.test(repasse)],
+      ['o repasse anterior que falhou nao e fronteira', /\['failed', 'canceled'\]\.includes/.test(repasse)],
+      ['o manual so vale se fechar ao centavo', /const fecha = fechaComORepasse\(detalhe, repasse\)/.test(manual) && /motivo: fecha \? null : 'nao_fecha'/.test(manual)],
+      ['o instantaneo nao se reconstroi', /repasse\.metodo === 'instant'\) return \{[^}]*motivo: 'instantaneo'/.test(manual)],
+      ['o teto de paginas nao vira lista', /if \(!completo\) return \{[^}]*motivo: 'incompleto'/.test(manual)],
+      ['so o automatico pede a lista, e a recusa do Stripe cai no manual', /if \(repasse\.automatico\) \{[\s\S]{0,200}?ehRecusaDeRepasseManual\(e\)/.test(explica)],
+      ['a lista do automatico tambem tem de fechar', /!detalhe\.completo \|\| !fechaComORepasse\(detalhe, repasse\)/.test(explica)],
+      ['o casamento e POR COBRANCA', /casarRepasse\(detalhe\.cobrancas,/.test(explica) && /cobrancas\.filter\(c => !c\.some\(k => usadas\.has\(k\)\)\)/.test(casar)],
+      ['o cursor e o ultimo da pagina', /cursor = String\(data\[data\.length - 1\]\.id\)/.test(repasse)],
+      ['a rota pergunta por explicarRepasse e responde 422 explicado', /explicarRepasse\(/.test(rota) && /STATUS_SEM_EXPLICACAO\[r\.motivo\]/.test(rota) && !/detalharRepasse\(|balanceTransactions/.test(rota)],
+      ['a tela tipa a resposta do Stripe e mostra a nota', /useState<RespostaDoStripe \| null>/.test(tela) && /doStripe\?\.nota/.test(tela)],
+      ['o que o Stripe marcou vem no topo da lista', /ordemNaTela\(\s*d\.transito \|\| \[\],\s*dep\.sugestao,\s*doStripe\?\.selecionar\)/.test(tela) && /const repasse = lista\.filter\(t => doStripe\.has\(t\.id\)\)/.test(mod)],
+      ['o que nao fecha so manda marcar o que veio INTEIRO', /vieram INTEIRAS neste repasse/.test(repasse) && !/que ele cobre; a diferen\S+ para o banco vira taxa/.test(repasse)],
+    ]
+    const faltamM = mn.filter(([, v]) => !v).map(([n]) => n)
+    faltamM.length === 0
+      ? ok('O repasse manual do Stripe se reconstroi pelo saldo disponivel, e so vale se fechar')
+      : falta('O repasse manual do Stripe se reconstroi pelo saldo disponivel, e so vale se fechar',
+          `faltam: ${faltamM.join('; ')} -- o Stripe recusa a lista do repasse manual; sem a reconstrucao conferida, a tela mostra o erro cru ou marca uma lista que nao fecha (a diferenca vira taxa)`)
+  }
 }
 
 

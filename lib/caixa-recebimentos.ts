@@ -21,6 +21,8 @@
 
 import { dataDaFirma } from '@/lib/dia-da-firma'
 import { CONTA_DO_RECEBIMENTO, CONTA_DE_PASSAGEM } from '@/lib/deposito-match'
+import { todasAsLinhas } from '@/lib/paginar'
+import { emLotes } from '@/lib/conciliacao-bancaria'
 
 export interface ResultadoDaSincronizacao {
   criados: number
@@ -82,19 +84,28 @@ export async function sincronizarRecebimentos(
   if (conta.erro || !conta.id) return { ...vazio, erro: conta.erro || 'conta de passagem não criada' }
   vazio.contaDePassagem = conta.id
 
-  // Os recebimentos de verdade (a fonte) e o que já está no livro.
-  const [pagamentos, jaNoLivro] = await Promise.all([
-    db.from('invoice_payments')
-      .select('id, invoice_id, client_id, amount, method, received_at, reference, stripe_object')
-      .order('received_at', { ascending: true }).limit(20000),
-    db.from('bank_transactions')
-      .select('id, payment_id, deposit_tx_id')
-      .eq('client_id', firmaId).not('payment_id', 'is', null).limit(20000),
-  ])
+  // O que já está no livro e os recebimentos de verdade (a fonte) — TODOS,
+  // em páginas, e nesta ORDEM.
+  //
+  // Todos: a versão anterior pedia `.limit(20000)`, que o PostgREST corta em
+  // MIL sem avisar, e em ordem crescente de data. Acima de mil recebimentos
+  // (a temporada passa disso em semanas), os mais RECENTES ficavam fora da
+  // lista, pareciam estornados logo abaixo, e a linha deles saía do livro: a
+  // receita sumia do caixa e o depósito deles deixava de ter explicação.
+  //
+  // Nesta ordem: o livro primeiro. Toda linha dele nasceu de um recebimento
+  // que já existia quando a fonte é lida depois — então "está no livro e não
+  // na fonte" só pode ser estorno, nunca um recebimento gravado entre as
+  // duas leituras.
+  const jaNoLivro = await todasAsLinhas(() => db.from('bank_transactions')
+    .select('id, payment_id, deposit_tx_id')
+    .eq('client_id', firmaId).not('payment_id', 'is', null))
   // Cada consulta responde pelo próprio erro: lista vazia aqui seria "não há
   // recebimento nenhum" — e a tela mandaria o sócio conciliar o nada.
-  if (pagamentos.error) return { ...vazio, erro: `Recebimentos: ${pagamentos.error.message}` }
   if (jaNoLivro.error)  return { ...vazio, erro: `Livro da firma: ${jaNoLivro.error.message}` }
+  const pagamentos = await todasAsLinhas(() => db.from('invoice_payments')
+    .select('id, invoice_id, client_id, amount, method, received_at, reference, stripe_object'))
+  if (pagamentos.error) return { ...vazio, erro: `Recebimentos: ${pagamentos.error.message}` }
 
   const pagos = pagamentos.data || []
   const doLivro = new Map<string, any>((jaNoLivro.data || []).map((l: any) => [l.payment_id, l]))
@@ -104,13 +115,14 @@ export async function sincronizarRecebimentos(
   const faltando = pagos.filter((p: any) => !doLivro.has(p.id))
   let criados = 0
   if (faltando.length) {
-    const idsFatura = Array.from(new Set(faltando.map((p: any) => p.invoice_id).filter(Boolean)))
-    const idsCliente = Array.from(new Set(faltando.map((p: any) => p.client_id).filter(Boolean)))
+    const idsFatura = Array.from(new Set(faltando.map((p: any) => p.invoice_id).filter(Boolean))) as string[]
+    const idsCliente = Array.from(new Set(faltando.map((p: any) => p.client_id).filter(Boolean))) as string[]
+    // Em lotes: a lista do `.in()` vai na URL, e mil ids passariam de 36 KB —
+    // o gateway recusa. O `slice(0, 1000)` de antes ainda deixava o 1001º
+    // recebimento sem nome nem número.
     const [faturas, clientes] = await Promise.all([
-      idsFatura.length ? db.from('invoices').select('id, number').in('id', idsFatura.slice(0, 1000))
-                       : Promise.resolve({ data: [], error: null }),
-      idsCliente.length ? db.from('clients').select('id, name, business_name').in('id', idsCliente.slice(0, 1000))
-                        : Promise.resolve({ data: [], error: null }),
+      porIds(db, 'invoices', 'id, number', idsFatura),
+      porIds(db, 'clients', 'id, name, business_name', idsCliente),
     ])
     if (faturas.error)  return { ...vazio, erro: `Faturas: ${faturas.error.message}` }
     if (clientes.error) return { ...vazio, erro: `Clientes: ${clientes.error.message}` }
@@ -189,11 +201,53 @@ export async function sincronizarRecebimentos(
     )
   }
   let removidos = 0
-  if (podeApagar.length) {
-    const { error } = await db.from('bank_transactions').delete().in('id', podeApagar)
-    if (error) return { criados, removidos: 0, avisos, erro: `Estornos: ${error.message}`, contaDePassagem: conta.id }
-    removidos = podeApagar.length
+  for (const lote of emLotes(podeApagar)) {
+    // Só a linha ainda não depositada: o depósito pode ter sido conciliado
+    // entre a leitura e aqui, e aí ela fica (é o aviso acima, na próxima vez).
+    const { data, error } = await db.from('bank_transactions').delete()
+      .in('id', lote).is('deposit_tx_id', null).select('id')
+    if (error) return { criados, removidos, avisos, erro: `Estornos: ${error.message}`, contaDePassagem: conta.id }
+    removidos += (data || []).length
   }
 
   return { criados, removidos, avisos, erro: null, contaDePassagem: conta.id }
+}
+
+/** Leitura por lista de ids, em lotes de 100 (a lista vai na URL). O erro viaja. */
+async function porIds(db: any, tabela: string, colunas: string, ids: string[]): Promise<{ data: any[]; error: { message: string } | null }> {
+  const data: any[] = []
+  for (const lote of emLotes(ids)) {
+    const r = await db.from(tabela).select(colunas).in('id', lote)
+    if (r.error) return { data, error: r.error }
+    data.push(...(r.data || []))
+  }
+  return { data, error: null }
+}
+
+/**
+ * Forma de pagamento e nomes do cliente de cada recebimento em trânsito — o
+ * que a SUGESTÃO da conciliação precisa e a linha do livro não guarda (a
+ * descrição é texto para ler, não para desmontar). Chave: o `payment_id`.
+ *
+ * Leitura que falha devolve `erro`: a rota avisa e segue sem sugestão. Nunca
+ * vira "nenhum candidato" — isso seria afirmar que o depósito não tem
+ * recebimento, e é o contrário do que se sabe.
+ */
+export async function detalhesDoTransito(
+  db: any, pagamentoIds: string[],
+): Promise<{ porPagamento: Map<string, { forma: string | null; nomes: string[] }>; erro: string | null }> {
+  const porPagamento = new Map<string, { forma: string | null; nomes: string[] }>()
+  const ids = Array.from(new Set((pagamentoIds || []).filter(Boolean).map(String)))
+  if (ids.length === 0) return { porPagamento, erro: null }
+  const pagamentos = await porIds(db, 'invoice_payments', 'id, method, client_id', ids)
+  if (pagamentos.error) return { porPagamento, erro: `Recebimentos: ${pagamentos.error.message}` }
+  const idsCliente = Array.from(new Set(pagamentos.data.map((p: any) => p.client_id).filter(Boolean).map(String)))
+  const clientes = await porIds(db, 'clients', 'id, name, business_name', idsCliente)
+  if (clientes.error) return { porPagamento, erro: `Clientes: ${clientes.error.message}` }
+  const nomes = new Map<string, string[]>(clientes.data.map((c: any) =>
+    [String(c.id), [c.name, c.business_name].filter(Boolean).map(String)]))
+  for (const p of pagamentos.data) {
+    porPagamento.set(String(p.id), { forma: p.method ? String(p.method) : null, nomes: nomes.get(String(p.client_id)) || [] })
+  }
+  return { porPagamento, erro: null }
 }
