@@ -13,7 +13,7 @@ import DiarioDoCliente from '@/components/DiarioDoCliente'
 import SeletorPeriodo from '@/components/SeletorPeriodo'
 import { periodoDoPreset, periodoValido, anoDe, type Periodo } from '@/lib/periodo-relatorio'
 import { dataDaFirma } from '@/lib/dia-da-firma'
-import { avisoDaLista, type Grupo } from '@/lib/lista-de-lancamentos'
+import { avisoDaLista, contaNaLinha, type Grupo } from '@/lib/lista-de-lancamentos'
 import { mensagemDaSincronizacao } from '@/lib/plaid-paginacao'
 import { lerDaUrl, gravarNaUrl } from '@/lib/url-da-tela'
 import { ehCartao } from '@/lib/tipo-de-conta'
@@ -2416,7 +2416,12 @@ export default function BookkeepingTab({ clientId, clientName }: Props) {
                   </td>
                   <td style={{ verticalAlign:'top' as const, padding:'8px 14px', fontSize:12.5, color:'#1a2a3a', maxWidth:320 }}>
                     {t.description}
-                    {t.account_hint && <div style={{ fontSize:10.5, color:'#9aaab0' }}>{t.account_hint}</div>}
+                    {(() => {
+                      // A conta de HOJE, nunca o rótulo gravado na importação, que não
+                      // acompanha renomear nem juntar (contaNaLinha, lib/lista-de-lancamentos.ts).
+                      const conta = contaNaLinha(t, accounts, accountFilter)
+                      return conta ? <div style={{ fontSize:10.5, color:'#9aaab0' }}>{conta}</div> : null
+                    })()}
                   </td>
                   <td style={{ verticalAlign:'top' as const, padding:'8px 10px' }}>
                     <PayeeCell value={t.payee || ''} amount={Number(t.amount)}

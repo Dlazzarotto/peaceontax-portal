@@ -6,7 +6,7 @@
 // contados sobre tudo, os anos que existem e o aviso quando a aba passa do teto.
 
 import {
-  resumirLancamentos, anosEntre, avisoDaLista, grupoDoStatus, ehGrupo, STATUS_DO_GRUPO, GRUPOS, LIMITE_DA_LISTA,
+  resumirLancamentos, anosEntre, avisoDaLista, grupoDoStatus, ehGrupo, STATUS_DO_GRUPO, GRUPOS, LIMITE_DA_LISTA, contaNaLinha,
   type LinhaLeve,
 } from '../lib/lista-de-lancamentos.ts'
 
@@ -91,6 +91,23 @@ eq('cabe: sem aviso', avisoDaLista({ mostrando: 300, total: 300, maisAntiga: '20
   const b = avisoDaLista({ mostrando: 1000, total: 2500, maisAntiga: '2025-07-01', anoEscolhido: true }) || ''
   eq('com o ano já escolhido, manda escolher a conta', [/escolha o ano/.test(b), /escolha uma conta/.test(b)], [false, true])
   eq('…e lembra que o que sai da aba abre espaço', /abre espaço/.test(b), true)
+}
+
+// ── A conta embaixo da descrição: o nome de HOJE, nunca o rótulo da importação ──
+{
+  const contas = [{ id: 'c3089', name: 'Cambridge Savings 3089' }, { id: 'c1741', name: 'Cambridge Savings Bank ...1741' }]
+  const linha = { account_id: 'c3089', account_hint: 'Cambridge Savings 1741' }   // o caso real
+  eq('todas as contas: o nome de hoje, não o da importação', contaNaLinha(linha, contas, 'all'), 'Cambridge Savings 3089')
+  eq('filtro na própria conta: nada (o cartão já diz)', contaNaLinha(linha, contas, 'c3089'), null)
+  eq('o rótulo antigo não aparece em filtro nenhum enquanto a conta existe',
+    ['all', 'c3089', 'c1741'].map(f => contaNaLinha(linha, contas, f)).some(r => (r || '').includes('1741')), false)
+  eq('sem conta: diz, e dá o rótulo do arquivo como pista',
+    contaNaLinha({ account_id: null, account_hint: 'BofA ...8301' }, contas, 'all'), 'sem conta bancária · no arquivo: BofA ...8301')
+  eq('sem conta e sem rótulo', contaNaLinha({ account_id: null, account_hint: '  ' }, contas, 'all'), 'sem conta bancária')
+  eq('sem conta, com o filtro numa conta, também diz', contaNaLinha({ account_id: null }, contas, 'c3089'), 'sem conta bancária')
+  eq('conta fora da lista (desativada)', contaNaLinha({ account_id: 'velha', account_hint: 'X' }, contas, 'all'), 'conta desativada')
+  eq('lançamento de outra conta com o filtro numa conta: o nome dela', contaNaLinha({ account_id: 'c1741' }, contas, 'c3089'), 'Cambridge Savings Bank ...1741')
+  eq('sem account_hint no objeto', contaNaLinha({ account_id: 'c1741' }, contas, 'all'), 'Cambridge Savings Bank ...1741')
 }
 
 console.log(`lista-de-lancamentos: ${passou} passaram, ${falhou} falharam`)

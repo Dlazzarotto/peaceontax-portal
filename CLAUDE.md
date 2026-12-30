@@ -85,7 +85,9 @@ Vêm da seção 2 da especificação. Toda mudança de código precisa respeitá
   `ehPagamentoNoCartao` só existe em `apply-rules` e `categorize` — a rota de
   regras não reconhece pagamento de cartão. O texto dele é também o de
   `PAGAMENTO_NO_CARTAO`, em `lib/sinal-de-cartao.ts`, e a auditoria confere
-  que os três são o MESMO.)
+  que os três são o MESMO. Também só existem nos dois a conta citada —
+  `quatroDigitos`, com o texto de `CONTA_CITADA` de `lib/conta-citada.ts` — e a
+  leitura só das contas ATIVAS; a auditoria confere as duas cópias.)
 - **Sessão não é identidade.** O `middleware.ts` só garante que existe login
   — a sessão de um cliente bate em qualquer rota. Conferir QUEM está
   chamando é obrigatório DENTRO da rota (`getAuth`, `getUser` + filtro por
@@ -2738,6 +2740,51 @@ Vêm da seção 2 da especificação. Toda mudança de código precisa respeitá
   cria (pelo nome do banco) quando já existe a do extrato — o aviso do
   Banking a aponta e o caminho é juntar; amarrar a sincronização pela
   `plaid_account_id` é a dívida já anotada.
+- **A conta citada na transferência aceita o X sozinho do Cambridge Savings,
+  só conta ATIVA é destino, e a linha do Banking diz a conta de HOJE**
+  (`lib/conta-citada.ts`, puro; `contaNaLinha` em `lib/lista-de-lancamentos.ts`;
+  as duas cópias do motor; `components/BookkeepingTab.tsx`). "O arquivo é da
+  conta final 3089, nas transações aparece 1741 e não reconhece as
+  transferências" (12/2026). Três defeitos, nenhum visível de fora:
+  **(1) A linha cinza embaixo da descrição era `bank_transactions.account_hint`**,
+  o rótulo gravado NA IMPORTAÇÃO (no CSV, o nome digitado ao criar a conta; no
+  PDF, o que a IA leu no cabeçalho; no QuickBooks, o nome da conta lá; no
+  Plaid, o banco), que nada atualiza ao renomear ou juntar. A conta foi
+  acertada para 3089 e cada linha seguiu dizendo "Cambridge Savings 1741". O
+  motor NÃO lê esse rótulo (lê o nome e o apelido da CONTA, e a descrição) —
+  ele enganava gente, não o sistema. Agora a linha é `contaNaLinha`: o nome de
+  hoje (por `account_id`), só na vista de todas as contas; o rótulo antigo só
+  aparece no lançamento sem conta, como pista. O rótulo continua gravado
+  (proveniência); não se mostra como se fosse a conta.
+  **(2) O Cambridge Savings escreve a outra ponta com UM X colado**
+  ("Transfer from Excelled Group Holding, Inc X2401"), e `quatroDigitos` exigia
+  `[x*•]{2,}`: nenhuma transferência desse banco era reconhecida, a conta de
+  fora citada não entrava no aviso de "conta não cadastrada" e — o pior — a
+  transferência interna que uma regra de texto pegava ("transfer from …")
+  entrava como RECEITA. A expressão mora em `CONTA_CITADA` (36 casos em
+  `testes/conta-citada.mts`, com varredura de 3.000 textos: a nova lê tudo o
+  que a antiga lia, na ordem, e sem a letra x as duas são iguais); as duas
+  cópias do motor têm o MESMO texto, e a auditoria compara, como faz com
+  `PAGAMENTO_NO_CARTAO`. O X sozinho só vale colado aos dígitos e sem letra ou
+  dígito antes ("BOX1234", "TX1234" não são conta), e só em descrição que diz
+  "transfer to/from" (ou pagamento de cartão).
+  **(3) Conta inativa é conta JUNTADA** (`juntar_contas_bancarias` é o único
+  caminho que desativa): vazia, com o nome de antes — que muitas vezes era o
+  defeito. O motor a lia, e os 4 dígitos e o nome de cartão dela empatavam
+  com os da conta certa; com duas contas no mesmo final ele não decidia. As
+  duas cópias leem `active` e ficam com `active !== false` (nulo conta como
+  ativa). 13 casos em `testes/motor-transferencias.mts`: o MOTOR DE VERDADE
+  (`applyRulesToClient`, que não importa nada) contra um banco em memória — o
+  par 3089/1741, uma ponta só, o X2401 ficando com a regra, o formato antigo
+  (CHK), o cheque e o cartão juntado; sabotado com a expressão antiga (6
+  falhas) e sem o filtro (4); 9 casos de `contaNaLinha` em
+  `testes/lista-de-lancamentos.mts`. Seis conferências na auditoria, sabotadas
+  de 9 jeitos. Sem migração. **Depois de publicar**, "📐 Aplicar regras" reprocessa
+  `pending` e `auto`; o que já está no Registro (`approved`) não muda — a
+  transferência interna aprovada como receita se corrige à mão. **Não cobre**:
+  outras máscaras (um "*" só, "CK 1234") — sem exemplo real, não entram.
+  **Não testado daqui**: os dados de produção (se a 3089 foi renomeada ou
+  recebeu uma conta juntada; quais transferências estão como receita).
 - **UTF-8 sem BOM, sempre.** O projeto já sofreu com acentos corrompidos
   (o "ã" virando "A" com til mais "£") por arquivos copiados de ZIP e
   editados no Windows. A

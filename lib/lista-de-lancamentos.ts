@@ -140,3 +140,30 @@ export function avisoDaLista(p: { mostrando: number; total: number; maisAntiga: 
     + (p.anoEscolhido ? 'escolha uma conta nos cartões acima' : 'escolha o ano no seletor ou uma conta nos cartões acima')
     + ' — ou trabalhe as da tela: o que sai desta aba abre espaço para as seguintes.'
 }
+
+/**
+ * O que a linha do Banking diz embaixo da descrição: a conta do lançamento.
+ *
+ * Era o `account_hint` do LANÇAMENTO, o rótulo gravado na importação (no CSV,
+ * o nome digitado ao criar a conta; no PDF, o que a IA leu no cabeçalho; no
+ * QuickBooks, o nome da conta lá; no Plaid, o banco), e nada o atualiza
+ * quando a conta é renomeada ou juntada a outra. Na conta "Cambridge Savings
+ * 3089", cada linha seguia dizendo "Cambridge Savings 1741", o nome no dia da
+ * importação. Agora é o nome ATUAL da conta (`account_id`), que é o que o
+ * motor e os relatórios usam; o rótulo antigo só aparece quando o lançamento
+ * não tem conta, como pista de onde veio. Com o filtro numa conta, nada: o
+ * cartão selecionado já diz qual é.
+ */
+export function contaNaLinha(
+  linha: { account_id?: string | null; account_hint?: string | null },
+  contas: readonly { id: string; name: string }[],
+  filtro: string,
+): string | null {
+  if (!linha.account_id) {
+    const doArquivo = String(linha.account_hint ?? '').trim()
+    return doArquivo ? `sem conta bancária · no arquivo: ${doArquivo}` : 'sem conta bancária'
+  }
+  if (filtro === linha.account_id) return null
+  const conta = contas.find(c => c.id === linha.account_id)
+  return conta ? conta.name : 'conta desativada'
+}

@@ -3822,6 +3822,45 @@ titulo('FATURA DE CARTAO IMPORTADA: O SINAL DO LIVRO, DECIDIDO EM CODIGO')
     'a rota recusaria sem conta, ou a previa mostraria um sinal diferente do que entra')
 }
 
+titulo('CONTA DA TRANSFERENCIA E CONTA DA LINHA DO BANKING')
+// "O arquivo e da conta 3089 e o sistema nao reconhece as transferencias": o
+// Cambridge Savings Bank escreve a outra ponta com UM X colado ("Inc X2401"),
+// e o motor exigia dois (XX1741). A expressao mora em lib/conta-citada.ts,
+// que tem o teste; o motor a repete nas duas copias (unificar o motor e
+// divida aceita), e o texto tem de ser o MESMO -- senao o teste confere uma
+// expressao e o motor roda outra. Ancora perdida e FALHA.
+{
+  const semComent = t => t.split('\n').filter(l => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n')
+  const ler = a => existsSync(join(raiz, a)) ? semComent(readFileSync(join(raiz, a), 'utf8')) : ''
+  const confere = (nome, cond, porque) => cond ? ok(nome) : falta(nome, porque)
+  const literal = (ler('lib/conta-citada.ts').match(/^export const CONTA_CITADA = (\/[^\n]+\/gi)\s*$/m) || [])[1]
+  confere('Conta citada: lib/conta-citada.ts exporta a expressao (ancora)', !!literal,
+    'sem ela, a conferencia das copias do motor nao confere nada')
+  for (const a of ['lib/apply-rules.ts', 'app/api/bookkeeping/categorize/route.ts']) {
+    const linhas = ler(a).split('\n').filter(l => /const re = \//.test(l) && /\(\\d\{4\}\)\(\?!\\d\)/.test(l))
+    confere(`Conta citada: ${a} usa a expressao do modulo, e so ela`,
+      !!literal && linhas.length === 1 && linhas[0].trim() === `const re = ${literal}`,
+      'o teste conferiria uma expressao e o motor rodaria outra (o X do Cambridge Savings voltaria a passar em branco)')
+  }
+  // Conta inativa e conta JUNTADA a outra (o unico caminho que desativa): vazia,
+  // com o nome de antes. O motor a lia, e os 4 digitos dela empatavam com os da
+  // conta certa -- com duas contas no mesmo final, a transferencia nao se decidia.
+  for (const a of ['lib/apply-rules.ts', 'app/api/bookkeeping/categorize/route.ts']) {
+    const corpo = ler(a)
+    confere(`Motor sem as contas juntadas (inativas): ${a}`,
+      /\.select\('id, name, type, account_hint, active'\)\.eq\('client_id', clientId\)/.test(corpo)
+      && /const contasCli = \(contasLidas \|\| \[\]\)\.filter\(\(a: any\) => a\.active !== false\)/.test(corpo),
+      'a conta juntada, vazia e com o nome de antes, empataria com a certa e o motor nao decidiria a transferencia')
+  }
+  // A linha cinza embaixo da descricao era o account_hint do LANCAMENTO, o rotulo
+  // gravado na importacao, que nao acompanha renomear nem juntar: na 3089 cada
+  // linha seguia dizendo 1741. Agora e o nome de hoje da conta (account_id).
+  const tela = ler('components/BookkeepingTab.tsx')
+  confere('Banking: embaixo da descricao vai a conta de hoje (contaNaLinha), nao o rotulo da importacao',
+    /const conta = contaNaLinha\(t, accounts, accountFilter\)/.test(tela) && !/\{t\.account_hint\}/.test(tela),
+    'a linha diria a conta do dia da importacao: renomeada ou juntada, a 3089 seguia dizendo 1741')
+}
+
 titulo('JUNTAR CONTAS BANCARIAS: TUDO VAI JUNTO, A ORIGEM SAI DAS LISTAS')
 // "Mover todos os lancamentos para outra conta" trocava so a conta dos
 // lancamentos: a origem ficava ATIVA e com a conciliacao, que seguia dando a

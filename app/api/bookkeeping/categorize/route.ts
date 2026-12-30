@@ -183,8 +183,16 @@ export async function POST(req: NextRequest) {
   // Espelho exato (valor oposto, contas diferentes, até 7 dias). Só vincula
   // quando há UM único candidato — e entra como 'auto', aguardando aprovação.
   let transfers = 0
-  const { data: contasCli } = await db.from('bank_accounts')
-    .select('id, name, type, account_hint').eq('client_id', clientId)
+  // Só conta ATIVA entra no motor. Conta inativa é conta JUNTADA a outra
+  // (juntar_contas_bancarias é o único caminho que desativa): os lançamentos
+  // foram todos para o destino, e ela fica só como histórico, com o nome de
+  // antes, que muitas vezes era o defeito. Lida aqui, ela somava os 4 dígitos
+  // e o nome de cartão dela aos da conta certa, e o motor, achando duas
+  // contas com o mesmo final, não decidia: uma "... 1741" antiga juntada à
+  // 3089 deixaria sem reconhecimento toda transferência para a 1741 de verdade.
+  const { data: contasLidas } = await db.from('bank_accounts')
+    .select('id, name, type, account_hint, active').eq('client_id', clientId)
+  const contasCli = (contasLidas || []).filter((a: any) => a.active !== false)
   const tipoConta = new Map((contasCli || []).map((a: any) => [a.id, String(a.type || '').toLowerCase()]))
 
   const dias = (a: string, b: string) =>
@@ -213,7 +221,10 @@ export async function POST(req: NextRequest) {
 
   const quatroDigitos = (texto: string): string[] => {
     const achados: string[] = []
-    const re = /(?:chk|sav|checking|savings|acct|account|card|ending(?:\s+in)?|[x*•]{2,}|\.{3})\s*#?\s*(\d{4})(?!\d)/gi
+    // O texto é o de CONTA_CITADA (lib/conta-citada.ts, que tem o teste), e a
+    // auditoria confere: aceita o X sozinho colado aos dígitos, como o
+    // Cambridge Savings Bank escreve ("Transfer from ... X1741").
+    const re = /(?:(?:chk|sav|checking|savings|acct|account|card|ending(?:\s+in)?|[x*•]{2,}|\.{3})\s*#?\s*|(?:^|[^a-z0-9])x)(\d{4})(?!\d)/gi
     let m: RegExpExecArray | null
     while ((m = re.exec(texto)) !== null) achados.push(m[1])
     return achados
